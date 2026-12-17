@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 
+import pytest
+
 from conftest import GIB, MIB, RecordBuilder, cg, host
 from whykilled.classify import classify
 from whykilled.record import Frame, PyRecord, StackSample
@@ -186,6 +188,26 @@ def test_a_process_without_a_sample_is_explained_by_how_long_it_ran():
     assert "pid 400 none: no sample was taken in the 5.00 s that it ran." in text
 
 
+@pytest.mark.parametrize(
+    "reason, words",
+    [
+        ("no-gil", "this Python runs without the GIL"),
+        ("interpreters", "the process had more than one interpreter"),
+        ("closed", "the program closed every open file for the second time"),
+    ],
+)
+def test_a_process_whose_stacks_ended_early_says_why(reason, words):
+    b = killed()
+    last = StackSample(START + 4.0, {1: stack("solve", "<module>")})
+    b.py[100] = python(100, [last], blind=(START + 4.1, reason))
+    text = flat(text_of(b))
+    assert f"note: no stack was taken after that: {words}" in text
+    assert "no sample was taken in the last" not in text
+    assert to_json(b.build(), classify(b.build()))["no_stack_because"].startswith(words)
+    b.py[100] = python(100, [], blind=(START, reason))
+    assert f"none: {words}" in flat(text_of(b))
+
+
 def test_no_python_process_in_the_record():
     text = text_of(killed())
     assert "Last Python stack\n  none: no Python process loaded the hook." in text
@@ -298,6 +320,15 @@ def test_the_line_at_the_end_of_a_run_that_was_stopped_names_the_request():
     b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
     rec = b.exit(3.0, code=0).final(cg=cg(30 * MIB), host=ROOMY).build()
     assert one_line(rec, classify(rec)) == ""
+    # The job answered the signal and failed later by itself.
+    b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY).signal(2.7, "SIGHUP")
+    b.out(9.0, "Traceback (most recent call last):").out(9.0, "ValueError: bad row in table 7")
+    rec = b.exit(9.1, code=1).final(cg=cg(30 * MIB), host=ROOMY).build()
+    assert one_line(rec, classify(rec)) == (
+        "whykilled: `python train.py` exited with code 1 after 9.10 s. Nothing killed it, but "
+        "SIGHUP had asked it to stop 6.40 s before. `whykilled why` shows its last stack and "
+        "output.\n"
+    )
 
 
 def test_what_came_after_the_end_is_not_called_before_it():

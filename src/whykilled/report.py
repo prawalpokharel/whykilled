@@ -41,6 +41,8 @@ NO_STACKS = {
     "cannot be read safely there",
     "interpreters": "the process had more than one interpreter, and before Python 3.15 "
     "stacks cannot be read safely then",
+    "closed": "the program closed every open file for the second time, the files for the "
+    "stacks among them",
 }
 
 
@@ -293,6 +295,9 @@ def one_line(rec: Record, diag: Diagnosis) -> str:
     if diag.cause == "stopped":
         gap, name = fmt_secs(diag.facts.get("grace")), diag.facts.get("stop_signal")
         what = f", {gap} after {name} asked it to stop."
+    elif "stop_signal" in diag.facts:
+        gap, name = fmt_secs(diag.facts.get("grace")), diag.facts.get("stop_signal")
+        what = f". Nothing killed it, but {name} had asked it to stop {gap} before."
     else:
         what = ". Nothing killed it."
     return f"whykilled: {diag.headline}{what} `whykilled why` shows its last stack and output.\n"

@@ -601,6 +601,53 @@ def test_stop_then_kill_when_whykilled_was_killed_too():
     assert any("counters after the end" in item for item in d.unseen)
 
 
+def test_a_hangup_may_have_been_meant_for_something_else():
+    b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
+    steady(b).signal(4.0, "SIGHUP")
+    gone = classify(b.build())  # whykilled was killed as well
+    assert gone.cause == "term-then-kill" and gone.confidence == "low"
+    d = classify(b.exit(10.0, signal=9).final(cg=cg(30 * MIB), host=ROOMY).build())
+    assert d.cause == "term-then-kill" and d.confidence == "medium"
+    for diagnosis in (gone, d):
+        assert "Some programs take SIGHUP for something else" in diagnosis.summary
+    # With a SIGTERM beside it there is no doubt, and that one counts.
+    b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
+    steady(b).signal(4.0, "SIGHUP").signal(8.0, "SIGTERM")
+    d = classify(b.exit(10.0, signal=9).final(cg=cg(30 * MIB), host=ROOMY).build())
+    assert d.confidence == "high" and d.facts["stop_signal"] == "SIGTERM"
+    assert d.facts["grace"] == 2.0 and "something else" not in d.summary
+
+
+def test_other_signals_before_a_kill_are_listed():
+    # As with Slurm's --signal=USR1@60: the job saves its state, and is killed later.
+    saved = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
+    steady(saved).signal(9.0, "SIGUSR1")
+    gone = classify(saved.build())  # whykilled was killed as well
+    assert gone.cause == "vanished"
+    d = classify(saved.exit(10.0, signal=9).final(cg=cg(30 * MIB), host=ROOMY).build())
+    assert d.cause == "sigkill" and d.confidence == "high"
+    for text, what in ((text_of(gone), "end"), (text_of(d), "kill")):
+        assert "no signal reached whykilled" not in text
+        assert f"whykilled passed no stop request on before the {what}" in text
+        assert "whykilled received SIGUSR1" in text
+
+
+def test_a_record_with_no_reading_from_after_the_end_says_so():
+    # The disk was full, and the last entry could not be written.
+    b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
+    d = classify(steady(b).exit(10.0, signal=9).build())
+    assert d.cause == "unknown" and d.confidence == "low"
+    assert "no reading of the kernel's OOM-kill counters from after the end" in d.summary
+    assert "the OOM killer had killed no process of this cgroup by then" in text_of(d)
+    assert "had killed nothing on this host by the last sample" in text_of(d)
+    short = host(300 * MIB, swap_total=2 * GIB, swap_free=20 * MIB)
+    b = RecordBuilder().baseline(cg=cg(20 * MIB, None), host=ROOMY)
+    b.sample(9.9, mem=11 * GIB, cg=cg(11 * GIB, None), host=short)
+    d = classify(b.exit(10.0, signal=9).build())
+    assert d.cause == "oom-host" and d.confidence == "low"
+    assert "were not read after the end" in d.summary
+
+
 def test_the_last_of_many_signals_are_listed():
     b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
     steady(b, until=30.0)
@@ -1045,6 +1092,155 @@ def test_a_command_that_leaves_by_itself_after_a_stop_request_was_stopped(
     assert any("docker events" in item for item in d.checks)
 
 
+def fails(*lines, signals, code=1, length=60.0, **meta):
+    """A command that printed these lines 0.1 s before it left with this exit code."""
+    b = exits_with(code, signals=signals, length=length)
+    b.meta.update(meta)
+    for line in lines:
+        b.out(length - 0.1, line, "e")
+    return b
+
+
+TRACEBACK = (
+    "Traceback (most recent call last):",
+    '  File "serve.py", line 9, in <module>',
+    "    answer(table[7])",
+)
+
+
+@pytest.mark.parametrize(
+    "name, code, lines, error",
+    [
+        ("SIGHUP", 1, (*TRACEBACK, "ValueError: bad row in table 7"), "ValueError: bad row in"),
+        ("SIGINT", 1, (*TRACEBACK, "KeyError: 7", "", "more"), "KeyError: 7"),
+        ("SIGTERM", 1, [f"[rank3]: {line}" for line in (*TRACEBACK, "KeyError: 8")], "KeyError: 8"),
+        (
+            "SIGTERM",
+            1,
+            (*TRACEBACK, "OSError: one", "", "During handling of the above exception:", "")
+            + (*TRACEBACK, "KeyError: 9"),
+            "KeyError: 9",
+        ),
+        (
+            "SIGHUP",
+            2,
+            ("panic: assignment to entry in nil map", "", "goroutine 1 [running]:"),
+            "pan",
+        ),
+        (
+            "SIGHUP",
+            101,
+            ("thread 'main' panicked at src/main.rs:2:5:", "oh"),
+            "thread 'main' panic",
+        ),
+        (
+            "SIGHUP",
+            1,
+            ('Exception in thread "main" java.lang.RuntimeException: x',),
+            "Exception in",
+        ),
+        # It names a signal, but not the one that came.
+        ("SIGHUP", 1, (*TRACEBACK, "RuntimeError: worker got signal: 6"), "RuntimeError: worker"),
+    ],
+)
+def test_an_error_after_a_signal_that_the_program_answered_is_an_error_exit(
+    name, code, lines, error
+):
+    # A server reads its settings again on SIGHUP, works on, and fails later by itself.
+    d = classify(fails(*lines, signals=[(53.3, name)], code=code).build())
+    assert d.cause == "exit-code" and d.confidence is None
+    assert d.title == f"exited with an error 6.70 s after a stop request ({name})"
+    assert "Whether the error has to do with it is not recorded" in d.summary
+    assert f'the output shows an error after {name}: "{error}' in text_of(d)
+    assert f"whykilled received {name}" in text_of(d)
+    assert d.facts["stop_signal"] == name and d.facts["grace"] == 6.7
+
+
+@pytest.mark.parametrize(
+    "name, code, lines",
+    [
+        ("SIGHUP", 129, ("reading the settings",)),  # the code for an end by that signal
+        ("SIGINT", 1, (*TRACEBACK, "KeyboardInterrupt")),
+        ("SIGTERM", 1, (*TRACEBACK, "SignalException: Process 7 got signal: 15")),
+        (
+            "SIGTERM",
+            1,
+            (
+                *TRACEBACK,
+                "RuntimeError: DataLoader worker (pid 7) is killed by signal: Terminated.",
+            ),
+        ),
+        ("SIGTERM", 3, (*TRACEBACK, "Stopped: SIGTERM")),
+        ("SIGTERM", 1, ("panic: child gone: signal: terminated",)),  # the words of Go
+        (  # Ctrl-C, and then an error that comes of it
+            "SIGINT",
+            1,
+            (*TRACEBACK, "KeyboardInterrupt", "", "During handling of the above exception:", "")
+            + (*TRACEBACK, "RuntimeError: cannot schedule new futures after shutdown"),
+        ),
+    ],
+)
+def test_an_end_that_names_the_signal_was_the_stop_however_long_it_took(name, code, lines):
+    d = classify(fails(*lines, signals=[(20.0, name)], code=code).build())
+    assert d.cause == "stopped" and d.confidence == "high"
+    assert d.title == f"stopped on request ({name})" and d.facts["grace"] == 40.0
+
+
+def test_nothing_is_certain_about_a_later_exit_that_shows_no_reason():
+    for name, asked, code in (
+        ("SIGTERM", 52.0, 0),
+        ("SIGTERM", 52.0, 3),
+        ("SIGHUP", 59.5, 0),
+        ("SIGHUP", 59.5, 1),
+    ):
+        d = classify(fails("working", signals=[(asked, name)], code=code).build())
+        assert d.cause == "stopped" and d.confidence == "medium", (name, asked, code)
+        assert "is likely, but nothing in the record shows it" in d.summary
+    # An error this soon after SIGTERM: a worker process that got it too is gone, for example.
+    lines = (*TRACEBACK, "BrokenPipeError: [Errno 32] Broken pipe")
+    d = classify(fails(*lines, signals=[(59.6, "SIGTERM")]).build())
+    assert d.cause == "stopped" and d.confidence == "medium"
+    assert "an error so soon after the request" in d.summary and "BrokenPipeError" in text_of(d)
+    # With --no-capture an error is not in the record, and exit code 1 is what Python gives.
+    unseen = {"stdout": "inherit", "stderr": "inherit"}
+    d = classify(fails(signals=[(52.0, "SIGTERM")], capture=unseen).build())
+    assert d.cause == "stopped" and d.confidence == "low"
+    assert "The output was not recorded, so an error of its own may have ended it" in d.summary
+    d = classify(fails(signals=[(52.0, "SIGTERM")], capture=unseen, code=0).build())
+    assert d.confidence == "medium"
+
+
+def test_an_error_before_the_stop_request_does_not_count():
+    b = fails("leaving", signals=[(52.0, "SIGTERM")], code=3)
+    for line in (*TRACEBACK, "ValueError: logged, and dealt with"):
+        b.out(30.0, line, "o")
+    d = classify(b.build())
+    assert d.cause == "stopped" and d.confidence == "medium"
+    assert "logged, and dealt with" not in text_of(d)
+
+
+def test_the_signal_that_came_last_is_the_request():
+    # Read the settings again, then stop.
+    d = classify(fails(signals=[(20.0, "SIGHUP"), (59.0, "SIGTERM")], code=0).build())
+    assert d.title == "stopped on request (SIGTERM)" and d.confidence == "high"
+    assert d.facts["stop_signal"] == "SIGTERM" and d.facts["grace"] == 1.0
+    # systemd can send both at once, and SIGTERM is the one that surely asks for a stop.
+    d = classify(fails(signals=[(59.0, "SIGTERM"), (59.0, "SIGHUP")], code=0).build())
+    assert d.title == "stopped on request (SIGTERM)" and d.confidence == "high"
+    # The second Ctrl-C did it. The time is the one since the first.
+    d = classify(fails(signals=[(20.0, "SIGINT"), (59.0, "SIGINT")], code=0).build())
+    assert d.confidence == "high" and d.facts["grace"] == 40.0
+
+
+def test_a_crash_after_a_stop_request_stays_a_crash():
+    for end in ({"signal": 11}, {"code": 139}):
+        b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
+        steady(b).signal(9.7, "SIGTERM").exit(10.0, **end).final(cg=cg(30 * MIB), host=ROOMY)
+        d = classify(b.build())
+        assert d.cause == "crash", end
+        assert "whykilled received SIGTERM" in text_of(d)
+
+
 def test_a_stop_request_long_before_an_ordinary_exit_is_only_listed():
     d = classify(exits_with(0, signals=[(10.0, "SIGINT")], length=200.0).build())
     assert d.cause == "ok" and "whykilled received SIGINT" in text_of(d)
@@ -1409,7 +1605,7 @@ def test_whykilled_was_stopped_before_it_had_started_the_command():
     b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
     b.events = [ev for ev in b.events if ev["k"] != "spawn"]
     d = classify(b.build())
-    assert d.cause == "unknown" and d.confidence == "high"
+    assert d.cause == "unknown" and d.confidence == "medium"
     assert d.title == "whykilled was stopped before the command was started"
     assert "Every process of the job" not in d.summary
 

@@ -26,7 +26,14 @@ ALIVE_STACK, ALIVE_MEMORY = 0.2, 1.0
 DYING = 2.0  # seconds a killed process needs at most to be gone, if neither of the two tells
 NEAR_LIMIT = 0.9  # share of the limit that counts as "at the limit"
 TREND_STEP = 32 << 20  # bytes: memory changes smaller than this are not called growth
-STOP_SIGNALS = ("SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT")
+# The signals that ask a program to stop, and how the C library describes them.
+STOP_SIGNALS = {
+    "SIGTERM": "Terminated",
+    "SIGINT": "Interrupt",
+    "SIGHUP": "Hangup",
+    "SIGQUIT": "Quit",
+}
+SURE_STOPS = ("SIGTERM", "SIGINT")  # some programs take the others for something else
 STOP_CLUSTER = 60.0  # stop signals closer together than this are one stop attempt
 TEARDOWN = 2.0  # seconds before the end in which a shrinking sample shows a dying process
 RECENT = 3.0  # seconds before the end searched for the tightest host memory reading
@@ -36,7 +43,7 @@ SWAP_SHARE = 0.05  # unless the job's cgroup held less of the swap than this
 PRESSURE_PSI = 40.0  # and tasks stalled on memory for this percentage of the last 10 s
 OOM_SHARE = 0.5  # share of the host's used memory a job must hold to be named a memory victim
 GRACE_HIGH = 120.0  # seconds: a stop request this close before SIGKILL is surely its first step
-STOP_HIGH = 30.0  # seconds: one this close before an ordinary exit surely led to it
+STOP_PROMPT = 2.0  # seconds: SIGTERM or SIGINT this close before an ordinary exit led to it
 GRACE_MAX = 900.0  # seconds: one further back is not counted as the first step of the kill
 OUTLIVED = 5.0  # seconds of stack samples after whykilled's last entry that show the job ran on
 # The processes of a run in another container or on another machine cannot be looked up. It
@@ -87,6 +94,12 @@ SIGNAL_NUMBERS = {
 }
 LINUX_SIGNAL_NUMBERS = {7: "SIGBUS", 10: "SIGUSR1", 12: "SIGUSR2"}
 MACOS_SIGNAL_NUMBERS = {10: "SIGBUS", 30: "SIGUSR1", 31: "SIGUSR2"}
+
+# How a program begins to report the error of its own that ends it: Python, Go, Rust, Java.
+OWN_ERROR = re.compile(
+    r"Traceback \(most recent call last\):\s*$|^(?:panic|fatal error): "
+    r"|^thread '.*' (?:\(\d+\) )?panicked at |^Exception in thread \""
+)
 
 # Commands that wait for a process which runs where this run cannot observe it.
 REMOTE_CLIENTS = {
@@ -675,8 +688,13 @@ class _View:
 
     def stop_signal(self) -> dict | None:
         """The first signal of the last stop attempt that came before the end."""
+        attempt = self.stop_attempt()
+        return _surest(attempt)[0] if attempt else None
+
+    def stop_attempt(self) -> list[dict]:
+        """The signals of the last stop attempt that came before the end, in their order."""
         if self.end is None:
-            return None
+            return []
         stops = [
             s
             for s in self.signals
@@ -686,14 +704,12 @@ class _View:
             and isinstance(s.get("t"), (int, float))
             and s["t"] <= self.end + 0.05
         ]
-        if not stops:
-            return None
-        first = stops[-1]
+        attempt = stops[-1:]
         for sig in reversed(stops[:-1]):
-            if first["t"] - sig["t"] > STOP_CLUSTER:
+            if attempt[0]["t"] - sig["t"] > STOP_CLUSTER:
                 break
-            first = sig
-        return first
+            attempt.insert(0, sig)
+        return attempt
 
     def near_end(self, t: float) -> bool:
         return self.end is not None and t >= self.end - OOM_WINDOW
@@ -889,11 +905,16 @@ def _no_oom(v: _View) -> tuple[list[str], str]:
     kills = v.cg_kills
     read_after = isinstance(v.final.get("cg"), dict)
     if kills is not None:
-        span = "from the start to after the end" if read_after else "up to the last sample"
         if kills.rise == 0:
             lines.append(
-                f"{v.name('oom_kill')} stayed at {kills.last} {span}{where}: "
-                "the OOM killer killed no process of this cgroup"
+                f"{v.name('oom_kill')} stayed at {kills.last} "
+                + (
+                    f"from the start to after the end{where}: the OOM killer killed no process "
+                    "of this cgroup"
+                    if read_after
+                    else f"up to the last sample{where}: the OOM killer had killed no process "
+                    "of this cgroup by then. The record has no reading from after the end"
+                )
             )
         else:
             text = (
@@ -907,12 +928,14 @@ def _no_oom(v: _View) -> tuple[list[str], str]:
     host_kills = v.host_kills
     if host_kills is not None:
         if host_kills.rise == 0:
-            lines.append(
-                f"/proc/vmstat oom_kill stayed at {host_kills.last}: "
-                "the kernel OOM killer killed nothing on this host during the run"
-            )
+            line = f"/proc/vmstat oom_kill stayed at {host_kills.last}: the kernel OOM killer "
             if isinstance(v.final.get("host"), dict):
+                line += "killed nothing on this host during the run"
                 strength = "counters"
+            else:
+                line += "had killed nothing on this host by the last sample"
+                strength = "partial" if strength == "none" else strength
+            lines.append(line)
         elif kills is not None:
             lines.append(
                 f"/proc/vmstat oom_kill rose by {host_kills.rise} on the host during the run"
@@ -1051,6 +1074,25 @@ class _Hint:
     text: str  # the evidence line
 
 
+def _surest(attempt: list[dict]) -> list[dict]:
+    """Those of these signals that surely ask a program to stop, or all if none does."""
+    return [sig for sig in attempt if sig.get("name") in SURE_STOPS] or attempt
+
+
+def _doubt(stop: dict) -> str:
+    """What to add about a stop signal that a program can also take for something else."""
+    if stop.get("name") in SURE_STOPS:
+        return ""
+    return (
+        f" Some programs take {stop.get('name')} for something else, such as reading their "
+        "settings again. For such a program the two may not belong together."
+    )
+
+
+def _quoted(text: str) -> str:
+    return f'"{text if len(text) <= 160 else text[:157] + "..."}"'
+
+
 def _output_hints(v: _View, lines: int = 60) -> list[_Hint]:
     """The last output lines of each stream that say something about the end."""
     hints = []
@@ -1058,9 +1100,7 @@ def _output_hints(v: _View, lines: int = 60) -> list[_Hint]:
     for kind, pattern, meaning in OUTPUT_HINTS:
         for line in reversed(tail):
             if pattern.search(line.text):
-                quoted = line.text.strip()
-                quoted = quoted if len(quoted) <= 160 else quoted[:157] + "..."
-                hints.append(_Hint(kind, line.t, f'{meaning}: "{quoted}"'))
+                hints.append(_Hint(kind, line.t, f"{meaning}: {_quoted(line.text.strip())}"))
                 break
     return hints
 
@@ -1116,6 +1156,13 @@ def _cpu_limit(v: _View, wrapped: bool) -> Diagnosis | None:
         checks=CHECK_CPU,
         facts={"cpu_limit": limit, "cpu_time": used},
     )
+
+
+def _quiet(v: _View, what: str) -> list[str]:
+    """Evidence that no stop request came first, when there was none."""
+    if not v.signals:
+        return [f"no signal reached whykilled before the {what}"]
+    return [f"whykilled passed no stop request on before the {what}", *_signal_lines(v)]
 
 
 def _recent_stop(v: _View) -> tuple[dict | None, list[str]]:
@@ -1285,10 +1332,7 @@ def _oom(
     for line in (_trend(v, oom=True), _gpu_line(v)):
         if line:
             evidence.append(line)
-    if v.signals:
-        evidence.extend(_signal_lines(v))
-    else:
-        evidence.append("no signal reached whykilled before the kill")
+    evidence += _signal_lines(v) or ["no signal reached whykilled before the kill"]
 
     if level == "cgroup":
         limit = v.limit
@@ -1409,11 +1453,12 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
             f"{fmt_secs(gap)}, and then sent SIGKILL. This is how an orchestrator stop, "
             "a preemption or a time limit ends a job that does not exit in time."
         )
+        doubt = _doubt(stop)
         return _make(
             v,
             "term-then-kill",
-            summary,
-            "high" if gap <= GRACE_HIGH else "medium",
+            summary + doubt,
+            "high" if gap <= GRACE_HIGH and not doubt else "medium",
             evidence=evidence + calm + extra,
             unseen=_unseen(v, kill=True),
             checks=CHECK_STOP,
@@ -1423,9 +1468,9 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
     if cpu is not None:
         cpu.evidence[:0] = prefix
         return cpu
-    quiet = "no signal reached whykilled before the kill"
+    quiet = _quiet(v, "kill")
     if stale:
-        quiet = f"no stop request reached whykilled in the {fmt_secs(GRACE_MAX)} before the kill"
+        quiet = [f"no stop request reached whykilled in the {fmt_secs(GRACE_MAX)} before the kill"]
     extra += stale
     client = _remote_client(v) if wrapped else None
     if client:
@@ -1440,7 +1485,7 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
             "unknown",
             summary,
             "low",
-            evidence=prefix + calm + extra + [quiet],
+            evidence=prefix + calm + extra + quiet,
             unseen=[f"the job itself: it ran {where}, and whykilled ran around `{name}`"]
             + _unseen(v, kill=True),
             checks=CHECK_CLIENT,
@@ -1450,7 +1495,7 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
     small = _small_job(v)
     earlier = _earlier_oom(v)
     if signs and small is None:
-        evidence = prefix + ["at the last sample " + "; ".join(signs)] + calm + extra + [quiet]
+        evidence = prefix + ["at the last sample " + "; ".join(signs)] + calm + extra + quiet
         if strength == "counters":
             summary = (
                 "A process sent SIGKILL while memory was running out. The kernel's own OOM "
@@ -1469,9 +1514,12 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
             )
         summary = (
             "Memory was running out at the last sample, and the command was then killed by "
-            "SIGKILL. An out-of-memory kill fits that. No kernel counter was readable here "
-            "to confirm it."
+            "SIGKILL. An out-of-memory kill fits that. "
         )
+        if strength == "partial":
+            summary += "The kernel's counters, which could confirm it, were not read after the end."
+        else:
+            summary += "No kernel counter was readable here to confirm it."
         return _make(
             v,
             "oom-host",
@@ -1490,7 +1538,7 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
     aside = [swap[0]] if swap is not None and not swap[1] else []  # nearly full, not counted
     if small is not None:
         aside = ["at the last sample " + "; ".join(signs), _share_line(small)]
-    evidence = prefix + calm + aside + extra + [quiet]
+    evidence = prefix + calm + aside + extra + quiet
     if small is not None:
         summary = (
             f"{sender} No stop request came first. Memory was running short, but this job "
@@ -1566,6 +1614,12 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
         "The command was killed by SIGKILL, and this system exposed nothing that separates "
         "an out-of-memory kill from a kill sent by another process."
     )
+    if strength == "partial":
+        summary = (
+            "The command was killed by SIGKILL. The record has no reading of the kernel's "
+            "OOM-kill counters from after the end, and that reading would tell an "
+            "out-of-memory kill from a kill sent by another process."
+        )
     return _make(
         v,
         "unknown",
@@ -1724,8 +1778,10 @@ def _no_exit(v: _View) -> Diagnosis:
         return _make(
             v,
             "unknown",
-            "whykilled was stopped before it had started the command.",
-            "high",
+            "whykilled was stopped before it had started the command. A machine that went down "
+            "at once leaves such a record as well, if the latest entries had not reached the "
+            "disk.",
+            "medium",
             title="whykilled was stopped before the command was started",
             evidence=[prefix[0], "the record has no entry about the start of the command"],
         )
@@ -1748,11 +1804,12 @@ def _no_exit(v: _View) -> Diagnosis:
             + ". This is how an orchestrator stop, a preemption or a time limit ends a job "
             "that does not exit in time."
         )
+        doubt = _doubt(stop)
         return _make(
             v,
             "term-then-kill",
-            summary,
-            "medium" if gap <= GRACE_HIGH else "low",
+            summary + doubt,
+            "medium" if gap <= GRACE_HIGH and not doubt else "low",
             evidence=evidence + calm + extra,
             unseen=_unseen(v, kill=True),
             checks=CHECK_STOP,
@@ -1798,7 +1855,7 @@ def _no_exit(v: _View) -> Diagnosis:
             unseen=_unseen(v, kill=False),
             checks=CHECK_OOM_HOST,
         )
-    quiet = "no signal reached whykilled before the end"
+    quiet = _quiet(v, "end")
     no_warning = "everything was stopped at once, with no warning"
     alone = (
         " So does a SIGKILL to whykilled alone, because the command dies with it."
@@ -1831,7 +1888,7 @@ def _no_exit(v: _View) -> Diagnosis:
             summary,
             "low",
             title="whykilled was stopped with no warning",
-            evidence=prefix + pressure + calm + extra + [quiet],
+            evidence=prefix + pressure + calm + extra + quiet,
             unseen=_unseen(v, kill=True),
             checks=checks,
         )
@@ -1853,7 +1910,7 @@ def _no_exit(v: _View) -> Diagnosis:
             summary,
             "low",
             title=no_warning,
-            evidence=prefix + pressure + calm + extra + [quiet],
+            evidence=prefix + pressure + calm + extra + quiet,
             unseen=_unseen(v, kill=True),
             checks=checks,
         )
@@ -1871,36 +1928,95 @@ def _no_exit(v: _View) -> Diagnosis:
         summary,
         "medium",
         title=no_warning if aside else None,
-        evidence=prefix + calm + aside + extra + [quiet],
+        evidence=prefix + calm + aside + extra + quiet,
         unseen=_unseen(v, kill=True),
         checks=CHECK_VANISHED,
     )
 
 
-def _stop_gap(v: _View) -> tuple[dict, float] | None:
-    """The stop request that belongs to an ordinary exit, and the seconds between them."""
-    stop = v.stop_signal()
-    if stop is None or v.end is None or v.end - stop["t"] > GRACE_HIGH:
+def _asked(v: _View) -> tuple[list[dict], float] | None:
+    """The stop request that may belong to an end which was no SIGKILL: its signals of one
+    kind, and the seconds from the first of them to the end."""
+    attempt = _surest(v.stop_attempt())
+    if not attempt or v.end is None or v.end - attempt[-1]["t"] > GRACE_HIGH:
         return None
-    return stop, max(0.0, v.end - stop["t"])
+    asked = [sig for sig in attempt if sig.get("name") == attempt[-1].get("name")]
+    return asked, max(0.0, v.end - asked[0]["t"])
+
+
+def _own_errors(v: _View, since: float) -> list[str]:
+    """The errors of its own that the program has reported since then, the last one last."""
+    found = []
+    for lines in v.rec.output.values():
+        for at, line in enumerate(lines):
+            begin = OWN_ERROR.search(line.text)
+            if begin is None or line.t < since:
+                continue
+            message = line.text
+            if "Traceback" in begin.group():
+                # The exception is named after the indented lines. Some launchers put the
+                # rank of the process before each line.
+                before = line.text[: begin.start()]
+                rest = (after.text.removeprefix(before) for after in lines[at + 1 :])
+                message = next((text for text in rest if text.strip() and text[0] != " "), message)
+            found.append((line.t, message.strip()))
+    found.sort(key=lambda error: error[0])
+    return [message for _, message in found]
+
+
+def _names(message: str, sig: dict) -> bool:
+    """Does an error message name this signal?"""
+    name = str(sig.get("name"))
+    told = rf"{name}|(?i:\bsignal: {STOP_SIGNALS[name]}\b)"
+    told += rf"|(?i:\b(?:got|received|caught|by) signal:? {sig.get('sig')}\b)"
+    if name == "SIGINT":
+        told += "|KeyboardInterrupt"
+    return re.search(told, message) is not None
 
 
 def _stopped(v: _View, code: int) -> Diagnosis | None:
-    """The command was asked to stop and left by itself soon after that, with any exit code."""
-    found = _stop_gap(v)
-    if found is None:
+    """The command was asked to stop and left by itself soon after that, with any exit code.
+
+    None when an error of its own explains the end better. A program can answer a signal, as
+    many servers read their settings again on SIGHUP, and fail later by itself.
+    """
+    asked = _asked(v)
+    if asked is None or v.end is None:
         return None
-    stop, gap = found
-    name, number = stop.get("name"), stop.get("sig")
+    (first, *_, last), gap = (*asked[0], asked[0][-1]), asked[1]
+    name = first.get("name")
     summary = (
         f"The job was asked to stop with {name}, and the command left with exit code {code} "
         f"{fmt_secs(gap)} later. An orchestrator, a batch system, a parent process or "
         "`kill <pid>` sends such a request, and Ctrl-C is one."
     )
-    if isinstance(number, int) and code == 128 + number:
-        summary += f" {code} is 128 + {number}, the usual code for an end by {name}."
-    kills = v.cg_kills
     evidence = _signal_lines(v)
+    errors = _own_errors(v, first["t"]) if code else []
+    named = next((error for error in errors if _names(error, first)), None)
+    same = next((s for s in v.stop_attempt() if code == 128 + (s.get("sig") or -1)), None)
+    prompt = v.end - last["t"] <= STOP_PROMPT and name in SURE_STOPS
+    confidence = "high"
+    if same is not None:
+        summary += (
+            f" {code} is 128 + {same['sig']}, the usual code for an end by {same.get('name')}."
+        )
+    elif named is not None:
+        evidence.append(f"an error in the output names the signal: {_quoted(named)}")
+    elif errors:
+        if not prompt:
+            return None
+        confidence = "medium"
+        summary += " It reported an error so soon after the request that one probably led to it."
+        evidence.append(f"the output shows an error after that: {_quoted(errors[-1])}")
+    elif not prompt:
+        confidence = "medium"
+        summary += " That the request led to the end is likely, but nothing in the record shows it."
+        if code and (v.meta.get("capture") or {}).get("stderr") == "inherit":
+            confidence = "low"
+            summary += (
+                " The output was not recorded, so an error of its own may have ended it as well."
+            )
+    kills = v.cg_kills
     if v.tied(kills) and kills is not None:
         evidence.append(
             f"{v.name('oom_kill')} rose by {kills.rise} during the run, the last time "
@@ -1910,7 +2026,7 @@ def _stopped(v: _View, code: int) -> Diagnosis | None:
         v,
         "stopped",
         summary,
-        "high" if gap <= STOP_HIGH else "medium",
+        confidence,
         title=f"stopped on request ({name})",
         evidence=evidence + [line for line in (_trend(v),) if line],
         unseen=[f"who sent the {name}: the kernel does not tell the target or its parent"],
@@ -1982,6 +2098,7 @@ def _crash(v: _View, name: str, prefix: list[str], extra: list[str]) -> Diagnosi
     evidence = prefix + [f"{name} means {CRASH_SIGNALS[name]}", *(hint.text for hint in hints)]
     if v.rec.faults:
         evidence.append("faulthandler wrote the Python stack at the crash (shown below)")
+    evidence += _signal_lines(v)
     said = {hint.kind for hint in hints if v.near_end(hint.t)}
     title = f"crash in native code ({name})"
     # An exit code that stands for the signal (`prefix`) is less than the signal itself.
@@ -2064,8 +2181,31 @@ def _exit_code(v: _View, code: int, note: str | None = None) -> Diagnosis:
         f"The command ended by itself with exit code {code}. Nothing killed it: its own "
         "error output is the place to look."
     )
+    title, facts = None, {}
+    asked = _asked(v)
+    if asked is not None:  # and the output shows an error, which _stopped() has left to this
+        (first, *_), gap = asked
+        name = first.get("name")
+        facts = {"stop_signal": name, "grace": round(gap, 3)}
+        title = f"exited with an error {fmt_secs(gap)} after a stop request ({name})"
+        summary += (
+            f" {name} had asked it to stop {fmt_secs(gap)} before that. Whether the error has "
+            "to do with it is not recorded: a program can answer a signal, go on, and fail "
+            "later by itself."
+        )
+        for error in _own_errors(v, first["t"])[-1:]:
+            evidence.append(f"the output shows an error after {name}: {_quoted(error)}")
     evidence += [line for line in (note, *_signal_lines(v), _trend(v)) if line]
-    return _make(v, "exit-code", summary, None, evidence=evidence, unseen=[CAUGHT_UNSEEN])
+    return _make(
+        v,
+        "exit-code",
+        summary,
+        None,
+        title=title,
+        evidence=evidence,
+        unseen=[CAUGHT_UNSEEN],
+        facts=facts,
+    )
 
 
 def _running_elsewhere(v: _View) -> Diagnosis:
@@ -2142,7 +2282,7 @@ def classify(rec: Record, now: float | None = None) -> Diagnosis:
         return _exit_code(v, -1)
     names = {**SIGNAL_NUMBERS, **(MACOS_SIGNAL_NUMBERS if v.mac else LINUX_SIGNAL_NUMBERS)}
     name = names.get(code - 128)
-    if name is None or _stop_gap(v) is not None:
+    if name is None or (name in STOP_SIGNALS and _asked(v) is not None):
         return _exit_code(v, code)
     if name == "SIGHUP":
         # A hangup of the terminal or the session reaches whykilled as well.
