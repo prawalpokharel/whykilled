@@ -532,13 +532,19 @@ def took(call, seconds):
     call()
     return round(time.monotonic() - began, 1)
 
+def unshare():
+    try:
+        os.unshare(0)
+    except PermissionError:
+        pass  # a container may forbid the call; it has waited all the same
+
 def fork():
     pid = os.fork()
     if pid == 0:
         os._exit(0)
     os.waitpid(pid, 0)
 
-print(took(lambda: os.unshare(0), 1.6) >= 1.6, took(fork, 600) < 60)
+print(took(unshare, 1.6) >= 1.6, took(fork, 600) < 60)
 """
     done, _ = run_script(tmp_path, source, flags=("-W", "ignore"), timeout=120)
     assert (done.returncode, done.stdout, done.stderr) == (0, "True True\n", "")
