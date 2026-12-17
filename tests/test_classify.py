@@ -952,6 +952,57 @@ def test_the_same_record_read_much_later_is_not_running():
     assert classify(b.build()).cause == "vanished"
 
 
+ELSEWHERE = {
+    "another container": ({"pid_ns": "pid:[4026539999]"}, 5.0),
+    "another machine": ({"host": "node-17", "boot_id": "0f1e"}, 90.0),
+}
+
+
+@pytest.mark.parametrize("place", ELSEWHERE)
+def test_a_run_that_still_writes_elsewhere_has_not_been_killed(place):
+    # On the login node of a cluster, say: the job runs on another machine and the folder
+    # is shared. Its processes cannot be looked up, only whether the record still grows.
+    there, silence = ELSEWHERE[place]
+    b = RecordBuilder(supervisor_pid=os.getpid(), **{**pid_space(), **there})
+    b.baseline(cg=cg(20 * MIB), host=ROOMY)
+    rec = steady(b).build()
+    d = classify(rec, now=b.START + 10.4)
+    assert d.cause == "running" and d.confidence is None
+    assert d.title == "still running, as far as the record shows"
+    assert "was still running 0.40 s ago" in d.headline
+    assert "cannot be looked up from here" in d.summary
+    assert f"after {fmt_secs(silence)} without a new entry it counts as over" in d.summary
+    assert d.facts["place"] == place and d.facts["last_entry_age"] == 0.4
+    assert not any("whykilled was not running then" in item for item in d.unseen)
+    if place == "another machine":
+        assert "(node-17)" in d.summary and d.settles_in is None
+    else:
+        assert d.settles_in == pytest.approx(silence - 0.4)
+    assert classify(rec, now=b.START + 9.0).cause == "running"  # the clock there is ahead
+    late = classify(rec, now=b.START + 10.0 + silence + 0.1)
+    assert late.cause == "vanished" and "place" not in late.facts
+    # whykilled stopped writing and a Python process of the job did not: whykilled is gone.
+    b.py[b.child_pid] = stack_samples(b.child_pid, [1.0, 9.9, 10.0 + silence + 5.0])
+    d = classify(b.build(), now=b.START + 10.0 + silence + 5.1)
+    assert d.cause == "supervisor-gone" and "the job ran on" in d.summary
+
+
+def test_an_unfinished_run_of_a_machine_with_this_name_may_be_from_before_a_restart():
+    b = RecordBuilder(supervisor_pid=os.getpid(), **{**pid_space(), "boot_id": "0f1e"})
+    b.baseline(cg=cg(20 * MIB), host=ROOMY)
+    d = classify(steady(b).build(), now=b.START + 20.0)
+    assert d.cause == "running"
+    assert "another machine of the same name, or on this one before it was restarted" in d.summary
+
+
+def test_a_long_interval_allows_for_a_longer_silence():
+    b = RecordBuilder(interval=30.0, **{**pid_space(), "pid_ns": "pid:[4026539999]"})
+    b.baseline(cg=cg(20 * MIB), host=ROOMY)
+    rec = steady(b).build()
+    assert classify(rec, now=b.START + 280.0).cause == "running"
+    assert classify(rec, now=b.START + 320.0).cause == "vanished"
+
+
 def test_an_empty_record():
     d = classify(Record(path="/nowhere"))
     assert d.cause == "unknown" and "no readable record" in d.headline

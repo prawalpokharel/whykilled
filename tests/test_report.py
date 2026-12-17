@@ -118,6 +118,23 @@ def test_deep_stacks_and_cut_stacks_say_what_is_left_out():
     assert "    ... outer frames not shown" in text_of(b)
 
 
+def test_a_sample_without_a_stack_does_not_hide_the_stack_before_it():
+    # Taken while no thread ran Python code, as when the interpreter starts or ends.
+    b = killed()
+    empty = StackSample(START + 10.1, {})
+    b.py[100] = python(100, [StackSample(START + 7.0, {1: stack("solve", "<module>")}), empty])
+    text = flat(text_of(b))
+    assert "pid 100, thread MainThread, sampled 3.20 s before the end" in text
+    assert "note: no thread was running Python code in the samples after that one." in text
+    assert "no sample was taken" not in text
+    rec = b.build()
+    assert to_json(rec, classify(rec))["stack"]["frames"][-1]["func"] == "solve"
+    b.py[100] = python(100, [empty])
+    assert "none: no thread was running Python code when the samples were taken" in flat(text_of(b))
+    rec = b.build()
+    assert to_json(rec, classify(rec))["stack"] is None
+
+
 def test_an_old_last_sample_is_explained():
     b = killed()
     b.py[100] = python(100, [StackSample(START + 4.0, {1: stack("solve", "<module>")})])

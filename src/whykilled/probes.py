@@ -605,20 +605,22 @@ BSDINFO_SIZE = 136  # sizeof(struct proc_bsdinfo)
 BSDINFO_START = 120  # offset of pbi_start_tvsec; pbi_start_tvusec follows it
 
 
-def _start_linux(pid: int, root: str) -> float | None:
+def _start_ticks(pid: int, root: str) -> int | None:
+    """Linux: when process `pid` started, in clock ticks since the machine did."""
     stat = _read_text(_join(root, f"/proc/{pid}/stat"))
-    boot = _read_text(_join(root, "/proc/stat"))
-    if not stat or not boot or ")" not in stat:
-        return None
-    fields = stat.rsplit(")", 1)[1].split()
-    match = re.search(r"^btime (\d+)$", boot, re.M)
-    if len(fields) < 20 or not match or not fields[19].isdigit():
+    fields = stat.rsplit(")", 1)[-1].split() if stat else []
+    return int(fields[19]) if len(fields) >= 20 and fields[19].isdigit() else None  # field 22
+
+
+def _start_linux(pid: int, root: str) -> float | None:
+    ticks = _start_ticks(pid, root)
+    boot = re.search(r"^btime (\d+)$", _read_text(_join(root, "/proc/stat")) or "", re.M)
+    if ticks is None or not boot:
         return None
     try:
-        ticks = os.sysconf("SC_CLK_TCK")
+        return int(boot.group(1)) + ticks / os.sysconf("SC_CLK_TCK")
     except (ValueError, OSError):
         return None
-    return int(match.group(1)) + int(fields[19]) / ticks  # field 22 of the whole line
 
 
 def _start_mac(pid: int) -> float | None:
@@ -711,10 +713,15 @@ def _boot_session() -> str | None:
     return value.value.decode("ascii", "replace") or None
 
 
-def pid_space(root: str = "/") -> dict[str, str | None]:
+def pid_space(root: str = "/") -> dict[str, str | int | None]:
     """Where a process id of this moment means something: on this machine until its next
-    start and, on Linux, in this pid namespace. A container has a namespace of its own."""
-    boot = pid_ns = None
+    start and, on Linux, in this pid namespace. A container has a namespace of its own.
+
+    The kernel gives the number of a namespace that has ended to a later one, so a container
+    often has the number of the container before it. A namespace lasts as long as its first
+    process, and the start of that process tells the two apart.
+    """
+    boot = pid_ns = since = None
     if sys.platform == "darwin":
         boot = _boot_session()
     else:
@@ -723,7 +730,9 @@ def pid_space(root: str = "/") -> dict[str, str | None]:
             pid_ns = os.readlink(_join(root, "/proc/self/ns/pid"))
         except OSError:
             pid_ns = None
-    return {"host": socket.gethostname(), "boot_id": boot, "pid_ns": pid_ns}
+        since = _start_ticks(1, root)
+    host = socket.gethostname()
+    return {"host": host, "boot_id": boot, "pid_ns": pid_ns, "pid_ns_start": since}
 
 
 # ------------------------------------------------------------------------------------ GPU

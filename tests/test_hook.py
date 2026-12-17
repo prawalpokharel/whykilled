@@ -256,7 +256,8 @@ def test_many_forks_in_a_row_stay_quiet(tmp_path):
     # Python 3.12 counts threads before the hook's fork handlers have let the sampler's
     # thread end, and 3.13 counts them after the handler that starts it again. Either way
     # the job sees a warning that its own code did not cause. Rare on 3.12, so fork often.
-    done, run_dir = run_script(tmp_path, MANY_FORKS, "300", flags=("-W", "always"))
+    # On a busy machine each of them can take a tenth of a second.
+    done, run_dir = run_script(tmp_path, MANY_FORKS, "300", flags=("-W", "always"), timeout=600)
     assert done.returncode == 0 and done.stdout == "forked\n", done.stderr
     # A fork waits for the thread for a limited time. On a Mac with more work than it can do,
     # a thread that has ended may be counted for longer (one fork in 300 at a load of 54).
@@ -655,7 +656,7 @@ def test_other_interpreters_do_not_crash_and_leave_the_record_alone(tmp_path):
     done, run_dir = run_script(tmp_path, INTERPRETERS, WHYKILLED_STACK_INTERVAL="0.005")
     assert done.returncode == 0 and done.stdout == "done\n", done.stderr
     rec = next(iter(load_record(run_dir).py.values()))
-    stacks = [funcs(s) for s in rec.samples]
+    stacks = [funcs(s) for s in rec.samples if s.threads]  # none before the script's first line
     assert any("alone_again" in names for names in stacks), stacks[-3:]  # it went on
     assert all("?" not in names for names in stacks), stacks[-3:]
     assert rec.blind is None and rec.exit_t is not None

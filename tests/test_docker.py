@@ -194,6 +194,10 @@ def test_docker_kill_is_read_from_the_record_that_outlives_the_container(image, 
     volume = f"{name}-records"
     try:
         start_with_a_volume(image, name, volume, "busy.py", "step 20")
+        # From a second container nothing of the job can be seen but that the record grows.
+        report = report_from_the_volume(image, volume)
+        assert report["cause"] == "running", report["summary"]
+        assert report["facts"]["place"] == "another container"
         # SIGKILL to whykilled, the container's first process. The kernel then kills every
         # other process of the container, so nothing is left to write an exit entry.
         assert docker("kill", name).returncode == 0

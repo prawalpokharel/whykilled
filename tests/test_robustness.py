@@ -453,7 +453,7 @@ def test_standard_streams_that_are_closed_stay_out_of_the_record(base, tmp_path,
         return result.read_text()
 
     expected = " ".join("no" if fd in closed else "yes" for fd in (0, 1, 2))
-    assert outcome("env") == expected
+    assert outcome() == expected
     assert outcome(*cli("run", "--")) == expected
     run = list_runs(base)[-1]
     for path in run.iterdir():

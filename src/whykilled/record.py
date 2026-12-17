@@ -205,12 +205,22 @@ def prune_runs(base: Path, keep: int) -> int:
     return removed
 
 
-def same_pid_space(meta: dict) -> bool:
-    """Do the process ids in this record mean something here and now? Not when the run was
-    on another machine, before a restart of this one, or in another container."""
+HERE, BESIDE, AWAY = "here", "another container", "another machine"
+
+
+def place_of(meta: dict) -> str:
+    """Where a run is or was, seen from here.
+
+    HERE: the process ids in its record mean something. BESIDE: on this machine, in another
+    pid namespace. AWAY: on another machine, or on this one before it was restarted.
+    """
     here = pid_space()
     key = "host" if here["boot_id"] is None else "boot_id"  # a host name can change
-    return meta.get(key) == here[key] and meta.get("pid_ns") == here["pid_ns"]
+    if meta.get(key) != here[key]:
+        return AWAY
+    since = meta.get("pid_ns_start")
+    same = since is None or here["pid_ns_start"] in (None, since)
+    return HERE if same and meta.get("pid_ns") == here["pid_ns"] else BESIDE
 
 
 def _in_use(path: Path) -> bool:
@@ -224,7 +234,7 @@ def _in_use(path: Path) -> bool:
         return False
     meta = _read_json(path / "meta.json") or {}
     pid = meta.get("supervisor_pid")
-    if isinstance(pid, int) and same_pid_space(meta):
+    if isinstance(pid, int) and place_of(meta) == HERE:
         return pid_alive(pid)
     try:
         newest = max(os.stat(entry).st_mtime for entry in os.scandir(path))
@@ -461,7 +471,9 @@ class PyRecord:
 
     @property
     def last(self) -> StackSample | None:
-        return self.samples[-1] if self.samples else None
+        """The last sample that shows a stack. One taken while no thread runs Python code,
+        as before the first line of the program, shows none."""
+        return next((sample for sample in reversed(self.samples) if sample.threads), None)
 
 
 @dataclass
@@ -713,7 +725,7 @@ def _meta(raw: dict | None) -> dict:
     for key in ("boot_id", "pid_ns", "mem_kind", "kernel_log", "gpu_tool", "job_group"):
         if isinstance(raw.get(key), str):
             out[key] = clean_text(raw[key])
-    for key in ("format", "supervisor_pid"):
+    for key in ("format", "supervisor_pid", "pid_ns_start"):
         if _int(raw.get(key)) is not None:
             out[key] = raw[key]
     started = _time(raw.get("started"))

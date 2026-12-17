@@ -2,7 +2,7 @@
 
     python scripts/overhead.py [--rounds 30] [--seconds 0.4]
 
-Six things are measured.
+Seven things are measured.
 
 1. The cost of one stack sample, timed inside a job whose main thread is parked at a known
    stack depth.
@@ -17,11 +17,14 @@ Six things are measured.
    and makes a piped Python stdout line-buffered.
 5. How long the sampler has to wait for the interpreter lock beside busy Python threads,
    as the longest time between two samples.
-6. The supervisor itself: start-up time, the CPU cost of one memory sample, its own memory
+6. One os.fork(): the sampler stops before it and starts again after it, in the parent and
+   in the child, and the child opens a record of its own.
+7. The supervisor itself: start-up time, the CPU cost of one memory sample, its own memory
    and that of its two witness processes.
 
-CPU time is process CPU time read inside the job, which includes the sampler thread.
-Wall-clock time is not compared: on a busy machine it measures the other jobs.
+CPU time is process CPU time read inside the job, which includes the sampler thread. Only
+forks and start-up are given in wall-clock time, as the best of many runs: on a busy machine
+it measures the other jobs.
 """
 
 from __future__ import annotations
@@ -177,6 +180,21 @@ for _ in range(count):
 together.wait()
 start = time.time()
 print(start, start + seconds, file=sys.stderr)
+"""
+
+# Prints the wall-clock seconds from a fork until its child has ended and is collected.
+FORKS = """
+import os, sys, time
+
+count = int(sys.argv[1])
+time.sleep(0.1)
+start = time.perf_counter()
+for _ in range(count):
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0)
+    os.waitpid(pid, 0)
+print((time.perf_counter() - start) / count, file=sys.stderr)
 """
 
 Timing = tuple[float, float, int]  # CPU of the job, CPU of every process, stack samples
@@ -412,6 +430,23 @@ def beside_threads(bench: Bench, runs: int, seconds: float) -> None:
     print()
 
 
+def forking(bench: Bench, runs: int, count: int = 200) -> None:
+    command = [bench.python, "-c", FORKS, str(count)]
+    hooked = {**hook_env(bench.hook_dir, "0.1"), "WHYKILLED_FAULTHANDLER": "1"}
+    configs = {"without the sampler": plain_env(), "beside the sampler": hooked}
+    best = dict.fromkeys(configs, float("inf"))
+    for _ in range(runs):
+        for name, env in configs.items():
+            done = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
+            best[name] = min(best[name], float(done.stderr.split()[-1]))
+        count_samples(bench.hook_dir)
+    print("one os.fork(), until its child has ended and is collected: wall clock,")
+    print(f"best of {runs} runs of {count} forks")
+    for name, cost in best.items():
+        print(f"  {name:20} {1000 * cost:7.2f} ms")
+    print()
+
+
 def witness_memory(probe: Probe, supervisor: int, command: int) -> list[int]:
     """The bytes that each witness process has for itself alone.
 
@@ -499,6 +534,7 @@ def main() -> int:
         cpu_bound(bench, args.rounds, args.seconds)
         printing(bench, max(5, args.rounds // 3), args.lines, 3 * args.lines)
         beside_threads(bench, max(3, args.rounds // 3), 5.0)
+        forking(bench, args.rounds)
         supervisor(bench)
         print(f"\nload average at the end: {os.getloadavg()[0]:.1f}")
     return 0

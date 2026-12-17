@@ -7,16 +7,18 @@ import json
 import math
 import os
 import sys
+import time
 from pathlib import Path
 
 from . import __version__
-from .classify import classify
-from .record import base_dir, find_run, list_runs, load_record
+from .classify import Diagnosis, classify
+from .record import Record, base_dir, find_run, list_runs, load_record
 from .report import render, to_json
 from .text import fmt_command, fmt_day, fmt_secs, visible
 
 MIN_INTERVAL, MAX_INTERVAL = 0.05, 3600.0  # memory samples: never a busy loop, never none
 MIN_STACK_INTERVAL = 0.001
+PATIENCE = 10.0  # seconds that `why` waits at most to see whether a run goes on
 
 EPILOG = """\
 examples:
@@ -152,6 +154,32 @@ def _unreadable(path: object, exc: BaseException) -> str:
     return f"whykilled: cannot read the record in {visible(str(path))}: {detail}"
 
 
+def _read_run(path: Path) -> tuple[Record, Diagnosis]:
+    """A record and its diagnosis, settled where a moment of patience can settle it.
+
+    A run in another container of this machine cannot be looked up, and one that was killed
+    a moment ago looks like one that goes on. Wait for its next entry, or until there should
+    have been one.
+    """
+    record = load_record(path)
+    diagnosis = classify(record)
+    wait = diagnosis.settles_in
+    if wait is None or wait > PATIENCE:
+        return record, diagnosis
+    print(
+        "whykilled: waiting a moment to see whether this run still writes to its record",
+        file=sys.stderr,
+    )
+    seen, until = record.supervisor_last(), time.monotonic() + wait + 0.1
+    while diagnosis.settles_in is not None and time.monotonic() < until:
+        time.sleep(0.25)
+        record = load_record(path)
+        diagnosis = classify(record)
+        if record.supervisor_last() != seen:
+            break
+    return record, diagnosis
+
+
 def _why(args: argparse.Namespace) -> int:
     if args.lines < 0:
         print("whykilled why: --lines cannot be negative", file=sys.stderr)
@@ -175,8 +203,7 @@ def _why(args: argparse.Namespace) -> int:
             )
         return 1
     try:
-        record = load_record(path)
-        diagnosis = classify(record)
+        record, diagnosis = _read_run(path)
         if args.json:
             text = json.dumps(to_json(record, diagnosis, lines=args.lines), indent=2) + "\n"
         else:
@@ -204,7 +231,8 @@ def _list(args: argparse.Namespace) -> int:
                     path.name,
                     fmt_day(record.started),
                     fmt_secs(diagnosis.facts.get("duration")),
-                    diagnosis.cause,
+                    # Elsewhere, and cannot be looked up: `why` says more.
+                    diagnosis.cause + ("?" if "place" in diagnosis.facts else ""),
                     fmt_command(record.meta.get("argv") or [], 60),
                 )
             )

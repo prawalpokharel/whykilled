@@ -1,8 +1,9 @@
 """Turn a record into a likely cause, with the evidence for it.
 
-`classify` is a pure function of the record. It never claims more than the record
-shows: every cause is "likely", every evidence line quotes a recorded number, and
-what could not be seen is listed next to it.
+`classify` goes by the record alone, except that it looks up whether the processes of an
+unfinished run are still there. It never claims more than the record shows: every cause is
+"likely", every evidence line quotes a recorded number, and what could not be seen is
+listed next to it.
 """
 
 from __future__ import annotations
@@ -11,8 +12,8 @@ import re
 import time
 from dataclasses import dataclass, field
 
-from .probes import KMSG_KILL, process_start
-from .record import Record, pid_alive, same_pid_space
+from .probes import KMSG_KILL, pid_space, process_start
+from .record import AWAY, BESIDE, HERE, Record, pid_alive, place_of
 from .text import fmt_bytes, fmt_clock, fmt_command, fmt_pct, fmt_secs
 
 SIGKILL = 9
@@ -31,6 +32,10 @@ OOM_SHARE = 0.5  # share of the host's used memory a job must hold to be named a
 GRACE_HIGH = 120.0  # seconds: a stop request this close before SIGKILL is surely its first step
 GRACE_MAX = 900.0  # seconds: one further back is not counted as the first step of the kill
 OUTLIVED = 5.0  # seconds of stack samples after whykilled's last entry that show the job ran on
+# The processes of a run in another container or on another machine cannot be looked up. It
+# writes an entry per interval while it goes on, so it counts as over after this many seconds
+# and intervals without one. A network file system can hold entries back for a while.
+SILENCE = {BESIDE: (5.0, 10), AWAY: (90.0, 20)}
 
 # Default waits between the stop signal and SIGKILL, from each tool's documentation.
 GRACE_DEFAULTS = (
@@ -226,6 +231,8 @@ class Diagnosis:
     unseen: list[str] = field(default_factory=list)  # what could not be observed
     checks: list[str] = field(default_factory=list)  # what to look at next
     facts: dict = field(default_factory=dict)
+    # For a run in another container that seems to go on: when that will be certain, in seconds.
+    settles_in: float | None = None
 
 
 @dataclass
@@ -308,16 +315,17 @@ class _View:
         self.cg_max = _counter(self.cg, "ev", "max")
         self.host_kills = _counter(self.host, None, "oom_kill")
         self.signals = _signals(rec)
+        self.place = place_of(self.meta)
         self.running = self._running()
         self.kill_time = self._kill_time()
 
     def _running(self) -> bool:
         if self.exit is not None or self.rec.first("end") is not None:
             return False
+        if self.place != HERE:
+            return self.silent_for is not None and self.silent_for < self.silence
         pid = self.meta.get("supervisor_pid")
-        if not isinstance(pid, int) or not same_pid_space(self.meta):
-            return False
-        if not pid_alive(pid):
+        if not isinstance(pid, int) or not pid_alive(pid):
             return False
         started = process_start(pid)
         if started is not None and self.start is not None:
@@ -328,6 +336,18 @@ class _View:
             return False
         allowed = max(30.0, 20.0 * float(self.meta.get("interval") or 0.5))
         return self.now - self.last_t < allowed
+
+    @property
+    def silent_for(self) -> float | None:
+        """Seconds since whykilled itself last wrote. The clock of another machine may differ."""
+        last = self.rec.supervisor_last()
+        return None if last is None else max(0.0, self.now - last)
+
+    @property
+    def silence(self) -> float:
+        """Seconds without an entry after which a run that is elsewhere counts as over."""
+        least, entries = SILENCE[self.place]
+        return max(least, entries * float(self.meta.get("interval") or 0.5))
 
     def _kill_time(self) -> float | None:
         """When an OOM-kill counter rose for the end of this run, if a reading shows it."""
@@ -1120,8 +1140,10 @@ def _headline(v: _View) -> str:
     after = f" after {fmt_secs(v.duration)}" if v.duration is not None else ""
     ex = v.exit
     if ex is None:
-        if v.running:
+        if v.running and v.place == HERE:
             return f"`{command}` is still running ({fmt_secs(v.duration)} so far)"
+        if v.running:
+            return f"`{command}` was still running {fmt_secs(v.silent_for)} ago"
         return f"`{command}`: the record stops{after} with no exit entry"
     if ex.get("signal") is not None:
         name = ex.get("name") or f"signal {ex['signal']}"
@@ -1482,7 +1504,7 @@ def _still_running(v: _View) -> tuple[int, str] | None:
     A pid counts only when the process behind it started when the record says that one
     did, so a process that got the pid later is not taken for it.
     """
-    if not same_pid_space(v.meta):
+    if v.place != HERE:
         return None
     candidates: list[tuple[int, float, float, str]] = []
     child, spawn = v.rec.child_pid, v.rec.first("spawn")
@@ -1881,6 +1903,34 @@ def _exit_code(v: _View, code: int) -> Diagnosis:
     )
 
 
+def _running_elsewhere(v: _View) -> Diagnosis:
+    """The run is in another container or on another machine, and wrote something just now."""
+    age = v.silent_for or 0.0
+    if v.place == BESIDE:
+        where = "in another container of this machine"
+    elif v.meta.get("host") == pid_space()["host"]:
+        where = "on another machine of the same name, or on this one before it was restarted"
+    else:
+        where = f"on another machine ({v.meta.get('host') or 'name not recorded'})"
+    summary = (
+        f"The record has no end, and its last entry is {fmt_secs(age)} old. The run is {where}, "
+        "so its processes cannot be looked up from here. A run that is killed there stops "
+        f"writing: after {fmt_secs(v.silence)} without a new entry it counts as over."
+    )
+    diagnosis = _make(
+        v,
+        "running",
+        summary,
+        None,
+        title="still running, as far as the record shows",
+        evidence=[line for line in (_trend(v), _usage_line(v)) if line],
+        facts={"place": v.place, "last_entry_age": round(age, 3)},
+    )
+    if v.place == BESIDE:
+        diagnosis.settles_in = v.silence - age
+    return diagnosis
+
+
 def classify(rec: Record, now: float | None = None) -> Diagnosis:
     """Name the likely cause of the end of the run stored in `rec`."""
     v = _View(rec, now)
@@ -1894,6 +1944,8 @@ def classify(rec: Record, now: float | None = None) -> Diagnosis:
         )
     ex = v.exit
     if ex is None:
+        if v.running and v.place != HERE:
+            return _running_elsewhere(v)
         if v.running:
             return _make(
                 v,

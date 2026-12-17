@@ -670,6 +670,34 @@ def test_why_while_the_job_is_running(base, tmp_path):
         proc.communicate(timeout=60)
 
 
+def test_why_and_list_for_a_run_in_another_container(base, tmp_path):
+    proc = start_cli("run", "--", PY, script(tmp_path, SPIN), base=base)
+    child = None
+    try:
+        child = int(read_line(proc, "pid "))
+        wait_for(lambda: sampled(base, child, "crunch"))
+        (run,) = list_runs(base)
+        meta = json.loads((run / "meta.json").read_text())
+        (run / "meta.json").write_text(json.dumps({**meta, "pid_ns": "pid:[4026539999]"}))
+        report = why_json(base)
+        assert report["cause"] == "running", report["summary"]
+        assert report["facts"]["place"] == "another container"
+        assert "was still running" in report["headline"]
+        assert run_cli("list", base=base).stdout.splitlines()[1].split()[5] == "running?"
+    finally:
+        proc.kill()
+        if child is not None:
+            os.kill(child, signal.SIGKILL)
+        proc.communicate(timeout=60)
+    # Asked right after the kill, when the last entry is no older than that of a live run:
+    # `why` waits until the next one should have come.
+    started = time.monotonic()
+    done = run_cli("why", "--json", base=base)
+    assert json.loads(done.stdout)["cause"] == "vanished"
+    assert "waiting a moment" in done.stderr and time.monotonic() - started > 3
+    assert run_cli("list", base=base).stdout.splitlines()[1].split()[5] == "vanished"
+
+
 def test_list_keep_and_prefix_lookup(base):
     for code in (0, 3, 5):
         run_cli("run", "--keep", "2", "--", PY, "-c", f"import sys; sys.exit({code})", base=base)

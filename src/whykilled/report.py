@@ -7,7 +7,7 @@ import os
 import textwrap
 
 from .classify import Diagnosis
-from .record import Frame, PyRecord, Record, StackSample
+from .record import Frame, PyRecord, Record
 from .text import fmt_command, fmt_day, fmt_secs
 
 WIDTH = 100
@@ -97,15 +97,17 @@ def _age(end: float | None, t: float) -> str:
 def _process_block(
     rec: Record, py: PyRecord, end: float | None, all_threads: bool, limit: int
 ) -> list[str]:
-    sample: StackSample | None = py.last
+    sample = py.last
     title = f"pid {py.pid}"
     if py.argv and py.pid != rec.child_pid:
         argv = [os.path.basename(py.argv[0]), *py.argv[1:]]
         title += f" `{fmt_command(argv, 60)}`"
     blind = _why_blind(py)
-    if sample is None or not sample.threads:
+    if sample is None:
         interval = py.interval or rec.meta.get("stack_interval") or 0
         reason = blind or f"it ended before the first sample (one every {interval} s)"
+        if py.samples and not blind:
+            reason = "no thread was running Python code when the samples were taken"
         return [f"  {title}", *_wrap("    none: ", reason)]
     tids = list(sample.threads)
     main = tids[0]
@@ -121,6 +123,9 @@ def _process_block(
     interval = float(py.interval or 0.1)
     if blind:
         lines.extend(_wrap("    note: ", f"no stack was taken after that: {blind}."))
+    elif sample is not py.samples[-1]:
+        reason = "no thread was running Python code in the samples after that one."
+        lines.extend(_wrap("    note: ", reason))
     elif end is not None and end - sample.t > max(1.0, 10 * interval) and py.exit_t is None:
         lines.extend(
             _wrap(
@@ -270,8 +275,8 @@ def to_json(rec: Record, diag: Diagnosis, lines: int = 15) -> dict:
     end = diag.facts.get("ended")
     stack = None
     py = pick_python(rec)
-    if py is not None and py.last is not None and py.last.threads:
-        sample = py.last
+    sample = py.last if py is not None else None
+    if py is not None and sample is not None:
         tid = next(iter(sample.threads))
         stack = {
             "pid": py.pid,

@@ -12,8 +12,12 @@ from pathlib import Path
 import pytest
 
 from conftest import wait_for
+from whykilled import record
 from whykilled.probes import pid_space
 from whykilled.record import (
+    AWAY,
+    BESIDE,
+    HERE,
     RUNS,
     OutputRing,
     RunWriter,
@@ -28,8 +32,8 @@ from whykilled.record import (
     load_record,
     new_run_dir,
     pid_alive,
+    place_of,
     prune_runs,
-    same_pid_space,
 )
 
 
@@ -248,6 +252,10 @@ OTHER_PLACES = {
     "this machine before a restart": {**pid_space(), "boot_id": "0f1e"},
     "another container on this machine": {**pid_space(), "pid_ns": "pid:[4026539999]"},
 }
+if sys.platform.startswith("linux"):
+    # The kernel gives the number of a namespace that has ended to a later one.
+    earlier = {**pid_space(), "pid_ns_start": 10**12}
+    OTHER_PLACES["a container whose number this one has got"] = earlier
 
 
 @pytest.mark.parametrize("place", OTHER_PLACES)
@@ -272,11 +280,20 @@ def test_prune_spares_a_run_that_another_machine_is_still_writing(tmp_path, plac
 def test_where_a_pid_means_something(tmp_path):
     here = pid_space()
     assert here["host"] and here["boot_id"]
-    assert (here["pid_ns"] is not None) == sys.platform.startswith("linux")
-    assert same_pid_space(here) and same_pid_space({**here, "host": "renamed"})
-    assert not same_pid_space({}) and not same_pid_space({"host": here["host"]})
-    for place in OTHER_PLACES.values():
-        assert not same_pid_space(place)
+    for key in ("pid_ns", "pid_ns_start"):
+        assert (here[key] is not None) == sys.platform.startswith("linux")
+    assert place_of(here) == place_of({**here, "host": "renamed"}) == HERE
+    assert place_of({}) == place_of({"host": here["host"]}) == AWAY
+    for name, place in OTHER_PLACES.items():
+        assert place_of(place) == (BESIDE if "container" in name else AWAY), name
+
+
+def test_a_namespace_number_that_was_given_out_again(monkeypatch):
+    here = {"host": "a", "boot_id": "0f1e", "pid_ns": "pid:[4026535711]", "pid_ns_start": 1021591}
+    monkeypatch.setattr(record, "pid_space", lambda: here)
+    assert place_of(here) == HERE
+    assert place_of({**here, "pid_ns_start": 1019694}) == BESIDE  # it was another container
+    assert place_of({**here, "pid_ns_start": None}) == HERE  # /proc/1 may be hidden
 
 
 def _state(pid: int) -> str:
