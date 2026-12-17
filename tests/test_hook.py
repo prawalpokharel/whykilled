@@ -374,8 +374,11 @@ def os_fork():
     os.waitpid(pid, 0)
 
 def subprocess_with_preexec_fn():
-    subprocess.run(["/bin/sh", "-c", ":"], preexec_fn=lambda: None)
+    process = subprocess.Popen(["/bin/sh", "-c", ":"], preexec_fn=lambda: None)
+    kept.append(process)  # Python drops what is raised in Popen.__del__
+    process.wait()
 
+kept = []
 print("ready", flush=True)
 try:
     while True:
@@ -756,7 +759,7 @@ def before_the_restart():
     second = os.path.join(os.environ["WHYKILLED_RUN_DIR"], "py-%d.1" % os.getpid())
     while not os.path.exists(second):
         work(1000)
-        work(2000)
+        time.sleep(0.002)  # a loop of short system calls would keep the lock from the sampler
 
 def after_the_restart():
     time.sleep(0.5)
@@ -996,18 +999,28 @@ print(*sys.builtin_module_names)
 
 def test_subprocess_gets_the_real_module_in_place_of_the_stand_in(tmp_path):
     source = """
-import inspect, sys
+import inspect, sys, warnings  # importlib.machinery loads the last one by itself on 3.14
 
 inspect.getmodule(inspect.currentframe())  # looks at the attributes of every module
-for name, module in list(sys.modules.items()):
+# So does a program that looks for plugins. It makes no copy of the list first, and an
+# import would change the list while it goes through it.
+for name, module in sys.modules.items():
     getattr(module, "no_such_name", None)
-import _posixsubprocess, subprocess
+
+def complaint(module):
+    try:
+        module.no_such_name
+    except AttributeError as exc:
+        return str(exc)
+
+import _posixsubprocess as first
+said = complaint(first)
+import subprocess, _posixsubprocess
 
 assert sys.modules["_posixsubprocess"] is _posixsubprocess and _posixsubprocess.__spec__
-try:
-    _posixsubprocess.no_such_name
-except AttributeError as exc:
-    print(exc)
+assert first.fork_exec is _posixsubprocess.fork_exec
+assert said == complaint(_posixsubprocess)
+print(said)
 print(subprocess.run([sys.executable, "-S", "-c", "print(1)"], capture_output=True).stdout)
 """
     done, _ = run_script(tmp_path, source)

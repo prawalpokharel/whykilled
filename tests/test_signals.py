@@ -266,7 +266,8 @@ def test_a_signal_sent_by_the_command_line_reaches_the_job_once(base, tmp_path, 
     job = [PY, script(tmp_path, COUNTS)]
     proc = start_cli("run", "-q", "--no-gpu", "--", *job, base=base, start_new_session=True)
     pid = int(read_line(proc, "pid ").split()[0])
-    words = {p: line for p, _, _, line in processes()}
+    # In lower case: a Python that is a macOS framework runs as `Python`.
+    words = {p: line.lower() for p, _, _, line in processes()}
     assert words[proc.pid].strip() == f"whykilled run -q --no-gpu (pid {pid})"
     if LINUX:  # what `pkill whykilled` and `killall` go by
         assert Path(f"/proc/{proc.pid}/comm").read_text() == "whykilled\n"

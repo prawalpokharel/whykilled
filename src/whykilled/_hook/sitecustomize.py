@@ -655,8 +655,10 @@ def _wrap_fork_exec_when_used():
     stand_in = type(sys)(name)
 
     def load(attribute):
-        if attribute.startswith("__"):
-            raise AttributeError(attribute)
+        if attribute != "fork_exec":  # the one thing in there
+            # Nothing is loaded for a program that asks every module for something: that
+            # would change sys.modules while the program is going through it.
+            raise AttributeError("module %r has no attribute %r" % (name, attribute))
         if sys.modules.get(name) is stand_in:
             del sys.modules[name]
         module = __import__(name)

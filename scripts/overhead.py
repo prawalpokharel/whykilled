@@ -15,8 +15,9 @@ Seven things are measured.
    its interval is what this comparison cannot resolve.
 4. A loop that prints lines to a pipe, because `whykilled run` copies the output through
    and makes a piped Python stdout line-buffered.
-5. How long the sampler has to wait for the interpreter lock beside busy Python threads,
-   as the longest time between two samples.
+5. How long the sampler has to wait for the interpreter lock beside busy Python threads, and
+   beside one that makes short system calls all the time, as the longest time between two
+   samples.
 6. One os.fork(): the sampler stops before it and starts again after it, in the parent and
    in the child, and the child opens a record of its own.
 7. The supervisor itself: start-up time, the CPU cost of one memory sample, its own memory
@@ -162,11 +163,14 @@ for pair in range(pairs):
 """
 
 # Keeps a number of threads busy that all need the interpreter lock. Prints the time when
-# they have all started, and the time when they stop.
+# they have all started, and the time when they stop. With a third argument they also make a
+# system call about every 0.1 ms. Each gives the lock up for so short a time that a thread
+# which waits for it can wake up too late.
 BUSY_THREADS = """
-import sys, threading, time
+import os, sys, threading, time
 
 seconds, count = float(sys.argv[1]), int(sys.argv[2])
+calls = len(sys.argv) > 3
 together = threading.Barrier(count + 1)
 
 def load():
@@ -174,6 +178,8 @@ def load():
     end = time.time() + seconds
     while time.time() < end:
         sum(i * i for i in range(2000))
+        if calls:
+            os.stat("/")
 
 for _ in range(count):
     threading.Thread(target=load).start()
@@ -405,11 +411,11 @@ def beside_threads(bench: Bench, runs: int, seconds: float) -> None:
     Path(script).write_text(BUSY_THREADS)
     print("stack samples beside busy Python threads, with a stack due every 0.1 s")
     print(f"  {runs} runs of {seconds:g} s each")
-    for busy in (1, 2, 3):
+    for busy, calls in ((1, False), (2, False), (3, False), (1, True)):
         counts, gaps = [], []
         for _ in range(runs):
             done = subprocess.run(
-                [bench.python, script, str(seconds), str(busy)],
+                [bench.python, script, str(seconds), str(busy), *["calls"] * calls],
                 env=hook_env(bench.hook_dir, "0.1"),
                 capture_output=True,
                 text=True,
@@ -423,8 +429,10 @@ def beside_threads(bench: Bench, runs: int, seconds: float) -> None:
             gaps.append(max(later - t for t, later in zip(edges, edges[1:], strict=False)))
             count_samples(bench.hook_dir)
         name = f"{busy} busy thread{'s' if busy > 1 else ''}"
+        if calls:
+            name = "1 with short system calls"
         print(
-            f"  {name:15} {statistics.median(counts):3.0f} samples per run, longest time "
+            f"  {name:25} {statistics.median(counts):3.0f} samples per run, longest time "
             f"without one: {statistics.median(gaps):.2f} s (median), {max(gaps):.2f} s (worst)"
         )
     print()
