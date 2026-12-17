@@ -170,6 +170,9 @@ def _locked(runs: list[Path], base: Path) -> str:
 
 def _answer(text: str) -> int:
     """Print what was asked for. Nobody may be reading it, and the disk may be full."""
+    # A character that stdout cannot take, as of a progress bar in Latin-1, becomes \u2588.
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    text = text.encode(encoding, "backslashreplace").decode(encoding)
     try:
         print(text, end="", flush=True)
     except OSError as exc:

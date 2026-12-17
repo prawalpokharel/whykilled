@@ -398,6 +398,18 @@ def test_a_lot_of_output_passes_through_and_the_record_stays_small(base):
     assert why_json(base)["output"]["stdout"][-1].startswith("line 029999")
 
 
+@pytest.mark.parametrize("encoding", ["utf-8", "latin-1", "ascii"])
+def test_output_that_the_terminal_cannot_show_is_escaped(base, encoding):
+    text = "50%|\u2588\u2588  | caf\u00e9"
+    run_cli("run", "--", "sh", "-c", "printf '%s\\n' \"$0\"; exit 3", text, base=base)
+    shown = text.encode(encoding, "backslashreplace").decode(encoding)
+    for ask in ("why", "list"):
+        env = dict(os.environ, WHYKILLED_DIR=str(base), PYTHONIOENCODING=encoding)
+        done = subprocess.run(cli(ask), env=env, capture_output=True, encoding=encoding)
+        assert (done.returncode, done.stderr) == (0, "")
+        assert shown in done.stdout
+
+
 @pytest.mark.parametrize("ask", [("why",), ("why", "--json"), ("list",)])
 def test_an_answer_that_cannot_be_written_ends_without_a_traceback(base, ask):
     run_cli("run", "--", "sh", "-c", "exit 3", base=base)
