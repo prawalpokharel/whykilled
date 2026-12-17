@@ -1940,8 +1940,8 @@ def _asked(v: _View) -> tuple[list[dict], float] | None:
     attempt = _surest(v.stop_attempt())
     if not attempt or v.end is None or v.end - attempt[-1]["t"] > GRACE_HIGH:
         return None
-    asked = [sig for sig in attempt if sig.get("name") == attempt[-1].get("name")]
-    return asked, max(0.0, v.end - asked[0]["t"])
+    requests = [sig for sig in attempt if sig.get("name") == attempt[-1].get("name")]
+    return requests, max(0.0, v.end - requests[0]["t"])
 
 
 def _own_errors(v: _View, since: float) -> list[str]:
@@ -1983,7 +1983,8 @@ def _stopped(v: _View, code: int) -> Diagnosis | None:
     asked = _asked(v)
     if asked is None or v.end is None:
         return None
-    (first, *_, last), gap = (*asked[0], asked[0][-1]), asked[1]
+    requests, gap = asked
+    first, last = requests[0], requests[-1]
     name = first.get("name")
     summary = (
         f"The job was asked to stop with {name}, and the command left with exit code {code} "
@@ -2184,7 +2185,8 @@ def _exit_code(v: _View, code: int, note: str | None = None) -> Diagnosis:
     title, facts = None, {}
     asked = _asked(v)
     if asked is not None:  # and the output shows an error, which _stopped() has left to this
-        (first, *_), gap = asked
+        requests, gap = asked
+        first = requests[0]
         name = first.get("name")
         facts = {"stop_signal": name, "grace": round(gap, 3)}
         title = f"exited with an error {fmt_secs(gap)} after a stop request ({name})"
