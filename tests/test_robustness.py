@@ -597,6 +597,42 @@ def test_an_nvidia_smi_that_does_not_end_does_not_hold_up_the_end(base, tmp_path
     assert (done.returncode, done.stdout) == (3, "hi\n")
 
 
+# ------------------------------------------------------- jobs that start many processes
+
+SHORT_LIVED = """
+import os, time
+
+def child(seconds):
+    pid = os.fork()
+    if pid == 0:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            sum(range(1000))
+        os._exit(0)
+    os.waitpid(pid, 0)
+
+child(1.0)  # long enough for samples
+for _ in range(100):
+    child(0)
+time.sleep(2.5)
+"""
+
+
+def test_processes_that_left_no_stack_do_not_fill_the_record(base, tmp_path):
+    job = tmp_path / "job.py"
+    job.write_text(SHORT_LIVED)
+    done = run_cli("run", "--", PY, str(job), base=base, timeout=300)
+    assert done.returncode == 0, done.stderr
+    run = list_runs(base)[-1]
+    record = load_record(run)
+    by_start = sorted(record.py.values(), key=lambda python: python.started)
+    # The first child has stacks, and it is kept although it ended before all the others.
+    assert by_start[0].pid == record.child_pid and by_start[1].samples
+    sampled = sum(bool(python.samples) for python in by_start)
+    files = [name for name in os.listdir(run) if name.startswith(("py-", "fault-"))]
+    assert len(by_start) <= sampled + 32 and len(files) <= 3 * len(by_start), len(by_start)
+
+
 # ------------------------------------------------------------------ end-of-run report
 
 

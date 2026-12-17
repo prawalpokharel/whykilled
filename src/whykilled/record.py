@@ -3,7 +3,8 @@
 Runs are kept in `<base>/whykilled-runs/<run id>`. A run directory contains
 
   meta.json         written once at start: command, host, settings
-  events.jsonl      append-only: spawn, signals, exit, the reading taken after the death
+  events.jsonl      spawn, signals, exit, the reading taken after the death; of very many
+                    signals, the oldest are dropped
   samples.jsonl     memory samples; old samples are thinned so the file stays small
   output.0.jsonl    a two-file ring with the most recent output of the job
   output.1.jsonl
@@ -29,6 +30,7 @@ import re
 import shutil
 import stat
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -314,22 +316,71 @@ def _dumps(obj: object) -> bytes:
 
 
 class _Appender:
-    """One JSON object per line, each written with a single write() call."""
+    """A file of one JSON object per line, each written with a single write() call."""
 
     def __init__(self, path: Path) -> None:
-        self.path = path
         self.fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
 
-    def line(self, obj: object) -> int:
-        data = _dumps(obj)
+    def write(self, data: bytes) -> None:
         os.write(self.fd, data)
-        return len(data)
 
     def close(self) -> None:
         if self.fd >= 0:
             with contextlib.suppress(OSError):
                 os.close(self.fd)
             self.fd = -1
+
+
+def _rewrite(path: Path, rows: Iterable[bytes]) -> _Appender:
+    """Replace a log in one step, and open it again for appending."""
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "wb") as fh:
+        fh.writelines(rows)
+    os.replace(tmp, path)
+    return _Appender(path)
+
+
+class EventLog:
+    """Append-only events, with a bound on the one kind that can come without end: signals.
+
+    When there are more than `max_rows` rows about signals, the older half of those is
+    dropped and the file is rewritten. Signals are numbered, so a reader sees how many came
+    before the first one that is left.
+    """
+
+    def __init__(self, path: Path, max_rows: int = 1000) -> None:
+        self.path = path
+        self.max_rows = max(8, max_rows)
+        self.rows: list[tuple[bool, bytes]] = []
+        self.signals = 0
+        self.out = _Appender(path)
+
+    def append(self, event: dict) -> None:
+        about_signal = event["k"] in ("signal", "passed")
+        data = _dumps(event)
+        self.rows.append((about_signal, data))
+        self.signals += about_signal
+        self.out.write(data)
+        if self.signals > self.max_rows:
+            self._compact()
+
+    def _compact(self) -> None:
+        # "passed" comes after "signal", so no signal is left without what became of it.
+        drop = self.signals // 2
+        self.signals -= drop
+        kept = []
+        for row in self.rows:
+            if row[0] and drop:
+                drop -= 1
+            else:
+                kept.append(row)
+        self.rows = kept
+        out = _rewrite(self.path, (data for _, data in kept))
+        self.out.close()
+        self.out = out
+
+    def close(self) -> None:
+        self.out.close()
 
 
 class SampleLog:
@@ -349,19 +400,16 @@ class SampleLog:
     def append(self, sample: dict) -> None:
         data = _dumps(sample)
         self.rows.append(data)
-        os.write(self.out.fd, data)
+        self.out.write(data)
         if len(self.rows) > self.max_rows:
             self._compact()
 
     def _compact(self) -> None:
         half = len(self.rows) // 2
         self.rows = self.rows[:half][::2] + self.rows[half:]
-        tmp = self.path.with_suffix(".tmp")
-        with open(tmp, "wb") as fh:
-            fh.writelines(self.rows)
-        os.replace(tmp, self.path)
+        out = _rewrite(self.path, self.rows)
         self.out.close()
-        self.out = _Appender(self.path)
+        self.out = out
 
     def close(self) -> None:
         self.out.close()
@@ -414,7 +462,7 @@ class RunWriter:
     def __init__(self, path: Path, max_samples: int = 2400, output_bytes: int = 65536) -> None:
         self.path = path
         self.failed = 0
-        self.events = _Appender(path / "events.jsonl")
+        self.events = EventLog(path / "events.jsonl")
         self.samples = SampleLog(path / "samples.jsonl", max_samples)
         self.output = OutputRing(path, output_bytes)
         self._decoders: dict[str, codecs.IncrementalDecoder] = {}
@@ -436,7 +484,7 @@ class RunWriter:
         row = {"t": round(time.time() if t is None else t, 3), "k": kind}
         row.update(fields)
         try:
-            self.events.line(row)
+            self.events.append(row)
         except (OSError, ValueError, TypeError):
             self.failed += 1
 

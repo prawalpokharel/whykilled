@@ -780,7 +780,14 @@ def _gpu_line(v: _View) -> str | None:
 
 def _signal_lines(v: _View, limit: int = 6) -> list[str]:
     lines = []
-    for sig in v.signals[:limit]:
+    shown = v.signals[-limit:]
+    if shown:
+        # Signals are numbered from 1, and of very many the record holds only the last ones.
+        before = max(len(v.signals) - len(shown), (shown[0].get("n") or 1) - 1)
+        if before:
+            plural = "signals that whykilled received are" if before > 1 else "signal is"
+            lines.append(f"{before} earlier {plural} not listed here")
+    for sig in shown:
         to = sig.get("to")
         if not sig.get("running", True):
             what = " after the command had ended"
@@ -803,8 +810,6 @@ def _signal_lines(v: _View, limit: int = 6) -> list[str]:
         else:
             what = ", and the record stops before it was passed on"
         lines.append(f"whykilled received {sig.get('name')} at {fmt_clock(sig.get('t'))}{what}")
-    if len(v.signals) > limit:
-        lines.append(f"{len(v.signals) - limit} more signals were received after that")
     return lines
 
 

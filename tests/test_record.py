@@ -19,6 +19,7 @@ from whykilled.record import (
     BESIDE,
     HERE,
     RUNS,
+    EventLog,
     OutputRing,
     RunWriter,
     SampleLog,
@@ -119,11 +120,38 @@ def test_a_line_cut_short_by_a_kill_is_skipped(tmp_path):
 
 def test_a_failed_write_is_counted_and_not_raised(tmp_path):
     writer = RunWriter(tmp_path)
-    os.close(writer.events.fd)  # as if the disk went away
+    os.close(writer.events.out.fd)  # as if the disk went away
     writer.event("spawn", pid=1)
     assert writer.failed == 1
-    writer.events.fd = -1
+    writer.events.out.fd = -1
     writer.close()
+
+
+def test_the_event_log_drops_the_oldest_of_very_many_signals_and_nothing_else(tmp_path):
+    path = tmp_path / "events.jsonl"
+    log = EventLog(path, max_rows=100)
+    log.append({"t": 0.0, "k": "spawn", "pid": 7})
+    for n in range(1, 1001):
+        log.append({"t": float(n), "k": "signal", "n": n, "name": "SIGUSR1"})
+        if n == 500:
+            log.append({"t": 500.2, "k": "note", "text": "half way"})
+        if n == 1000:
+            log.append({"t": 1000.1, "k": "signal", "n": 1001, "name": "SIGTERM"})
+        log.append({"t": n + 0.2, "k": "passed", "n": n, "to": "command"})
+    log.append({"t": 1000.4, "k": "passed", "n": 1001, "to": "command"})
+    log.append({"t": 1001.0, "k": "exit", "signal": 9})
+    log.close()
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert [row for row in rows if row["k"] not in ("signal", "passed")] == [
+        {"t": 0.0, "k": "spawn", "pid": 7},
+        {"t": 500.2, "k": "note", "text": "half way"},
+        {"t": 1001.0, "k": "exit", "signal": 9},
+    ]
+    signals = [row["n"] for row in rows if row["k"] == "signal"]
+    assert 25 <= len(signals) <= 50
+    assert signals == list(range(signals[0], 1002))  # the last ones, without a gap
+    assert set(signals) <= {row["n"] for row in rows if row["k"] == "passed"}
+    assert not (tmp_path / "events.tmp").exists()
 
 
 def test_sample_log_thins_old_samples_and_stays_bounded(tmp_path):

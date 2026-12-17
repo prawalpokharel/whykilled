@@ -464,7 +464,7 @@ def _wait_gone(tid):
         return
     task = "/proc/self/task/%s" % (tid,)
     if tid and os.path.isdir("/proc/self/task"):
-        deadline = time.monotonic() + 0.1
+        deadline = time.monotonic() + 1.0  # it only has to be scheduled once more
         while os.path.exists(task) and time.monotonic() < deadline:
             _sleep(0.0001)
     else:

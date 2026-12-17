@@ -499,6 +499,25 @@ def test_stop_then_kill_when_whykilled_was_killed_too():
     assert any("counters after the end" in item for item in d.unseen)
 
 
+def test_the_last_of_many_signals_are_listed():
+    b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
+    steady(b, until=30.0)
+    for t in range(1, 11):
+        b.signal(float(t), "SIGUSR1")  # as a program that prints its progress gets them
+    b.signal(20.0, "SIGTERM").exit(30.02, signal=9).final(cg=cg(30 * MIB), host=ROOMY)
+    d = classify(b.build())
+    assert d.cause == "term-then-kill"
+    lines = [line for line in d.evidence if "signal" in line or "received" in line]
+    assert "5 earlier signals that whykilled received are not listed here" in lines[0]
+    assert [line.split()[2] for line in lines[1:]] == ["SIGUSR1"] * 5 + ["SIGTERM"]
+    # Of very many signals the record holds only the last ones.
+    for event in b.events:
+        if event["k"] in ("signal", "passed"):
+            event["n"] += 4000
+    text = text_of(classify(b.build()))
+    assert "4005 earlier signals that whykilled received are not listed here" in text
+
+
 def test_an_oom_kill_before_the_stop_request_is_not_the_cause_of_the_end():
     b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
     steady(b, until=14.5)

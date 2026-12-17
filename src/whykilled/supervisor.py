@@ -28,6 +28,7 @@ on without a record. macOS has no such setting, and there the command runs on.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import fcntl
 import os
@@ -948,8 +949,23 @@ class Supervisor:
             near = host["avail"] <= 0.1 * host["total"]
         return min(interval, max(0.05, interval / 5)) if near else interval
 
+    def _holds_stacks(self, files: list[str]) -> bool:
+        """Do the files of a Python process tell more than that it was started?"""
+        assert self.run_dir is not None
+        for name in files:
+            with open(self.run_dir / name, "rb") as fh:
+                if name.startswith("py-"):
+                    fh.readline()  # who the process was
+                if fh.read(1) not in (b"", b"X"):  # X: when it exited
+                    return True
+        return False
+
     def _gc(self) -> None:
-        """Drop stack files of Python processes that exited long ago, keeping the newest."""
+        """Drop files of Python processes that have ended, keeping the newest of them.
+
+        A job can start Python processes by the thousand. Those that ended before their
+        first sample go sooner, and do not count among the ones to keep.
+        """
         assert self.run_dir is not None
         groups: dict[int, list[str]] = {}
         try:
@@ -961,23 +977,24 @@ class Supervisor:
             if match:
                 groups.setdefault(int(match.group(1)), []).append(name)
         now = time.time()
-        dead = []
+        useful: list[tuple[float, list[str]]] = []
+        empty: list[tuple[float, list[str]]] = []
         for pid, files in groups.items():
             if pid == self.child_pid or pid_alive(pid):
                 continue
             try:
                 newest = max(os.path.getmtime(self.run_dir / f) for f in files)
+                group, age = (useful, 10.0) if self._holds_stacks(files) else (empty, 2.0)
             except OSError:
                 continue
-            if now - newest > 10:
-                dead.append((newest, pid, files))
-        dead.sort(reverse=True)
-        for _mtime, _pid, files in dead[KEEP_DEAD_PROCESSES:]:
-            for name in files:
-                try:
-                    os.unlink(self.run_dir / name)
-                except OSError:
-                    pass
+            if now - newest > age:
+                group.append((newest, files))
+        for group in (useful, empty):
+            group.sort(reverse=True)
+            for _mtime, files in group[KEEP_DEAD_PROCESSES:]:
+                for name in files:
+                    with contextlib.suppress(OSError):
+                        os.unlink(self.run_dir / name)
 
     def _loop(self) -> None:
         next_sample = time.monotonic()
@@ -1036,6 +1053,7 @@ class Supervisor:
         self._record_losses()
         if self.exit_t is not None and self.started is not None:
             self._gpu_at_end(self.exit_t - self.started)
+        self._gc()
         self.writer.event("end")
         return code if code is not None else 128 + (sig or 0)
 
