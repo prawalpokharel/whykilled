@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       overhead:
-        description: Measure the overhead too (about 10 minutes)
+        description: Measure the overhead too (about 15 minutes)
         type: boolean
         default: false
 
@@ -68,23 +68,31 @@ jobs:
           name: docker-cases
           path: docker_cases.log
 
-  # Records recorded/overhead-linux.txt. Only when a run by hand asks for it.
+  # Records recorded/overhead-linux.txt and recorded/overhead-macos.txt. Only when a run by
+  # hand asks for it.
   overhead:
+    name: overhead (${{ matrix.system }})
     if: inputs.overhead
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: linux, os: ubuntu-latest }
+          - { system: macos, os: macos-latest }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: python -m pip install .
-      - run: python scripts/overhead.py > overhead-linux.txt
-      - run: cat overhead-linux.txt
+      - run: python scripts/overhead.py > overhead-${{ matrix.system }}.txt
+      - run: cat overhead-${{ matrix.system }}.txt
       - uses: actions/upload-artifact@v7
         with:
-          name: overhead-linux
-          path: overhead-linux.txt
+          name: overhead-${{ matrix.system }}
+          path: overhead-${{ matrix.system }}.txt
 
   # Builds the package the way a release does and installs the result, so that a
   # packaging mistake fails here and not on the day of a release.

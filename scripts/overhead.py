@@ -518,6 +518,14 @@ def supervisor(bench: Bench) -> None:
     print(f"  {kind} of its witness processes: {sizes}")
 
 
+def cpu_model() -> str:
+    if sys.platform == "darwin":
+        command = ["sysctl", "-n", "machdep.cpu.brand_string"]
+        return subprocess.run(command, capture_output=True, text=True).stdout.strip()
+    found = re.search(r"^model name\s*: (.+)$", Path("/proc/cpuinfo").read_text(), re.M)
+    return found[1] if found else platform.machine()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--rounds", type=int, default=30)
@@ -528,6 +536,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="whykilled-overhead-") as tmp:
         bench = Bench(tmp)
         print(f"{platform.platform()}, Python {platform.python_version()}, {os.cpu_count()} CPUs")
+        print(f"CPU: {cpu_model()}")
         print(f"load average at the start: {os.getloadavg()[0]:.1f}\n")
         one_sample(bench)
         paired(bench, args.pairs)
