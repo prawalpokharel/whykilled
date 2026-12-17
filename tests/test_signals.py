@@ -830,11 +830,13 @@ def test_ctrl_c_ends_the_loop_around_a_job(base, tmp_path, terminal, shell):
     assert "whykilled: " in term.text and "ended by SIGINT" in term.text  # the report is there
 
 
+@pytest.mark.skipif(shutil.which("bash") is None, reason="no bash here")
 def test_a_loop_goes_on_after_a_job_that_deals_with_ctrl_c_itself(base, tmp_path, terminal):
+    # As bash has it. dash, the `sh` of Debian, ends at Ctrl-C whatever the job does.
     loop = 'for i in 1 2; do "$@"; echo "loop: $i, $?"; done'
     job = [PY, script(tmp_path, WAITS), "handles it"]
     for command in (job, cli("run", "--", *job)):
-        term = terminal("sh", "-c", loop, "sh", *command)
+        term = terminal("bash", "-c", loop, "bash", *command)
         term.pids.append(int(term.line("shell: job ")))
         for i in (1, 2):
             term.wait("waiting" if i == 1 else "loop: 1, 130\r\nwaiting")

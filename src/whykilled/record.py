@@ -354,10 +354,12 @@ class _Appender:
                 while late > self.LATE and len(self.rows) > 1:
                     late -= len(self.rows.popleft())
 
-    def restart(self) -> None:
-        """Make the file empty."""
+    def restart(self, head: bytes) -> None:
+        """Make the file empty but for this row."""
         os.ftruncate(self.fd, 0)
         self.size, self.cut = 0, False
+        self.rows.clear()
+        self.write(head)
 
     def close(self) -> None:
         if self.fd >= 0:
@@ -481,12 +483,11 @@ class OutputRing:
             raise
 
     def _next(self) -> None:
-        """Go on in the other file."""
-        self.out = self.files[self.seq & 1]
-        self.out.restart()
-        head = _dumps({"seq": self.seq})
+        """Go on in the other file, once it has its first row."""
+        file = self.files[self.seq & 1]
+        file.restart(_dumps({"seq": self.seq}))
+        self.out = file
         self.seq += 1
-        self.out.write(head)
 
     def write(self, stream: str, text: str, t: float) -> None:
         # A large read is stored in pieces, so that a segment ends close to its size limit

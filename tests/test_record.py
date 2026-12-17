@@ -183,6 +183,21 @@ def test_a_disk_that_stays_full_keeps_the_newest_rows_within_bounds(tmp_path, mo
     assert not list(tmp_path.glob("*.tmp"))
 
 
+def test_a_disk_that_is_full_when_the_output_goes_on_in_the_other_file(tmp_path, monkeypatch):
+    writer = RunWriter(tmp_path, output_bytes=40_000)
+    disk = FullDisk(40_000)  # enough for one file, and for half of a row in the other
+    monkeypatch.setattr(os, "write", disk)
+    for i in range(3000):
+        writer.out("o", f"line {i:04d}\n".encode(), float(i))
+        if i == 2990:
+            assert disk.room == 0
+            assert b"\n" not in (tmp_path / "output.1.jsonl").read_bytes()
+            disk.room = 50_000
+    writer.close()
+    numbers = [int(line.text.split()[1]) for line in load_record(tmp_path).output["o"]]
+    assert numbers[0] == 0 and numbers[-200:] == list(range(2800, 3000))
+
+
 def test_a_failed_write_is_counted_and_not_raised(tmp_path):
     writer = RunWriter(tmp_path)
     os.close(writer.events.out.fd)  # as if the disk went away
