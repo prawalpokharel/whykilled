@@ -158,15 +158,15 @@ def test_a_job_on_a_python_that_is_too_old_for_whykilled(image):
         tag,
         "sh",
         "-c",
-        f"whykilled run -- /opt/old/bin/python3.7 -c '{ON_PYTHON_37}'; code=$?; "
-        f'whykilled why --all; echo {MARK}; whykilled why --json; exit "$code"',
+        f"whykilled run -- /opt/old/bin/python3.7 -c '{ON_PYTHON_37}'" + THEN_REPORT,
     )
     assert done.returncode == 137, done.stderr[-2000:]
     assert done.stdout.startswith("3.7 [0, 1, 4, 9]\n"), done.stdout[:2000]
     report = report_of(done.stdout)
     external_kill(report)
     assert [f["func"] for f in report["stack"]["frames"]] == ["<module>", "train", "crunch"]
-    assert ", in load" in done.stdout  # a child of the pool
+    # The two workers of the pool, which were forked.
+    assert "+ 2 more Python processes left a stack record" in done.stderr
 
 
 def test_sigkill_sent_from_outside_the_job(image, name):
