@@ -22,11 +22,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
+        os: [ubuntu-latest, macos-latest]
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
         include:
           - { os: ubuntu-24.04-arm, python-version: "3.12" }
-          - { os: macos-latest, python-version: "3.14" }
     steps:
       - uses: actions/checkout@v7
       # For one test: a job that runs on a Python without the GIL.
@@ -41,14 +40,14 @@ jobs:
       - run: ruff check .
       - run: python -m pytest -m "not docker" -rs
       - name: The macOS example of the README
-        if: runner.os == 'macOS'
+        if: matrix.os == 'macos-latest' && matrix.python-version == '3.14'
         run: |
           code=0
           whykilled run -- python examples/killed_from_outside.py 2> macos_example.log || code=$?
           cat macos_example.log
           test "$code" = 137
       - uses: actions/upload-artifact@v7
-        if: runner.os == 'macOS'
+        if: matrix.os == 'macos-latest' && matrix.python-version == '3.14'
         with:
           name: macos-example
           path: macos_example.log
