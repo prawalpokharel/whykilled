@@ -7,18 +7,28 @@ the installed package. The module then
 
   1. takes its own directory off sys.path and imports the `sitecustomize` that
      would have loaded without it, so an existing one keeps working;
-  2. starts one daemon thread that appends the current Python stacks to a small
-     two-file ring (py-<pid>.0 and py-<pid>.1) in WHYKILLED_RUN_DIR;
+  2. starts one thread that appends the current Python stacks to a small two-file ring
+     (py-<pid>.0 and py-<pid>.1) in WHYKILLED_RUN_DIR;
   3. points faulthandler at fault-<pid>.txt and makes stdout line-buffered,
      when the supervisor asks for either.
 
-The thread is stopped around every os.fork(), so a program that forks while it has
-one thread still forks with one thread. On Python 3.13, os.fork and os.forkpty are
-wrapped so that the thread starts again after the fork call has returned. At a normal
-exit the thread is stopped and has ended before the interpreter finalizes.
+The job has to behave as it does without this module. So the thread
 
-It uses the standard library only, keeps to syntax that Python 3.7 accepts and
-does nothing when WHYKILLED_RUN_DIR is unset.
+  - is not known to the threading module: a program that joins every thread in
+    threading.enumerate() does not wait for it;
+  - blocks signals: the kernel hands a signal for the process to any thread that does not
+    block it, so a program that blocks SIGTERM, to collect it with sigwait(), would be
+    killed by it through this thread;
+  - is stopped around every os.fork(), so a program that forks while it has one thread
+    still forks with one thread. On Python 3.13, os.fork and os.forkpty are wrapped so that
+    the thread starts again after the fork call has returned;
+  - has ended before the interpreter finalizes at a normal exit;
+  - takes no stacks where sys._current_frames() is not safe: without the GIL and, before
+    Python 3.15, while the process has more than one interpreter.
+
+Every Python process of the job pays for what this module imports, so it uses only modules
+that are built into the interpreter. It keeps to syntax that Python 3.7 accepts, runs in
+the main interpreter only and does nothing when WHYKILLED_RUN_DIR is unset.
 
 Record format, one record per line:
 
@@ -31,13 +41,26 @@ Record format, one record per line:
   = <time>                   a sample identical to the previous one
   L <seconds>                the next sample was taken this much later than it was due,
                              because the interpreter lock or the CPU was not available
+  N <time> <reason>          no samples from here on: "no-gil" or "interpreters" (see above)
   X <time>                   the interpreter reached its normal exit
 """
 
+import _signal
+import _thread
 import os
 import sys
+import time
 
 _STATE = {}
+
+# Taken now, because a program may replace them later, as gevent's monkey patching does.
+_allocate_lock = _thread.allocate_lock
+_get_ident = _thread.get_ident
+_get_native_id = getattr(_thread, "get_native_id", lambda: None)
+_start_new_thread = _thread.start_new_thread
+_start_joinable_thread = getattr(_thread, "start_joinable_thread", None)  # Python 3.13
+_set_sentinel = getattr(_thread, "_set_sentinel", None)  # before 3.13
+_sleep = time.sleep
 
 
 def _debug(message):
@@ -66,6 +89,22 @@ def _chain(hook_dir):
         sys.modules.setdefault("sitecustomize", me)
 
 
+def _open(path, more=0):
+    """Open a file of the record for appending, with a number above those of the standard
+    streams. A program can run without stdout, for example (`>&-`), and what it prints all
+    the same, to the number that is free, must not end up in the record."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | more, 0o644)
+    low = []
+    try:
+        while fd < 3:
+            low.append(fd)
+            fd = os.dup(fd)
+    finally:
+        for number in low:
+            os.close(number)
+    return fd
+
+
 def _owned(fd, dev, ino):
     """True when `fd` still refers to the file this module opened."""
     if fd < 0:
@@ -75,6 +114,100 @@ def _owned(fd, dev, ino):
     except OSError:
         return False
     return st.st_ino == ino and st.st_dev == dev
+
+
+def _json(value):
+    """What json.dumps() gives for the types used here. Importing json would add
+    milliseconds to the start of every Python process of the job."""
+    if value is None:
+        return "null"
+    if isinstance(value, dict):
+        return "{" + ", ".join([_json(k) + ": " + _json(value[k]) for k in value]) + "}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join([_json(item) for item in value]) + "]"
+    if not isinstance(value, str):
+        return repr(value)  # an int or a float
+    if value.isascii() and value.isprintable() and '"' not in value and "\\" not in value:
+        return '"' + value + '"'
+    out = []
+    for char in value:
+        code = ord(char)
+        if 32 <= code < 127 and char not in '"\\':
+            out.append(char)
+        elif code < 0x10000:
+            out.append("\\u%04x" % code)
+        else:  # a surrogate pair
+            code -= 0x10000
+            out.append("\\u%04x\\u%04x" % (0xD800 + (code >> 10), 0xDC00 + (code & 0x3FF)))
+    return '"' + "".join(out) + '"'
+
+
+def _every_signal():
+    """All signals but those that a fault in the thread itself raises."""
+    valid = getattr(_signal, "valid_signals", None)
+    faults = ("SIGSEGV", "SIGBUS", "SIGFPE", "SIGILL", "SIGABRT", "SIGTRAP", "SIGSYS")
+    return set(valid() if valid else range(1, _signal.NSIG)).difference(
+        getattr(_signal, name, 0) for name in faults
+    )
+
+
+def _crowded():
+    """Has the process more than one interpreter?
+
+    Before Python 3.15, sys._current_frames() makes frame objects for the threads of all of
+    them. An interpreter with an allocator of its own (Python 3.12) then frees what it did
+    not allocate, and the process aborts. A program makes interpreters with one of these
+    two modules, and some import it without making one.
+    """
+    for name in ("_interpreters", "_xxsubinterpreters"):
+        module = sys.modules.get(name)
+        if module is not None:
+            return len(module.list_all()) > 1
+    return False
+
+
+class _Thread(object):
+    """A thread that can be joined although the threading module does not know it."""
+
+    def __init__(self, target):
+        self.target = target
+        self.handle = None  # Python 3.13 and later
+        self.native_id = None
+        self.begun = _allocate_lock()  # before: held until _main() has set the next one
+        self.alive = None  # held until the interpreter has dropped the thread
+
+    def start(self):
+        if _start_joinable_thread is not None:
+            self.handle = _start_joinable_thread(self.target)
+            return
+        self.begun.acquire()
+        try:
+            _start_new_thread(self._main, ())
+        except BaseException:
+            self.begun.release()
+            raise
+
+    def _main(self):
+        self.native_id = _get_native_id()
+        self.alive = _set_sentinel()
+        self.alive.acquire()
+        self.begun.release()
+        self.target()
+
+    def join(self, timeout):
+        """Wait until the thread has ended. False if it has not after `timeout` seconds."""
+        if self.handle is not None:
+            self.handle.join(timeout)
+            return self.handle.is_done()
+        if not self.begun.acquire(True, timeout):
+            return False
+        self.begun.release()
+        if self.alive is not None:
+            if not self.alive.acquire(True, timeout):
+                return False
+            self.alive.release()
+        _wait_gone(self.native_id)
+        return True
 
 
 class _Sampler(object):
@@ -98,13 +231,17 @@ class _Sampler(object):
         self.errors = 0
         self.thread = None
         self.stop = None
+        self.begun = None
         self.ident = None
+        self.main = _get_ident()  # made in the main thread, or in the only one after a fork
+        self.noted = None
         self.finished = False
+        gil = getattr(sys, "_is_gil_enabled", None)
+        self.blind = gil is not None and not gil()
 
     def open_segment(self, close_old=True):
         path = os.path.join(self.run_dir, "py-%d.%d" % (self.pid, self.seq & 1))
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND
-        fd = os.open(path, flags, 0o644)
+        fd = _open(path, os.O_TRUNC)
         st = os.fstat(fd)
         old = self.fd
         if close_old and _owned(old, self.dev, self.ino):
@@ -117,6 +254,7 @@ class _Sampler(object):
         self.names = {}
         self.next_id = 0
         self.last_body = None
+        self.noted = None
         head = {
             "v": 1,
             "pid": self.pid,
@@ -124,13 +262,13 @@ class _Sampler(object):
             "seq": self.seq,
             "t": round(time.time(), 3),
             "interval": self.interval,
-            "argv": list(getattr(sys, "orig_argv", None) or getattr(sys, "argv", None) or []),
+            "argv": [str(a) for a in getattr(sys, "orig_argv", getattr(sys, "argv", None)) or []],
             "exe": sys.executable,
             "py": "%d.%d.%d" % tuple(sys.version_info[:3]),
         }
         if self.forked_from is not None:
             head["forked_from"] = self.forked_from
-        data = ("H " + json.dumps(head) + "\n").encode("ascii", "backslashreplace")
+        data = ("H " + _json(head) + "\n").encode("ascii", "backslashreplace")
         os.write(fd, data)
         self.nbytes = len(data)
         self.seq += 1
@@ -150,11 +288,21 @@ class _Sampler(object):
         if self.nbytes > self.seg_bytes:
             self.open_segment()
 
+    def note(self, reason):
+        """Record once that no samples are taken from here on."""
+        if self.noted != reason:
+            self.write("N %.3f %s\n" % (time.time(), reason))
+            self.noted = reason  # after the write, which may start a new segment
+
     def sample(self, lag=0.0):
         now = time.time()
+        if sys.version_info < (3, 15) and _crowded():
+            self.note("interpreters")
+            return
         frames = sys._current_frames()
+        self.noted = None
         me = self.ident
-        main = threading.main_thread().ident
+        main = self.main
         order = []
         if main in frames and main != me:
             order.append(main)
@@ -165,18 +313,19 @@ class _Sampler(object):
                 order.append(tid)
         codes = self.codes
         names = self.names
-        active = getattr(threading, "_active", {})
+        active = getattr(sys.modules.get("threading"), "_active", {})
         max_depth = self.max_depth
-        dumps = json.dumps
         out = []
         parts = []
         for tid in order:
             frame = frames[tid]
             thread = active.get(tid)
-            name = thread.name if thread is not None else "?"
+            name = "MainThread" if tid == main else "?"
+            if thread is not None:
+                name = thread.name
             if names.get(tid) != name:
                 names[tid] = name
-                out.append("T " + dumps([tid, name]) + "\n")
+                out.append("T " + _json([tid, name]) + "\n")
             segs = []
             depth = 0
             while frame is not None and depth < max_depth:
@@ -187,11 +336,8 @@ class _Sampler(object):
                     self.next_id = cid + 1
                     # Holding the code object keeps its id() from being reused.
                     ent = codes[id(code)] = (code, str(cid))
-                    out.append(
-                        "C "
-                        + dumps([cid, code.co_filename, code.co_name, code.co_firstlineno])
-                        + "\n"
-                    )
+                    where = [cid, code.co_filename, code.co_name, code.co_firstlineno]
+                    out.append("C " + _json(where) + "\n")
                 segs.append(ent[1] + ":" + str(frame.f_lineno or 0))
                 frame = frame.f_back
                 depth += 1
@@ -212,12 +358,12 @@ class _Sampler(object):
             self.write("".join(out))
 
     def run(self):
-        self.ident = threading.get_ident()
-        wait = self.stop.wait
+        self.ident = _get_ident()
+        stopped = self.stop.acquire
         interval = self.interval
         clock = time.monotonic
-        due = clock() + interval
-        while not wait(interval):
+        due = self.begun + interval
+        while not stopped(True, interval):
             now = clock()
             lag = now - due
             due = now + interval
@@ -232,28 +378,38 @@ class _Sampler(object):
                     return
 
     def start(self):
-        self.stop = threading.Event()
-        thread = threading.Thread(target=self.run, name="whykilled-sampler")
-        thread.daemon = True
-        self.thread = thread
-        thread.start()
+        if self.blind:
+            self.note("no-gil")
+            return
+        self.stop = _allocate_lock()
+        self.stop.acquire()
+        self.begun = time.monotonic()  # the thread itself may have to wait for the lock
+        thread = _Thread(self.run)
+        mask = _signal.pthread_sigmask(_signal.SIG_BLOCK, _every_signal())
+        try:
+            thread.start()  # a thread starts with the signal mask of the one that made it
+            self.thread = thread
+        finally:
+            _signal.pthread_sigmask(_signal.SIG_SETMASK, mask)
+
+    def ask_stop(self):
+        try:
+            self.stop.release()
+        except RuntimeError:
+            pass  # it was asked before
 
     def pause(self):
         thread = self.thread
-        if thread is None:
-            return
-        self.stop.set()
-        thread.join(1.0)
-        if thread.is_alive():
-            return  # stuck somewhere: resume() must not start a second sampler beside it
-        self.thread = None
-        _wait_gone(thread)
+        if thread is not None:
+            self.ask_stop()
+            if thread.join(1.0):
+                self.thread = None
+            # else it is stuck, and resume() must not start a second one beside it
 
     def resume(self):
         thread = self.thread
         if thread is not None:
-            thread.join(0.5)
-            if thread.is_alive():
+            if not thread.join(0.5):
                 _debug("sampler did not stop for a fork; stack samples end here")
                 return
             self.thread = None
@@ -270,12 +426,11 @@ class _Sampler(object):
         if self.finished:
             return
         self.finished = True
-        thread = self.thread
-        if self.stop is not None:
-            self.stop.set()
-        if thread is not None and thread is not threading.current_thread():
+        if self.thread is not None:
             try:
-                thread.join(1.0)  # a sample takes microseconds; a stuck one may not hold up exit
+                self.ask_stop()
+                # A sample takes microseconds, and a stuck one may not hold up the exit.
+                self.thread.join(1.0)
             except BaseException:  # Ctrl-C while waiting: not this module's to report
                 pass
         try:
@@ -284,24 +439,22 @@ class _Sampler(object):
             pass
 
 
-def _wait_gone(thread):
-    """Wait until the OS thread behind a joined Thread has really ended.
+def _wait_gone(tid):
+    """Wait until the OS thread `tid` has really ended, when the interpreter is done with it.
 
-    Before Python 3.13, join() returns once the thread has released its interpreter
-    state, a moment before the OS thread ends. Python 3.12 counts OS threads when it
-    forks and warns when there is more than one, so a fork right after join() could
-    still count this thread.
+    Before Python 3.13 the interpreter drops a thread a moment before the OS thread ends.
+    Python 3.12 counts OS threads when it forks and warns when there is more than one, so a
+    fork right after join() could still count this thread.
     """
     if sys.version_info[:2] != (3, 12):
         return
-    tid = getattr(thread, "native_id", None)
     task = "/proc/self/task/%s" % (tid,)
     if tid and os.path.isdir("/proc/self/task"):
         deadline = time.monotonic() + 0.1
         while os.path.exists(task) and time.monotonic() < deadline:
-            time.sleep(0.0001)
+            _sleep(0.0001)
     else:
-        time.sleep(0.002)  # no /proc to look at: a thread ends within microseconds
+        _sleep(0.002)  # no /proc to look at: a thread ends within microseconds
 
 
 def _before_fork():
@@ -404,8 +557,7 @@ def _fault_setup(run_dir, forked=False):
                 os.close(old[0])
         elif faulthandler.is_enabled():
             return
-        path = os.path.join(run_dir, "fault-%d.txt" % os.getpid())
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        fd = _open(os.path.join(run_dir, "fault-%d.txt" % os.getpid()))
         st = os.fstat(fd)
         faulthandler.enable(file=fd, all_threads=True)
         _STATE["fault"] = (fd, st.st_dev, st.st_ino)
@@ -427,27 +579,39 @@ def _number(name, default, lowest):
         value = float(os.environ.get(name, default))
     except ValueError:
         value = float(default)
-    return max(value, lowest)
+    return max(value, lowest) if value < 1e9 else float(default)
+
+
+def _main_interpreter():
+    """Is this the first interpreter of the process? Those that a program adds import this
+    module as well, and they have the same pid, so they would overwrite its record."""
+    check = getattr(_thread, "_is_main_interpreter", None)
+    if check is not None:
+        return check()
+    try:
+        old = _signal.set_wakeup_fd(-1)  # refused in any other interpreter
+    except ValueError:
+        return False
+    if old != -1:
+        _signal.set_wakeup_fd(old)
+    return True
 
 
 def _start(run_dir):
-    global json, threading, time
-
     if _STATE.get("started"):
         return
     _STATE["started"] = True
     env = os.environ
     if env.get("WHYKILLED_LINEBUF") == "1":
         _line_buffer()
+    if not _main_interpreter():
+        return
     _STATE["fault_wanted"] = env.get("WHYKILLED_FAULTHANDLER") == "1"
     _fault_setup(run_dir)
     interval = _number("WHYKILLED_STACK_INTERVAL", "0.1", 0.0)
     if interval <= 0 or not hasattr(sys, "_current_frames"):
         return
     import atexit
-    import json
-    import threading
-    import time
 
     sampler = _Sampler(
         run_dir,

@@ -85,6 +85,37 @@ def test_oom_kill_in_a_container_limited_to_256_mib(image):
     assert report["output"]["stdout"][-1].startswith("holding ")
 
 
+FILLS_SHARED_MEMORY = """
+import mmap, os, time
+with open("/dev/shm/batch", "w+b") as fh:
+    os.ftruncate(fh.fileno(), 48 << 20)
+    with mmap.mmap(fh.fileno(), 48 << 20) as batch:
+        for page in range(48 << 8):
+            if page == 15 << 8:
+                print("15 of 16 MiB are full", flush=True)
+                time.sleep(2)
+            batch[page << 12] = 1
+"""
+
+
+def test_shared_memory_that_runs_out(image):
+    done = docker(
+        "run",
+        "--rm",
+        "--shm-size=16m",
+        image,
+        "sh",
+        "-c",
+        f"whykilled run -- python -c '{FILLS_SHARED_MEMORY}'" + THEN_REPORT,
+    )
+    assert done.returncode == 128 + 7, done.stderr[-2000:]
+    report = report_of(done.stdout)
+    assert report["cause"] == "crash" and report["title"] == "shared memory ran out (SIGBUS)"
+    assert report["confidence"] == "medium"  # this job does not say it, as PyTorch does
+    assert "/dev/shm held 15.0 MiB of the 16.0 MiB that fit" in "\n".join(report["evidence"])
+    assert report["crash_tracebacks"], report
+
+
 def test_sigkill_sent_from_outside_the_job(image, name):
     started = docker(
         "run",

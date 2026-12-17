@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import errno
 import os
+import signal
 import sys
+import time
 
 import pytest
 
 from whykilled import supervisor
+from whykilled.classify import lost_output
+from whykilled.process import end_process, spawn
 from whykilled.record import RunWriter, load_record
+from whykilled.sink import Sink
 from whykilled.supervisor import Options, Supervisor, _Source
 
 
@@ -30,7 +35,7 @@ def supervisor_with_pipe(tmp_path):
     sup.writer = RunWriter(tmp_path)
     read_end, write_end = os.pipe()
     dest = os.open(tmp_path / "copied", os.O_WRONLY | os.O_CREAT, 0o600)
-    sup.sources[read_end] = _Source(read_end, dest, "o")
+    sup.sources[read_end] = _Source(read_end, Sink(dest), "o")
     return sup, write_end, dest
 
 
@@ -68,7 +73,7 @@ def run_in_new_group(code: str) -> tuple[int, str]:
     """spawn() a Python that runs `code` in a group of its own; return its exit code and output."""
     read_end, write_end = os.pipe()
     try:
-        pid = supervisor.spawn(
+        pid = spawn(
             [sys.executable, "-c", code], dict(os.environ), stdout=write_end, new_group=True
         )
     finally:
@@ -102,3 +107,134 @@ def test_a_group_that_cannot_be_made_still_stops_the_command(monkeypatch):
     monkeypatch.setattr(os, "setpgid", refused)
     with pytest.raises(PermissionError):
         run_in_new_group("pass")
+
+
+def test_a_write_that_fails_once_loses_that_piece_and_no_more(tmp_path, monkeypatch):
+    sup, write_end, dest = supervisor_with_pipe(tmp_path)
+    (src,) = sup.sources.values()
+    real = src.sink.write
+    errors = [OSError(errno.ENOSPC, "No space left on device")]
+
+    def write(data: memoryview) -> int:
+        if errors:  # the disk is full, and then somebody makes room
+            raise errors.pop()
+        return real(data)
+
+    monkeypatch.setattr(src.sink, "write", write)
+    os.write(write_end, b"first\n")
+    sup._copy(0)
+    os.write(write_end, b"second\n")
+    os.close(write_end)
+    sup._drain_output()
+    sup._record_losses()
+    sup.writer.close()
+    os.close(dest)
+    assert (tmp_path / "copied").read_bytes() == b"second\n"
+    rec = load_record(tmp_path)
+    assert [line.text for line in rec.output["o"]] == ["first", "second"]
+    assert lost_output(rec) == [
+        "6 B of the command's stdout could not be written: No space left on device"
+    ]
+
+
+def test_a_helper_that_no_signal_ends_is_left_behind(monkeypatch):
+    # Like an nvidia-smi that hangs in its driver. whykilled waited for it for ever.
+    pid = spawn([sys.executable, "-c", "import time; time.sleep(60)"], dict(os.environ))
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "kill", lambda pid, sig: None)
+        started = time.monotonic()
+        assert end_process(pid, signal.SIGTERM, signal.SIGKILL, patience=0.05) is False
+        assert time.monotonic() - started < 10
+    assert end_process(pid, signal.SIGKILL, patience=30) is True
+
+
+# ------------------------------------------------------- who a signal is passed on to
+
+COMMAND = 4321
+
+
+class Answers:
+    """Stands in for the witnesses: `answer` is who the signal was sent to."""
+
+    def __init__(self, answer: str | None, renamed: bool = True) -> None:
+        self.answer, self.renamed = answer, renamed
+
+    def scope(self, sig: int) -> str | None:
+        return self.answer
+
+
+def passing_on(tmp_path, monkeypatch, witnesses, own_group, early=False, tty=False):
+    """Let a supervisor receive SIGTERM. Return what it sent, and its two entries about it."""
+    sent: list[tuple[str, int, int]] = []
+    monkeypatch.setattr(os, "kill", lambda pid, sig: sent.append(("pid", pid, sig)))
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: sent.append(("group", pgid, sig)))
+    now = [100.0]
+    monkeypatch.setattr(supervisor.time, "monotonic", lambda: now[0])
+    sup = Supervisor(Options(argv=["true"]))
+    sup.writer = RunWriter(tmp_path)
+    sup.witnesses, sup.own_group = witnesses, own_group
+    monkeypatch.setattr(sup, "_from_terminal", lambda sig: tty)
+    sup.child_pid = None if early else COMMAND
+    sup._on_signal(signal.SIGTERM, None)
+    sup.child_pid = COMMAND
+    sup._handle_signals()
+    assert sent == []  # recorded, and kept until a slow sender has reached the witnesses too
+    now[0] += supervisor.SETTLE
+    sup._handle_signals()
+    assert sup.arrived == []
+    sup.writer.close()
+    rec = load_record(tmp_path)
+    (arrived,), (passed,) = rec.all("signal"), rec.all("passed")
+    assert arrived["n"] == passed["n"] and arrived["name"] == "SIGTERM"
+    return [(how, pid) for how, pid, _sig in sent], passed
+
+
+TO_COMMAND, TO_GROUP = ("pid", COMMAND), ("group", COMMAND)
+
+
+@pytest.mark.parametrize(
+    "scope, early, sent, to",
+    [
+        ("process", False, [TO_COMMAND], "command"),
+        ("group", False, [TO_GROUP], "group"),
+        ("all", False, [], "nobody"),
+        (None, False, [TO_COMMAND], "command"),
+        # Nothing that came before the command was started can have reached it.
+        ("process", True, [TO_COMMAND], "command"),
+        ("group", True, [TO_GROUP], "group"),
+        ("all", True, [TO_GROUP], "group"),
+    ],
+)
+def test_a_command_in_a_group_of_its_own(tmp_path, monkeypatch, scope, early, sent, to):
+    result, passed = passing_on(tmp_path, monkeypatch, Answers(scope), True, early)
+    assert (result, passed["to"], passed["scope"]) == (sent, to, scope)
+
+
+@pytest.mark.parametrize(
+    "scope, early, tty, sent, to",
+    [
+        ("process", False, False, [TO_COMMAND], "command"),
+        ("group", False, False, [], "nobody"),
+        ("group", False, True, [], "nobody"),
+        ("all", False, False, [], "nobody"),
+        ("group", True, True, [TO_COMMAND], "command"),
+        # No witness to ask: it goes by who holds the terminal.
+        (None, False, False, [TO_COMMAND], "command"),
+        (None, False, True, [], "nobody"),
+    ],
+)
+def test_a_command_in_the_group_of_whykilled(tmp_path, monkeypatch, scope, early, tty, sent, to):
+    result, passed = passing_on(tmp_path, monkeypatch, Answers(scope), False, early, tty)
+    assert (result, passed["to"], passed["tty"]) == (sent, to, tty and to == "nobody")
+
+
+def test_a_witness_that_still_has_the_name_whykilled_proves_nothing(tmp_path, monkeypatch):
+    # `pkill whykilled` may have reached the witness by its name. The command gets the signal
+    # then, perhaps a second time, and never not at all.
+    result, _ = passing_on(tmp_path, monkeypatch, Answers("all", renamed=False), True)
+    assert result == [TO_GROUP]
+
+
+def test_without_witnesses_the_command_gets_the_signal(tmp_path, monkeypatch):
+    result, passed = passing_on(tmp_path, monkeypatch, None, True)
+    assert (result, passed["scope"]) == ([TO_COMMAND], None)

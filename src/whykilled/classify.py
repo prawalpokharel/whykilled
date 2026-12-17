@@ -8,12 +8,11 @@ what could not be seen is listed next to it.
 from __future__ import annotations
 
 import re
-import socket
 import time
 from dataclasses import dataclass, field
 
 from .probes import KMSG_KILL, process_start
-from .record import Record, pid_alive
+from .record import Record, pid_alive, same_pid_space
 from .text import fmt_bytes, fmt_clock, fmt_command, fmt_pct, fmt_secs
 
 SIGKILL = 9
@@ -71,7 +70,11 @@ SIGNAL_NUMBERS = {
     13: "SIGPIPE",
     14: "SIGALRM",
     15: "SIGTERM",
+    24: "SIGXCPU",
+    25: "SIGXFSZ",
 }
+LINUX_SIGNAL_NUMBERS = {7: "SIGBUS", 10: "SIGUSR1", 12: "SIGUSR2"}
+MACOS_SIGNAL_NUMBERS = {10: "SIGBUS", 30: "SIGUSR1", 31: "SIGUSR2"}
 
 # Commands that wait for a process which runs where this run cannot observe it.
 REMOTE_CLIENTS = {
@@ -85,29 +88,56 @@ REMOTE_CLIENTS = {
     "srun": "in the Slurm step",
 }
 
+# What a line of output says about the end. The kinds: "gpu"; "alloc", a memory allocation
+# that failed; "shm", shared memory; "worker", a process of the job that was killed, or that
+# may have been; and "crashed", one that ended with another signal.
 OUTPUT_HINTS = (
     (
+        "gpu",
         re.compile(r"CUDA out of memory|OutOfMemoryError: CUDA|torch\.(?:cuda\.)?OutOfMemoryError"),
         "the output reports CUDA out of memory: the GPU ran out, which raises an exception "
         "and is not a kill",
     ),
     (
+        "worker",
         re.compile(
-            r"DataLoader worker \(pid(?:\(s\))? [\d, ]+\) (?:is killed|exited unexpectedly)"
+            r"DataLoader worker \(pid(?:\(s\))? [\d, ]+\) "
+            r"(?:is killed by signal: Killed|exited unexpectedly)"
         ),
         "PyTorch reports that a DataLoader worker process died",
     ),
     (
+        "crashed",
+        re.compile(r"DataLoader worker \(pid(?:\(s\))? [\d, ]+\) is killed by signal: (?!Killed)"),
+        "PyTorch reports that a DataLoader worker process died",
+    ),
+    (
+        "worker",
         re.compile(r"BrokenProcessPool|TerminatedWorkerError"),
         "the output reports that a worker process died abruptly",
     ),
     (
+        "worker",
+        re.compile(
+            r"died with <Signals\.SIGKILL|Signal 9 \(SIGKILL\) received by PID"
+            r"|line \d+: +\d+ Killed\b|^make(?:\[\d+\])?: \*\*\* .*(?:Killed|Error 137)\s*$"
+        ),
+        "the output reports that a process of the job was killed by SIGKILL",
+    ),
+    (
+        "alloc",
         re.compile(r"\bMemoryError\b"),
         "the output shows a Python MemoryError: an allocation failed inside the process",
     ),
     (
+        "alloc",
         re.compile(r"std::bad_alloc|Cannot allocate memory"),
         "the output shows a failed memory allocation",
+    ),
+    (
+        "shm",
+        re.compile(r"insufficient shared memory|out of shared memory"),
+        "the output suspects a lack of shared memory",
     ),
 )
 
@@ -116,6 +146,7 @@ TITLES = {
     "oom-host": "host out-of-memory kill",
     "oom-unattributed": "out-of-memory kill (the limit that was hit is not visible from here)",
     "term-then-kill": "stop request, then SIGKILL after the grace period",
+    "cpu-limit": "CPU time limit of the process (RLIMIT_CPU)",
     "external-sigkill": "SIGKILL sent from outside, with no memory pressure",
     "pressure-kill": "SIGKILL sent from outside while memory was running out",
     "vanished": "everything was stopped at once, with no warning and no memory pressure",
@@ -162,6 +193,21 @@ CHECK_CLIENT = [
     "`docker run ... whykilled run -- python train.py`.",
     "`docker inspect -f '{{.State.OOMKilled}}' <container>` and `kubectl describe pod <pod>` "
     "report whether a memory limit was hit.",
+]
+CHECK_CPU = [
+    "Look for the limit where the job starts: `ulimit -t` in the shell, a batch system's CPU "
+    "time limit, or the cpu lines in /etc/security/limits.conf. It counts CPU time of one "
+    "process with all its threads, so a process with many threads reaches it early.",
+]
+CHECK_ALLOC = [
+    "A request for memory is refused when it goes over a limit on the process (`ulimit -v`) "
+    "or over the kernel's commit limit (`sysctl vm.overcommit_memory` is 2), and when it is "
+    "larger than the machine could ever give: check the size that was asked for.",
+]
+CHECK_SHM = [
+    "Look at `df -h /dev/shm` while the job runs. Docker gives a container 64 MiB there "
+    "unless it is started with `--shm-size` or `--ipc=host`. PyTorch DataLoader workers pass "
+    "their batches through it.",
 ]
 CHECK_VANISHED = [
     "Check the platform's events for this job: a forced kill, a time or spend limit, "
@@ -210,6 +256,16 @@ def _counter(readings: list[tuple[float, dict]], group: str | None, key: str) ->
     return _Counter(values[0][1], values[-1][1], rise_t)
 
 
+def _signals(rec: Record) -> list[dict]:
+    """The signals that whykilled received, each with what became of it."""
+    passed = {ev["n"]: ev for ev in rec.all("passed") if ev.get("n") is not None}
+    out = []
+    for ev in rec.all("signal"):
+        fate = passed.get(ev.get("n"), {})
+        out.append({**ev, **{key: fate[key] for key in ("scope", "to", "tty") if key in fate}})
+    return out
+
+
 class _View:
     """Numbers pulled out of a record once, for the rules below."""
 
@@ -251,7 +307,7 @@ class _View:
         self.cg_ooms = _counter(self.cg, "ev", "oom")
         self.cg_max = _counter(self.cg, "ev", "max")
         self.host_kills = _counter(self.host, None, "oom_kill")
-        self.signals = rec.all("signal")
+        self.signals = _signals(rec)
         self.running = self._running()
         self.kill_time = self._kill_time()
 
@@ -259,7 +315,7 @@ class _View:
         if self.exit is not None or self.rec.first("end") is not None:
             return False
         pid = self.meta.get("supervisor_pid")
-        if not isinstance(pid, int) or self.meta.get("host") != socket.gethostname():
+        if not isinstance(pid, int) or not same_pid_space(self.meta):
             return False
         if not pid_alive(pid):
             return False
@@ -536,14 +592,15 @@ class _View:
         return avail <= min(max(0.05 * total, 64 << 20), 1 << 30)
 
     def stop_signal(self) -> dict | None:
-        """The first signal of the last stop attempt that reached the command before the end."""
+        """The first signal of the last stop attempt that came before the end."""
         if self.end is None:
             return None
         stops = [
             s
             for s in self.signals
             if s.get("name") in STOP_SIGNALS
-            and (s.get("forwarded") or s.get("tty"))
+            and s.get("running", True)
+            and s.get("to") != "failed"
             and isinstance(s.get("t"), (int, float))
             and s["t"] <= self.end + 0.05
         ]
@@ -556,11 +613,8 @@ class _View:
             first = sig
         return first
 
-    def tail_text(self, lines: int = 60) -> list[str]:
-        out: list[str] = []
-        for stream in self.rec.output.values():
-            out.extend(line.text for line in stream[-lines:])
-        return out
+    def near_end(self, t: float) -> bool:
+        return self.end is not None and t >= self.end - OOM_WINDOW
 
 
 # ----------------------------------------------------------------------- evidence lines
@@ -707,15 +761,28 @@ def _gpu_line(v: _View) -> str | None:
 def _signal_lines(v: _View, limit: int = 6) -> list[str]:
     lines = []
     for sig in v.signals[:limit]:
-        if sig.get("forwarded"):
-            what = "and forwarded it to the command"
+        to = sig.get("to")
+        if not sig.get("running", True):
+            what = " after the command had ended"
+        elif to == "command":
+            what = " and forwarded it to the command"
+        elif to == "group":
+            what = (
+                ", sent to its whole process group, and forwarded it to the process group of "
+                "the command"
+            )
         elif sig.get("tty"):
-            what = "from the terminal, which sends it to the command as well"
-        elif not sig.get("running", True):
-            what = "after the command had ended"
+            what = " from the terminal, which sends it to the command as well"
+        elif to == "nobody":
+            whole = "every process" if sig.get("scope") == "all" else "the whole process group"
+            what = f", sent to {whole}, so the command received it directly as well"
+        elif to == "failed":
+            what = " and could not forward it"
+        elif v.exit is not None:
+            what = ", and the command ended before it was passed on"
         else:
-            what = "and could not forward it"
-        lines.append(f"whykilled received {sig.get('name')} at {fmt_clock(sig.get('t'))} {what}")
+            what = ", and the record stops before it was passed on"
+        lines.append(f"whykilled received {sig.get('name')} at {fmt_clock(sig.get('t'))}{what}")
     if len(v.signals) > limit:
         lines.append(f"{len(v.signals) - limit} more signals were received after that")
     return lines
@@ -875,17 +942,91 @@ def _grace_hint(gap: float) -> str | None:
     return None
 
 
-def _output_hints(v: _View) -> list[str]:
+def lost_output(rec: Record) -> list[str]:
+    """What the job printed and whykilled could not write, as when the disk is full."""
+    last = {ev.get("stream"): ev for ev in rec.all("lost")}
+    lines = []
+    for tag, name in (("t", "output"), ("e", "stderr"), ("o", "stdout")):
+        if tag in last:
+            amount = last[tag].get("bytes")
+            part = fmt_bytes(amount) if amount else "a part"
+            error = last[tag].get("error") or "the write failed"
+            lines.append(f"{part} of the command's {name} could not be written: {error}")
+    return lines
+
+
+@dataclass
+class _Hint:
+    kind: str  # see OUTPUT_HINTS
+    t: float  # when the line was printed
+    text: str  # the evidence line
+
+
+def _output_hints(v: _View, lines: int = 60) -> list[_Hint]:
+    """The last output lines of each stream that say something about the end."""
     hints = []
-    tail = v.tail_text()
-    for pattern, meaning in OUTPUT_HINTS:
+    tail = [line for stream in v.rec.output.values() for line in stream[-lines:]]
+    for kind, pattern, meaning in OUTPUT_HINTS:
         for line in reversed(tail):
-            if pattern.search(line):
-                quoted = line.strip()
+            if pattern.search(line.text):
+                quoted = line.text.strip()
                 quoted = quoted if len(quoted) <= 160 else quoted[:157] + "..."
-                hints.append(f'{meaning}: "{quoted}"')
+                hints.append(_Hint(kind, line.t, f'{meaning}: "{quoted}"'))
                 break
     return hints
+
+
+def _shm_line(v: _View) -> tuple[str, bool] | None:
+    """How full /dev/shm was at the last sample, and whether that is nearly full."""
+    rows = [(s["t"], s["shm"]) for s in v.rec.samples if s.get("shm")]
+    if not rows:
+        return None
+    t, (used, total) = rows[-1]
+    text = f"/dev/shm held {fmt_bytes(used)} of the {fmt_bytes(total)} that fit, "
+    return text + _moment(v, t, "last"), used >= NEAR_LIMIT * total
+
+
+def _limit_line(v: _View) -> str | None:
+    limit = (v.exit or {}).get("as_limit")
+    if limit is None:
+        return None
+    return f"the command could use at most {fmt_bytes(limit)} of address space (`ulimit -v`)"
+
+
+def _cpu_limit(v: _View, wrapped: bool) -> Diagnosis | None:
+    """The kernel's own SIGKILL for a process that reaches its hard CPU time limit."""
+    ex = v.exit or {}
+    limit = ex.get("cpu_limit")
+    used = ex.get("cpu_all") if wrapped else ex.get("cpu")
+    # The limit goes by a count in clock ticks, and /proc shows a finer one: they differ a bit.
+    if not limit or used is None or used < 0.98 * limit - 0.1:
+        return None
+    evidence = [
+        f"the hard CPU time limit (RLIMIT_CPU) was {fmt_secs(limit)} per process",
+        f"the command {'and the processes it waited for' if wrapped else 'itself'} had used "
+        f"{fmt_secs(used)} of CPU time at the end",
+    ]
+    summary = (
+        "The kernel sends SIGKILL to a process that reaches its hard CPU time limit. "
+        "`ulimit -t` sets the soft limit to the same value, so no SIGXCPU comes first."
+    )
+    confidence = "high"
+    if wrapped:
+        summary += (
+            " Which process used the time is not recorded, so this is the likely reason and "
+            "not a certain one."
+        )
+        confidence = "medium" if used <= 1.2 * limit + 5.0 else "low"
+    return _make(
+        v,
+        "cpu-limit",
+        summary,
+        confidence,
+        evidence=evidence + [line for line in (_trend(v),) if line] + _signal_lines(v),
+        unseen=_unseen(v, kill=False),
+        checks=CHECK_CPU,
+        facts={"cpu_limit": limit, "cpu_time": used},
+    )
 
 
 def _recent_stop(v: _View) -> tuple[dict | None, list[str]]:
@@ -1015,7 +1156,7 @@ def _make(
         headline=_headline(v),
         summary=summary,
         confidence=confidence,
-        evidence=list(evidence or []),
+        evidence=[*(evidence or []), *lost_output(v.rec)],
         unseen=list(unseen or []),
         checks=list(checks or []),
         facts=all_facts,
@@ -1119,6 +1260,9 @@ def _oom(
 
 
 def _killed(v: _View, wrapped: bool) -> Diagnosis:
+    cpu = _cpu_limit(v, wrapped)
+    if cpu is not None and not wrapped:
+        return cpu  # exact: the command's own time and its own limit
     prefix: list[str] = []
     victim = "the command"
     if wrapped:
@@ -1181,6 +1325,9 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
             facts={"stop_signal": stop.get("name"), "grace": round(gap, 3)},
         )
 
+    if cpu is not None:
+        cpu.evidence[:0] = prefix
+        return cpu
     quiet = "no signal reached whykilled before the kill"
     if stale:
         quiet = f"no stop request reached whykilled in the {fmt_secs(GRACE_MAX)} before the kill"
@@ -1335,7 +1482,7 @@ def _still_running(v: _View) -> tuple[int, str] | None:
     A pid counts only when the process behind it started when the record says that one
     did, so a process that got the pid later is not taken for it.
     """
-    if v.meta.get("host") != socket.gethostname():
+    if not same_pid_space(v.meta):
         return None
     candidates: list[tuple[int, float, float, str]] = []
     child, spawn = v.rec.child_pid, v.rec.first("spawn")
@@ -1628,23 +1775,7 @@ def _signalled(v: _View, name: str, wrapped: bool) -> Diagnosis:
             checks=CHECK_STOP,
         )
     if name in CRASH_SIGNALS:
-        evidence = prefix + [f"{name} means {CRASH_SIGNALS[name]}"]
-        if v.rec.faults:
-            evidence.append("faulthandler wrote the Python stack at the crash (shown below)")
-        summary = (
-            f"The process crashed with {name}. Memory limits and kill signals play no part "
-            "in this: the fault is in native code, an extension module or the interpreter."
-        )
-        return _make(
-            v,
-            "crash",
-            summary,
-            "high",
-            title=f"crash in native code ({name})",
-            evidence=evidence + extra,
-            unseen=_unseen(v, kill=False),
-            checks=["The Python stack at the crash shows which call entered the native code."],
-        )
+        return _crash(v, name, prefix, extra)
     meaning = OTHER_SIGNALS.get(name)
     evidence = prefix + ([f"{name} means {meaning}"] if meaning else []) + _signal_lines(v)
     summary = f"The command was ended by {name}" + (f": {meaning}." if meaning else ".")
@@ -1659,14 +1790,84 @@ def _signalled(v: _View, name: str, wrapped: bool) -> Diagnosis:
     )
 
 
+def _crash(v: _View, name: str, prefix: list[str], extra: list[str]) -> Diagnosis:
+    hints = _output_hints(v)
+    evidence = prefix + [f"{name} means {CRASH_SIGNALS[name]}", *(hint.text for hint in hints)]
+    if v.rec.faults:
+        evidence.append("faulthandler wrote the Python stack at the crash (shown below)")
+    said = {hint.kind for hint in hints if v.near_end(hint.t)}
+    title = f"crash in native code ({name})"
+    confidence = "high"
+    checks = ["The Python stack at the crash shows which call entered the native code."]
+    shm = _shm_line(v) if name == "SIGBUS" else None
+    if shm is not None:
+        evidence.append(shm[0])
+    if "alloc" in said:
+        title = f"a memory allocation failed, and the process ended with {name}"
+        summary = (
+            "The output reports a failed memory allocation just before the end. The process "
+            f"was refused memory and did not go on without it: it ended with {name}. An OOM "
+            "kill is something else: it is a SIGKILL, and the process cannot print anything."
+        )
+        limit = _limit_line(v)
+        evidence += [line for line in (limit, _usage_line(v), _host_line(v)) if line]
+        checks = CHECK_ALLOC
+    elif "shm" in said or (shm is not None and shm[1]):
+        title = f"shared memory ran out ({name})"
+        summary = (
+            f"The process ended with {name}, which is what it gets for writing to shared "
+            "memory when /dev/shm is full."
+        )
+        confidence = "high" if "shm" in said and shm is not None and shm[1] else "medium"
+        checks = CHECK_SHM
+    else:
+        summary = (
+            f"The process crashed with {name}. The fault is in native code: an extension "
+            "module, a library or the interpreter."
+        )
+        if name == "SIGBUS":
+            summary += (
+                " A file or shared memory that is mapped into memory gives the same signal "
+                "when its disk or /dev/shm is full."
+            )
+            checks = checks + CHECK_SHM
+    return _make(
+        v,
+        "crash",
+        summary,
+        confidence,
+        title=title,
+        evidence=evidence + extra,
+        unseen=_unseen(v, kill=False),
+        checks=checks,
+    )
+
+
 def _exit_code(v: _View, code: int) -> Diagnosis:
     hints = _output_hints(v)
+    evidence = [hint.text for hint in hints]
     kills = v.cg_kills
     if kills is not None and kills.rise > 0:
-        line = f"the command itself was not killed: it exited with code {code}"
-        if kills.rise_t is not None and v.end is not None and kills.rise_t < v.end:
-            line += f", {fmt_secs(v.end - kills.rise_t)} after the OOM-kill counter rose"
-        return _oom(v, [line, *hints], "a process of the job other than the command itself")
+        # The counter covers every process of the cgroup over the whole run. Only a kill just
+        # before the end, or a message about a lost worker at the end, ties it to this exit.
+        told = any(hint.kind == "worker" and v.near_end(hint.t) for hint in hints)
+        if v.tied(kills) or told:
+            line = f"the command itself was not killed: it exited with code {code}"
+            if kills.rise_t is not None and v.end is not None and kills.rise_t < v.end:
+                line += f", {fmt_secs(v.end - kills.rise_t)} after the OOM-kill counter rose"
+            victim = "a process of the job" if told else "a process of this cgroup"
+            victim += " other than the command itself"
+            diagnosis = _oom(v, [line, *evidence], victim)
+            if diagnosis.confidence == "high" and not (told and v.tied(kills)):
+                diagnosis.confidence = "medium"
+            return diagnosis
+        evidence.append(
+            f"{v.name('oom_kill')} rose by {kills.rise} during the run, the last time "
+            f"{v.when(kills.rise_t)}: a process of this cgroup was OOM-killed then, and "
+            "nothing in the record ties that to this exit"
+        )
+    if any(hint.kind == "alloc" for hint in hints):
+        evidence += [line for line in (_limit_line(v),) if line]
     summary = (
         f"The command ended by itself with exit code {code}. Nothing killed it: its own "
         "error output is the place to look."
@@ -1676,7 +1877,7 @@ def _exit_code(v: _View, code: int) -> Diagnosis:
         "exit-code",
         summary,
         None,
-        evidence=hints + [line for line in (_trend(v),) if line],
+        evidence=evidence + [line for line in (_trend(v),) if line],
     )
 
 
@@ -1717,6 +1918,7 @@ def classify(rec: Record, now: float | None = None) -> Diagnosis:
         return _make(v, "ok", "The command exited with code 0.", None, evidence=note)
     if isinstance(code, int) and code - 128 == SIGKILL:
         return _killed(v, wrapped=True)
-    if isinstance(code, int) and code - 128 in SIGNAL_NUMBERS:
-        return _signalled(v, SIGNAL_NUMBERS[code - 128], wrapped=True)
+    names = {**SIGNAL_NUMBERS, **(MACOS_SIGNAL_NUMBERS if v.mac else LINUX_SIGNAL_NUMBERS)}
+    if isinstance(code, int) and code - 128 in names:
+        return _signalled(v, names[code - 128], wrapped=True)
     return _exit_code(v, code if isinstance(code, int) else -1)

@@ -10,7 +10,9 @@ from __future__ import annotations
 import ctypes
 import os
 import re
+import resource
 import shutil
+import socket
 import sys
 from dataclasses import dataclass, field
 
@@ -651,6 +653,79 @@ def process_start(pid: int, root: str = "/") -> float | None:
     return None
 
 
+def read_shm(root: str = "/") -> list[int] | None:
+    """Linux: [bytes used, bytes that fit] of /dev/shm, where it is a file system of its own."""
+    path = _join(root, "/dev/shm")
+    try:
+        if os.stat(path).st_dev == os.stat(root).st_dev:
+            return None
+        st = os.statvfs(path)
+    except OSError:
+        return None
+    total = st.f_blocks * st.f_frsize
+    return [total - st.f_bfree * st.f_frsize, total] if total else None
+
+
+def exit_readings(pid: int, root: str = "/") -> dict:
+    """Linux: what there is to read about a process that has ended, until it is waited for.
+
+    cpu: seconds of CPU time that its threads used. cpu_limit: its hard RLIMIT_CPU in
+    seconds. as_limit: its RLIMIT_AS in bytes. A limit that is not set is left out.
+    """
+    out: dict = {}
+    stat = _read_text(_join(root, f"/proc/{pid}/stat"))
+    if stat and ")" in stat:
+        fields = stat.rsplit(")", 1)[1].split()
+        try:
+            ticks = int(fields[11]) + int(fields[12])  # fields 14 and 15 of the whole line
+            out["cpu"] = ticks / os.sysconf("SC_CLK_TCK")
+        except (IndexError, ValueError, OSError):
+            pass
+    for key, which, limit in (
+        ("cpu_limit", resource.RLIMIT_CPU, 1),
+        ("as_limit", resource.RLIMIT_AS, 0),
+    ):
+        try:
+            value = resource.prlimit(pid, which)[limit]
+        except (AttributeError, OSError, ValueError):
+            continue
+        if value != resource.RLIM_INFINITY:
+            out[key] = value
+    return out
+
+
+# ------------------------------------------------------------------ where a pid is valid
+
+
+def _boot_session() -> str | None:
+    """macOS: an id that changes whenever the machine starts."""
+    try:
+        sysctlbyname = ctypes.CDLL(None, use_errno=True).sysctlbyname
+    except (OSError, AttributeError):
+        return None
+    value = ctypes.create_string_buffer(64)
+    size = ctypes.c_size_t(ctypes.sizeof(value))
+    name = b"kern.bootsessionuuid"
+    if sysctlbyname(name, value, ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
+        return None
+    return value.value.decode("ascii", "replace") or None
+
+
+def pid_space(root: str = "/") -> dict[str, str | None]:
+    """Where a process id of this moment means something: on this machine until its next
+    start and, on Linux, in this pid namespace. A container has a namespace of its own."""
+    boot = pid_ns = None
+    if sys.platform == "darwin":
+        boot = _boot_session()
+    else:
+        boot = (_read_text(_join(root, "/proc/sys/kernel/random/boot_id")) or "").strip() or None
+        try:
+            pid_ns = os.readlink(_join(root, "/proc/self/ns/pid"))
+        except OSError:
+            pid_ns = None
+    return {"host": socket.gethostname(), "boot_id": boot, "pid_ns": pid_ns}
+
+
 # ------------------------------------------------------------------------------------ GPU
 
 NVIDIA_FIELDS = "index,memory.used,memory.total,utilization.gpu"
@@ -734,6 +809,9 @@ class Probe:
         out: dict = {}
         if self.linux:
             out.update(read_tree_linux(pid, self.root))
+            shm = read_shm(self.root)
+            if shm is not None:
+                out["shm"] = shm
         elif self.mac is not None:
             out.update(self.mac.tree(pid))
         out.update(self.environment())

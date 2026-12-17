@@ -27,27 +27,36 @@ import math
 import os
 import re
 import shutil
-import socket
 import stat
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .probes import pid_space
+
 FORMAT_VERSION = 1
 RUNS = "whykilled-runs"  # not `runs`, which TensorBoard and others use for their own folders
 RUN_ID = re.compile(r"\d{8}-\d{6}-\d{3}-\d+(?:-\d+)?")
+ELSEWHERE = 86400.0  # seconds: an unfinished run of another machine is kept this long
 
 
 def base_dir(override: str | os.PathLike[str] | None = None) -> Path:
-    """Directory that holds all runs: --dir, then WHYKILLED_DIR, then the XDG state dir."""
-    if override:
-        return Path(override).expanduser()
-    env = os.environ.get("WHYKILLED_DIR")
-    if env:
-        return Path(env).expanduser()
+    """Directory that holds all runs: --dir, then WHYKILLED_DIR, then the XDG state dir.
+
+    Always an absolute path, because the job is told about it and may change directory.
+    """
+    chosen = override or os.environ.get("WHYKILLED_DIR")
     state = os.environ.get("XDG_STATE_HOME")
-    root = Path(state).expanduser() if state else Path.home() / ".local" / "state"
-    return root / "whykilled"
+    try:
+        if chosen:
+            path = Path(chosen).expanduser()
+        elif state:
+            path = Path(state).expanduser() / "whykilled"
+        else:
+            path = Path.home() / ".local" / "state" / "whykilled"
+    except RuntimeError:  # no home directory: a user id without an account, and no $HOME
+        return fallback_dir()
+    return path.absolute()
 
 
 def fallback_dir() -> Path:
@@ -56,7 +65,7 @@ def fallback_dir() -> Path:
     $TMPDIR, or /tmp. Not tempfile.gettempdir(): that tries other folders when one cannot
     be written, the current directory last, and a record must not land in a project.
     """
-    return Path(os.environ.get("TMPDIR") or "/tmp") / f"whykilled-{os.getuid()}"
+    return Path(os.environ.get("TMPDIR") or "/tmp").absolute() / f"whykilled-{os.getuid()}"
 
 
 def private_dir(path: Path) -> Path:
@@ -127,14 +136,14 @@ def _runs_in(base: Path) -> list[Path]:
 
 def record_bases(base: Path) -> list[Path]:
     """`base`, and the fallback directory when it exists and belongs to this user."""
-    bases = [base]
+    fallback = fallback_dir()
+    bases = [] if base == fallback else [base]
     try:
-        fallback = fallback_dir()
         st = os.lstat(fallback)
     except OSError:
         return bases
     mine = stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077
-    if mine and fallback.resolve() != base.resolve():
+    if mine and fallback.resolve() not in [path.resolve() for path in bases]:
         bases.append(fallback)
     return bases
 
@@ -190,18 +199,38 @@ def prune_runs(base: Path, keep: int) -> int:
     removed = 0
     runs = sorted(_runs_in(base), key=lambda p: p.name)
     for path in runs[: max(0, len(runs) - keep)]:
-        meta = _read_json(path / "meta.json") or {}
-        pid = meta.get("supervisor_pid")
-        if (
-            isinstance(pid, int)
-            and meta.get("host") == socket.gethostname()
-            and pid_alive(pid)
-            and not _ended(path)
-        ):
-            continue
-        shutil.rmtree(path, ignore_errors=True)
-        removed += 1
+        if not _in_use(path):
+            shutil.rmtree(path, ignore_errors=True)
+            removed += 1
     return removed
+
+
+def same_pid_space(meta: dict) -> bool:
+    """Do the process ids in this record mean something here and now? Not when the run was
+    on another machine, before a restart of this one, or in another container."""
+    here = pid_space()
+    key = "host" if here["boot_id"] is None else "boot_id"  # a host name can change
+    return meta.get(key) == here[key] and meta.get("pid_ns") == here["pid_ns"]
+
+
+def _in_use(path: Path) -> bool:
+    """May a whykilled still be writing to this run?
+
+    A folder can be shared by several machines or containers. From here, only a process in
+    the same place can be looked up. An unfinished run from elsewhere counts as in use
+    until nothing has been written to it for a day.
+    """
+    if _ended(path):
+        return False
+    meta = _read_json(path / "meta.json") or {}
+    pid = meta.get("supervisor_pid")
+    if isinstance(pid, int) and same_pid_space(meta):
+        return pid_alive(pid)
+    try:
+        newest = max(os.stat(entry).st_mtime for entry in os.scandir(path))
+    except (OSError, ValueError):
+        return False
+    return time.time() - newest < ELSEWHERE
 
 
 def _ended(path: Path) -> bool:
@@ -428,6 +457,7 @@ class PyRecord:
     samples: list[StackSample] = field(default_factory=list)
     names: dict[int, str] = field(default_factory=dict)
     exit_t: float | None = None
+    blind: tuple[float, str] | None = None  # since when the hook took no stacks, and why
 
     @property
     def last(self) -> StackSample | None:
@@ -618,11 +648,19 @@ _EVENT_FIELDS = {
     "signal": _int,
     "code": _int,
     "sig": _int,
+    "n": _int,
+    "bytes": _int,
+    "cpu": _number,
+    "cpu_all": _number,
+    "cpu_limit": _int,
+    "as_limit": _int,
     "core": lambda v: v if isinstance(v, bool) else None,
-    "forwarded": lambda v: v if isinstance(v, bool) else None,
     "tty": lambda v: v if isinstance(v, bool) else None,
     "running": lambda v: v if isinstance(v, bool) else None,
     "name": _text,
+    "scope": _text,
+    "to": _text,
+    "stream": _text,
     "text": _text,
     "line": _text,
     "error": _text,
@@ -656,6 +694,9 @@ def _sample(row: dict) -> dict | None:
         value = check(row.get(key))
         if value is not None:
             out[key] = value
+    shm = row.get("shm")
+    if isinstance(shm, list) and len(shm) == 2 and all(_int(v) is not None for v in shm):
+        out["shm"] = shm
     return out
 
 
@@ -669,7 +710,7 @@ def _meta(raw: dict | None) -> dict:
     for key in ("id", "cwd", "host", "platform", "kernel", "machine", "python", "whykilled"):
         if isinstance(raw.get(key), str):
             out[key] = clean_text(raw[key])
-    for key in ("mem_kind", "kernel_log", "gpu_tool", "job_group"):
+    for key in ("boot_id", "pid_ns", "mem_kind", "kernel_log", "gpu_tool", "job_group"):
         if isinstance(raw.get(key), str):
             out[key] = clean_text(raw[key])
     for key in ("format", "supervisor_pid"):
@@ -745,19 +786,16 @@ def _finite_float(text: str) -> float:
     return value
 
 
-def _parse_py_segment(
-    path: Path,
-) -> tuple[dict | None, list[StackSample], dict[int, str], float | None]:
+def _parse_py_segment(path: Path) -> tuple[dict, PyRecord] | None:
+    """The header of one file of the ring, and what the file holds."""
     data = _read_bytes(path)
     if data is None:
-        return None, [], {}, None
+        return None
     lines = data.decode("ascii", "replace").split("\n")
     lines.pop()  # empty after a complete last line, a torn line otherwise
     header: dict | None = None
     codes: dict[str, tuple[str, str]] = {}
-    names: dict[int, str] = {}
-    samples: list[StackSample] = []
-    exit_t: float | None = None
+    part = PyRecord(0)
     last: StackSample | None = None
     lag = 0.0
     for line in lines:
@@ -769,10 +807,10 @@ def _parse_py_segment(
                 stamp, _, body = rest.partition(" ")
                 threads: dict[int, list[Frame]] = {}
                 cut: set[int] = set()
-                for part in body.split(" "):
-                    if not part:
+                for item in body.split(" "):
+                    if not item:
                         continue
-                    tid_text, _, segs = part.partition("=")
+                    tid_text, _, segs = item.partition("=")
                     tid = int(tid_text)
                     frames: list[Frame] = []
                     for seg in segs.split(","):
@@ -786,13 +824,18 @@ def _parse_py_segment(
                         frames.append(Frame(file, int(lineno), func))
                     threads[tid] = frames
                 last = StackSample(_finite_float(stamp), threads, frozenset(cut), lag)
-                samples.append(last)
+                part.samples.append(last)
+                part.blind = None
                 lag = 0.0
             elif tag == "= ":
                 if last is not None:
                     last = StackSample(_finite_float(rest), last.threads, last.cut, lag)
-                    samples.append(last)
+                    part.samples.append(last)
+                    part.blind = None
                 lag = 0.0
+            elif tag == "N ":
+                stamp, _, reason = rest.partition(" ")
+                part.blind = (_finite_float(stamp), clean_text(reason))
             elif tag == "C ":
                 cid, file, func, _first = json.loads(rest)
                 if isinstance(file, str) and isinstance(func, str):
@@ -800,16 +843,16 @@ def _parse_py_segment(
             elif tag == "T ":
                 tid, name = json.loads(rest)
                 if isinstance(name, str):
-                    names[int(tid)] = clean_text(name)
+                    part.names[int(tid)] = clean_text(name)
             elif tag == "H ":
                 parsed = json.loads(rest)
                 if isinstance(parsed, dict):
                     header = parsed
             elif tag == "X ":
-                exit_t = _finite_float(rest)
+                part.exit_t = _finite_float(rest)
         except (ValueError, TypeError, RecursionError):
             continue
-    return header, samples, names, exit_t
+    return None if header is None else (header, part)
 
 
 def _read_py(run_dir: Path) -> dict[int, PyRecord]:
@@ -824,12 +867,12 @@ def _read_py(run_dir: Path) -> dict[int, PyRecord]:
         if match:
             pids.add(int(match.group(1)))
     for pid in sorted(pids):
-        parts = []
+        parts: list[tuple[int, dict, PyRecord]] = []
         for idx in (0, 1):
-            header, samples, thread_names, exit_t = _parse_py_segment(run_dir / f"py-{pid}.{idx}")
-            if header is not None:
-                seq = _int(header.get("seq"))
-                parts.append((idx if seq is None else seq, header, samples, thread_names, exit_t))
+            found = _parse_py_segment(run_dir / f"py-{pid}.{idx}")
+            if found is not None:
+                seq = _int(found[0].get("seq"))
+                parts.append((idx if seq is None else seq, *found))
         if not parts:
             continue
         parts.sort(key=lambda item: item[0])
@@ -847,11 +890,13 @@ def _read_py(run_dir: Path) -> dict[int, PyRecord]:
             interval=interval if interval is not None and interval > 0 else None,
             forked_from=_int(newest.get("forked_from")),
         )
-        for _seq, _header, samples, thread_names, exit_t in parts:
-            rec.samples.extend(samples)
-            rec.names.update(thread_names)
-            if exit_t is not None:
-                rec.exit_t = exit_t
+        for _seq, _header, part in parts:
+            rec.samples.extend(part.samples)
+            rec.names.update(part.names)
+            if part.exit_t is not None:
+                rec.exit_t = part.exit_t
+            if part.samples or part.blind is not None:
+                rec.blind = part.blind
         records[pid] = rec
     return records
 

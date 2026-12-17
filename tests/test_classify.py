@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import socket
 import subprocess
 import time
 
@@ -11,7 +10,7 @@ import pytest
 
 from conftest import CG1, CG2, GIB, MIB, RecordBuilder, cg, cg_v1, host
 from whykilled.classify import TITLES, classify
-from whykilled.probes import process_start
+from whykilled.probes import pid_space, process_start
 from whykilled.record import Frame, PyRecord, Record, StackSample
 from whykilled.text import fmt_bytes, fmt_secs
 
@@ -252,6 +251,197 @@ def test_exit_0_mentions_an_oom_kill_that_happened_on_the_way():
     assert "memory.events oom_kill rose by 2 during the run" in text_of(d)
 
 
+# --------------------------------------------- an error exit, and what it is blamed on
+
+WORKER_LOST = "concurrent.futures.process.BrokenProcessPool: A process in the process pool was ..."
+
+
+def job_with_an_oom_kill(kill_at, exit_at, last_line, **exit_fields):
+    """A process of the cgroup is OOM-killed at `kill_at`; the command exits at `exit_at`."""
+    killed = {"oom_kill": 1, "oom": 1, "hits": 3}
+    b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
+    step = exit_at / 200
+    for i in range(200):
+        more = killed if i * step >= kill_at else {}
+        b.sample(i * step, mem=100 * MIB, cg=cg(120 * MIB, **more), host=ROOMY)
+    b.out(exit_at - 0.1, last_line, stream="e")
+    return b.exit(exit_at, **exit_fields).final(cg=cg(30 * MIB, **killed), host=ROOMY)
+
+
+@pytest.mark.parametrize("kill_at, exit_at", [(60.0, 18_000.0), (100.0, 600.0), (60.0, 95.0)])
+def test_an_ordinary_error_is_not_blamed_on_an_earlier_oom_kill(kill_at, exit_at):
+    # A worker that was replaced hours ago, or somebody else's process in a shared cgroup.
+    b = job_with_an_oom_kill(kill_at, exit_at, "ValueError: too many values to unpack", code=1)
+    d = classify(b.build())
+    assert d.cause == "exit-code" and d.confidence is None
+    assert "memory.events oom_kill rose by 1 during the run, the last time" in text_of(d)
+    assert "nothing in the record ties that to this exit" in text_of(d)
+
+
+def test_a_message_about_a_lost_worker_ties_an_older_oom_kill_to_the_exit():
+    # The program finds out when it asks the pool for a result, which may be much later.
+    d = classify(job_with_an_oom_kill(100.0, 600.0, WORKER_LOST, code=1).build())
+    assert d.cause == "oom-cgroup" and d.confidence == "medium"
+    assert "killed a process of the job other than the command itself" in d.summary
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "subprocess.CalledProcessError: Command '['x']' died with <Signals.SIGKILL: 9>.",
+        "run.sh: line 3:  4321 Killed                  python train.py",
+        "make: *** [Makefile:2: all] Error 137",
+        "make[1]: *** [Makefile:9: test] Killed",
+        "traceback : Signal 9 (SIGKILL) received by PID 4321",
+        "RuntimeError: DataLoader worker (pid(s) 4321) exited unexpectedly",
+    ],
+)
+def test_other_messages_about_a_killed_process(line):
+    d = classify(job_with_an_oom_kill(100.0, 600.0, line, code=2).build())
+    assert d.cause == "oom-cgroup", line
+
+
+def test_an_oom_kill_just_before_the_exit_is_the_likely_reason_without_a_message():
+    d = classify(job_with_an_oom_kill(596.0, 600.0, "giving up", code=1).build())
+    assert d.cause == "oom-cgroup" and d.confidence == "medium"
+    assert "killed a process of this cgroup other than the command itself" in d.summary
+    told = classify(job_with_an_oom_kill(596.0, 600.0, WORKER_LOST, code=1).build())
+    assert told.confidence == "high"
+
+
+def test_a_worker_lost_to_a_bus_error_was_not_killed_for_memory():
+    line = (
+        "RuntimeError: DataLoader worker (pid 4321) is killed by signal: Bus error. It is "
+        "possible that dataloader's workers are out of shared memory."
+    )
+    d = classify(job_with_an_oom_kill(100.0, 600.0, line, code=1).build())
+    assert d.cause == "exit-code"
+    assert "PyTorch reports that a DataLoader worker process died" in text_of(d)
+    assert "the output suspects a lack of shared memory" in text_of(d)
+
+
+def test_an_enemy_that_was_killed_is_not_a_process():
+    for line in ("Enemies: 12 Killed", "Killed the old server", "line 3: 12 Killedeer birds"):
+        d = classify(job_with_an_oom_kill(100.0, 600.0, line, code=1).build())
+        assert d.cause == "exit-code", line
+
+
+def test_output_that_could_not_be_written_is_evidence():
+    b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
+    steady(b)
+    b._event(5.0, "lost", stream="o", error="No space left on device")
+    b.exit(10.0, code=1)
+    b._event(10.1, "lost", stream="o", bytes=3 * MIB, error="No space left on device")
+    b.final(cg=cg(30 * MIB), host=ROOMY)
+    line = "3.0 MiB of the command's stdout could not be written: No space left on device"
+    assert classify(b.build()).evidence.count(line) == 1
+    b.events = [ev for ev in b.events if "bytes" not in ev]  # the record stops before the total
+    assert (
+        "a part of the command's stdout could not be written: No space left on device"
+        in text_of(classify(b.build()))
+    )
+
+
+# ------------------------------------------------- crashes that memory does play a part in
+
+
+def test_an_abort_after_a_failed_allocation_is_not_called_a_bug_in_native_code():
+    b = RecordBuilder(argv=("./solver", "big.in")).baseline(cg=cg(20 * MIB, None), host=ROOMY)
+    steady(b)
+    b.out(9.9, "terminate called after throwing an instance of 'std::bad_alloc'", stream="e")
+    b.exit(10.0, signal=6, as_limit=8 * GIB).final(cg=cg(30 * MIB, None), host=ROOMY)
+    d = classify(b.build())
+    assert d.cause == "crash"
+    assert d.title == "a memory allocation failed, and the process ended with SIGABRT"
+    assert "The process was refused memory" in d.summary
+    assert "at most 8.0 GiB of address space (`ulimit -v`)" in text_of(d)
+    assert "ulimit -v" in " ".join(d.checks)
+
+
+def test_a_memory_error_names_the_limit_on_the_process():
+    b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
+    steady(b).out(9.9, "MemoryError", stream="e")
+    b.exit(10.0, code=1, as_limit=GIB).final(cg=cg(30 * MIB), host=ROOMY)
+    d = classify(b.build())
+    assert d.cause == "exit-code"
+    assert "at most 1.0 GiB of address space" in text_of(d)
+
+
+SHM_LINE = (
+    "ERROR: Unexpected bus error encountered in worker. This might be caused by insufficient "
+    "shared memory (shm)."
+)
+
+
+@pytest.mark.parametrize(
+    "line, used, title, confidence",
+    [
+        (SHM_LINE, 63.9, "shared memory ran out (SIGBUS)", "high"),
+        (SHM_LINE, 10.0, "shared memory ran out (SIGBUS)", "medium"),
+        ("step 9", 63.9, "shared memory ran out (SIGBUS)", "medium"),
+        ("step 9", 10.0, "crash in native code (SIGBUS)", "high"),
+    ],
+)
+def test_a_bus_error_and_dev_shm(line, used, title, confidence):
+    b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
+    for i in range(1, 21):
+        shm = [int(used * MIB), 64 * MIB]
+        b.sample(i * 0.5, mem=100 * MIB, cg=cg(120 * MIB), host=ROOMY, shm=shm)
+    b.out(10.1, line, stream="e")
+    b.exit(10.2, signal=7, name="SIGBUS").final(cg=cg(30 * MIB), host=ROOMY)
+    d = classify(b.build())
+    assert (d.cause, d.title, d.confidence) == ("crash", title, confidence)
+    assert f"/dev/shm held {used:.1f} MiB of the 64.0 MiB that fit, at the last" in text_of(d)
+    assert "--shm-size" in " ".join(d.checks)
+
+
+@pytest.mark.parametrize("platform, code", [("linux", 135), ("darwin", 138)])
+def test_a_script_reports_a_bus_error_of_its_child(platform, code):
+    b = RecordBuilder(platform=platform, argv=("sh", "run.sh")).baseline(host=ROOMY)
+    d = classify(steady(b).exit(10.0, code=code).final(host=ROOMY).build())
+    assert d.cause == "crash" and "SIGBUS" in d.title
+
+
+# ------------------------------------------------------------------------ CPU time limit
+
+
+def spent(cpu_limit=1800, wrapped=False, **fields):
+    b = RecordBuilder(argv=("sh", "run.sh") if wrapped else ("python", "train.py"))
+    b.baseline(cg=cg(20 * MIB, None), host=ROOMY)
+    steady(b)
+    how = {"code": 137} if wrapped else {"signal": 9}
+    b.exit(1900.0, cpu_limit=cpu_limit, **how, **fields).final(cg=cg(30 * MIB, None), host=ROOMY)
+    return classify(b.build())
+
+
+def test_the_kernels_own_sigkill_at_the_hard_cpu_limit():
+    d = spent(cpu=1799.98, cpu_all=1800.4)
+    assert d.cause == "cpu-limit" and d.confidence == "high"
+    assert "the hard CPU time limit (RLIMIT_CPU) was 30 min 0 s per process" in text_of(d)
+    assert "the command itself had used 29 min 59 s of CPU time at the end" in text_of(d)
+    assert "ulimit -t" in " ".join(d.checks)
+    assert not any("who sent the SIGKILL" in item for item in d.unseen)  # the kernel did
+
+
+def test_a_kill_below_the_cpu_limit_is_not_blamed_on_it():
+    assert spent(cpu=900.0, cpu_all=900.0).cause == "external-sigkill"
+    # The children of the command used the time, and each of them has the limit for itself.
+    assert spent(cpu=3.0, cpu_all=5400.0).cause == "external-sigkill"
+    assert spent(cpu_limit=None, cpu=5400.0, cpu_all=5400.0).cause == "external-sigkill"
+    for limit, below in ((1, 0.8), (10, 9.5), (1800, 1750.0), (86400, 84000.0)):
+        assert spent(cpu_limit=limit, cpu=below, cpu_all=below).cause == "external-sigkill"
+        assert spent(cpu_limit=limit, cpu=limit, cpu_all=limit).cause == "cpu-limit"
+
+
+def test_a_child_that_may_have_reached_the_cpu_limit():
+    d = spent(wrapped=True, cpu=0.01, cpu_all=1800.3)
+    assert d.cause == "cpu-limit" and d.confidence == "medium"
+    assert "exit code 137 is 128 + 9" in text_of(d)
+    assert "the command and the processes it waited for had used 30 min 0 s" in text_of(d)
+    assert spent(wrapped=True, cpu=0.01, cpu_all=9000.0).confidence == "low"
+    assert spent(wrapped=True, cpu=0.01, cpu_all=100.0).cause == "external-sigkill"
+
+
 # ---------------------------------------------------------------------- stop, then kill
 
 
@@ -289,7 +479,7 @@ def test_repeated_stop_signals_count_from_the_first_of_the_attempt():
 def test_ctrl_c_from_the_terminal_then_sigkill():
     b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
     steady(b)
-    b.signal(8.0, "SIGINT", forwarded=False, tty=True)
+    b.signal(8.0, "SIGINT", scope="group", to="nobody", tty=True)
     b.exit(10.0, signal=9).final(cg=cg(30 * MIB), host=ROOMY)
     d = classify(b.build())
     assert d.cause == "term-then-kill" and d.facts["stop_signal"] == "SIGINT"
@@ -710,12 +900,12 @@ def test_segfault_is_a_crash_and_points_at_the_faulthandler_stack():
     d = classify(b.build())
     assert d.cause == "crash" and d.title == "crash in native code (SIGSEGV)"
     assert "faulthandler wrote the Python stack" in text_of(d)
-    assert "Memory limits and kill signals play no part" in d.summary
+    assert "The fault is in native code" in d.summary
 
 
 def test_interrupt_from_the_terminal():
     b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
-    steady(b).signal(9.9, "SIGINT", forwarded=False, tty=True)
+    steady(b).signal(9.9, "SIGINT", scope="group", to="nobody", tty=True)
     b.exit(10.0, signal=2).final(cg=cg(30 * MIB), host=ROOMY)
     d = classify(b.build())
     assert d.cause == "signal" and d.title == "ended by SIGINT"
@@ -742,7 +932,7 @@ def test_clean_exit():
 
 
 def test_a_run_whose_supervisor_is_alive_is_still_running():
-    b = RecordBuilder(host=socket.gethostname(), supervisor_pid=os.getpid())
+    b = RecordBuilder(supervisor_pid=os.getpid(), **pid_space())
     # The run started just after its supervisor did; when that start time cannot be
     # read, a recent last entry is what counts.
     supervisor_started = process_start(os.getpid())
@@ -756,7 +946,7 @@ def test_a_run_whose_supervisor_is_alive_is_still_running():
 
 
 def test_the_same_record_read_much_later_is_not_running():
-    b = RecordBuilder(host=socket.gethostname(), supervisor_pid=os.getpid())
+    b = RecordBuilder(supervisor_pid=os.getpid(), **pid_space())
     b.baseline(cg=cg(20 * MIB), host=ROOMY)  # started in 2023
     steady(b)
     assert classify(b.build()).cause == "vanished"
@@ -968,7 +1158,7 @@ def test_a_job_still_running_on_this_host_is_named():
     started = process_start(me)
     if started is None:
         pytest.skip("the start time of a process cannot be read here")
-    b = RecordBuilder(platform="darwin", host=socket.gethostname(), supervisor_pid=dead_pid())
+    b = RecordBuilder(platform="darwin", supervisor_pid=dead_pid(), **pid_space())
     b.START = started - 0.01  # the run started just before the command did
     b.meta["started"] = b.START
     b.child_pid = me

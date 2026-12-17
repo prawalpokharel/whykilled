@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import os
-import socket
 import subprocess
+import sys
+import time
+from pathlib import Path
 
 import pytest
 
 from conftest import wait_for
+from whykilled.probes import pid_space
 from whykilled.record import (
     RUNS,
     OutputRing,
@@ -17,6 +20,7 @@ from whykilled.record import (
     SampleLog,
     base_dir,
     clean_line,
+    fallback_dir,
     find_run,
     is_record_dir,
     is_run_dir,
@@ -25,6 +29,7 @@ from whykilled.record import (
     new_run_dir,
     pid_alive,
     prune_runs,
+    same_pid_space,
 )
 
 
@@ -35,6 +40,29 @@ def test_base_dir_order_of_precedence(tmp_path, monkeypatch):
     monkeypatch.setenv("WHYKILLED_DIR", str(tmp_path / "env"))
     assert base_dir() == tmp_path / "env"
     assert base_dir(str(tmp_path / "flag")) == tmp_path / "flag"
+
+
+def test_the_record_folder_is_absolute_because_the_job_may_change_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert base_dir("records") == tmp_path / "records"
+    monkeypatch.setenv("WHYKILLED_DIR", "records")
+    assert base_dir() == tmp_path / "records"
+    monkeypatch.delenv("WHYKILLED_DIR")
+    monkeypatch.setenv("XDG_STATE_HOME", "state")
+    assert base_dir() == tmp_path / "state" / "whykilled"
+    monkeypatch.setenv("TMPDIR", "tmp")
+    assert fallback_dir() == tmp_path / "tmp" / f"whykilled-{os.getuid()}"
+
+
+def test_without_a_home_directory_records_go_to_the_temporary_folder(monkeypatch):
+    # As for a user id that has no account, in a container with no $HOME.
+    def unknown():
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.delenv("WHYKILLED_DIR", raising=False)
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    monkeypatch.setattr(Path, "home", unknown)
+    assert base_dir() == fallback_dir()
 
 
 def mark(run, **meta):
@@ -193,16 +221,62 @@ def test_clean_line_strips_escape_codes_and_keeps_the_last_overwrite():
     assert clean_line("tab\tkept, bell\x07 gone") == "tab\tkept, bell gone"
 
 
+def dead_pid() -> int:
+    proc = subprocess.Popen(["true"])
+    proc.wait()
+    return proc.pid
+
+
+def ended(run):
+    (run / "events.jsonl").write_text('{"t":1.0,"k":"end"}\n')
+    return run
+
+
 def test_prune_keeps_the_newest_and_spares_live_runs(tmp_path):
-    runs = [mark(new_run_dir(tmp_path, now=1_700_000_000.0 + i)) for i in range(6)]
-    # The oldest run belongs to a supervisor that is alive on this host and has not ended.
-    mark(runs[0], supervisor_pid=os.getpid(), host=socket.gethostname())
-    # The second oldest has ended, although its (reused) pid is alive.
-    mark(runs[1], supervisor_pid=os.getpid(), host=socket.gethostname())
-    (runs[1] / "events.jsonl").write_text('{"t":1.0,"k":"end"}\n')
-    removed = prune_runs(tmp_path, keep=2)
-    assert removed == 3
-    assert list_runs(tmp_path) == [runs[0], runs[4], runs[5]]
+    runs = [mark(new_run_dir(tmp_path, now=1_700_000_000.0 + i)) for i in range(5)]
+    here = pid_space()
+    live = mark(runs[0], supervisor_pid=os.getpid(), **here)
+    ended(mark(runs[1], supervisor_pid=os.getpid(), **here))  # its pid was used again
+    mark(runs[2], supervisor_pid=dead_pid(), **here)  # whykilled itself was killed
+    assert prune_runs(tmp_path, keep=2) == 2
+    assert list_runs(tmp_path) == [live, runs[3], runs[4]]
+
+
+OTHER_PLACES = {
+    "another machine": {"host": "node-17", "boot_id": "0f1e", "pid_ns": "pid:[4026531836]"},
+    "another machine, with no boot id": {"host": "node-17", "boot_id": None, "pid_ns": None},
+    "this machine before a restart": {**pid_space(), "boot_id": "0f1e"},
+    "another container on this machine": {**pid_space(), "pid_ns": "pid:[4026539999]"},
+}
+
+
+@pytest.mark.parametrize("place", OTHER_PLACES)
+@pytest.mark.parametrize("pid", ["alive here", "dead here"])
+def test_prune_spares_a_run_that_another_machine_is_still_writing(tmp_path, place, pid):
+    # A home directory that several machines share. Pids of one mean nothing on another.
+    run = mark(
+        new_run_dir(tmp_path, now=1_700_000_000.0),
+        supervisor_pid=os.getpid() if pid == "alive here" else dead_pid(),
+        **OTHER_PLACES[place],
+    )
+    (run / "samples.0.jsonl").write_text("{}\n")
+    assert prune_runs(tmp_path, keep=0) == 0 and run.exists()
+    # Nothing was written to it for more than a day: whykilled was killed there.
+    for path in run.iterdir():
+        os.utime(path, (time.time() - 90_000, time.time() - 90_000))
+    assert prune_runs(tmp_path, keep=0) == 1 and not run.exists()
+    again = ended(mark(new_run_dir(tmp_path, now=1_700_000_000.0), **OTHER_PLACES[place]))
+    assert prune_runs(tmp_path, keep=0) == 1 and not again.exists()  # it has ended
+
+
+def test_where_a_pid_means_something(tmp_path):
+    here = pid_space()
+    assert here["host"] and here["boot_id"]
+    assert (here["pid_ns"] is not None) == sys.platform.startswith("linux")
+    assert same_pid_space(here) and same_pid_space({**here, "host": "renamed"})
+    assert not same_pid_space({}) and not same_pid_space({"host": here["host"]})
+    for place in OTHER_PLACES.values():
+        assert not same_pid_space(place)
 
 
 def _state(pid: int) -> str:
@@ -224,7 +298,7 @@ def test_a_zombie_is_not_alive(tmp_path):
 
 
 def test_only_directories_that_whykilled_made_are_runs(tmp_path):
-    ours = mark(new_run_dir(tmp_path, now=1_700_000_000.0))
+    ours = ended(mark(new_run_dir(tmp_path, now=1_700_000_000.0)))
     assert is_run_dir(ours) and is_record_dir(ours)
     runs = tmp_path / RUNS
     bare = runs / "20231114-221321-000-1"  # a run's name and nothing else

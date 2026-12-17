@@ -230,6 +230,9 @@ def main(argv: list[str] | None = None) -> int:
             return _why(args)
         if args.action == "list":
             return _list(args)
+    except FileNotFoundError as exc:  # a relative --dir in a directory that was deleted
+        print(f"whykilled: cannot look for records: {exc.strerror}", file=sys.stderr)
+        return 1
     except BrokenPipeError:
         # The reader of our output went away (`whykilled why | head`).
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())

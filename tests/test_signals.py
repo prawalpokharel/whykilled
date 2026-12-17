@@ -68,20 +68,9 @@ def test_a_signal_reaches_the_job_once(base, tmp_path, target):
         os.killpg(os.getpgid(proc.pid), signal.SIGUSR1)  # kill -USR1 -<its group>
     assert counted(proc) == ["SIGUSR1"]
     assert proc.returncode == 0
-    received = load_record(list_runs(base)[-1]).all("signal")
-    assert [(ev["name"], ev["forwarded"]) for ev in received] == [("SIGUSR1", True)]
-
-
-def test_a_stop_request_reaches_every_process_of_the_job(base, tmp_path):
-    # The job's own children are in its process group, so a forwarded signal reaches them.
-    source = "import subprocess, sys\nsubprocess.run([sys.executable, sys.argv[1]])\n"
-    child = script(tmp_path, COUNTS, "child.py")
-    proc = start_cli(
-        "run", "--", PY, script(tmp_path, source), child, base=base, start_new_session=True
-    )
-    read_line(proc, "pid ")
-    os.kill(proc.pid, signal.SIGUSR1)
-    assert counted(proc) == ["SIGUSR1"]
+    run = load_record(list_runs(base)[-1])
+    assert [ev["name"] for ev in run.all("signal")] == ["SIGUSR1"]
+    assert [ev["to"] for ev in run.all("passed")] == ["command" if target == "pid" else "group"]
 
 
 SLEEPER = """
@@ -118,6 +107,223 @@ def test_where_the_job_outlives_whykilled_why_says_so(base, tmp_path):
         assert "Every process" not in report["summary"]
     finally:
         os.kill(job, signal.SIGKILL)
+
+
+# ------------------------------------------------- who in the job gets a signal, and how often
+
+# A command with a child process of its own. Each counts the SIGUSR1 it gets.
+FAMILY = """
+import os, signal, subprocess, sys, time
+
+got = []
+signal.signal(signal.SIGUSR1, lambda signum, frame: got.append(signum))
+if sys.argv[1:] == ["child"]:
+    print("child", os.getpid(), flush=True)
+    while sys.stdin.readline():
+        pass  # until the command closes the pipe
+    print("child got", len(got), flush=True)
+else:
+    child = subprocess.Popen([sys.executable, __file__, "child"], stdin=subprocess.PIPE)
+    print("command", os.getpid(), os.getppid(), flush=True)
+    while not got:
+        time.sleep(0.02)
+    time.sleep(1.0)  # time for one that comes a second time
+    child.stdin.close()
+    child.wait()
+    print("command got", len(got), flush=True)
+"""
+
+
+def processes() -> list[tuple[int, int, int, str]]:
+    """(pid, parent, process group, command line) of every process on the machine."""
+    found = []
+    if LINUX:  # slim images have no ps
+        for entry in os.listdir("/proc"):
+            try:
+                with open(f"/proc/{int(entry)}/stat") as fh:
+                    fields = fh.read().rsplit(")", 1)[1].split()
+                with open(f"/proc/{int(entry)}/cmdline", "rb") as fh:
+                    words = fh.read().rstrip(b"\0").replace(b"\0", b" ").decode("utf-8", "replace")
+            except (ValueError, OSError):
+                continue
+            found.append((int(entry), int(fields[1]), int(fields[2]), words))
+    else:
+        done = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,command="], capture_output=True)
+        for line in done.stdout.decode("utf-8", "replace").splitlines():
+            pid, parent, group, *words = line.split(None, 3)
+            found.append((int(pid), int(parent), int(group), "".join(words)))
+    return found
+
+
+def family_of(pid: int) -> list[int]:
+    """`pid` and every process below it."""
+    table = processes()
+    tree = [pid]
+    for member in tree:
+        tree += [child for child, parent, _group, _words in table if parent == member]
+    return tree
+
+
+def send(how: str, pid: int) -> None:
+    """Send SIGUSR1 as three kinds of sender do: to `pid`, to its process group, or to it and
+    every process below it, one after the other."""
+    if how == "process":
+        os.kill(pid, signal.SIGUSR1)
+    elif how == "group":
+        os.killpg(os.getpgid(pid), signal.SIGUSR1)
+    else:
+        # `pid` stands still meanwhile, so that a test that is not given the processor in the
+        # middle of this does not look like a sender that takes its time.
+        members = family_of(pid)
+        os.kill(pid, signal.SIGSTOP)
+        for member in members:
+            os.kill(member, signal.SIGUSR1)
+        os.kill(pid, signal.SIGCONT)
+
+
+REACHED = {"process": (1, 0), "group": (1, 1), "every process": (1, 1)}
+
+
+@pytest.mark.parametrize("how", list(REACHED))
+def test_every_process_of_the_job_gets_the_signals_it_gets_without_whykilled(base, tmp_path, how):
+    def counts(*command: str) -> tuple[int, int]:
+        proc = subprocess.Popen(
+            command,
+            env=dict(os.environ, WHYKILLED_DIR=str(base)),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            start_new_session=True,
+        )
+        lines = [proc.stdout.readline().split()[0] for _ in range(2)]
+        assert sorted(lines) == ["child", "command"]
+        send(how, proc.pid)
+        rest = dict(line.rsplit(None, 1) for line in proc.communicate(timeout=60)[0].splitlines())
+        assert proc.returncode == 0
+        return int(rest["command got"]), int(rest["child got"])
+
+    job = [PY, script(tmp_path, FAMILY)]
+    assert counts(*job) == REACHED[how]
+    assert counts(*cli("run", "--", *job)) == REACHED[how]
+    run = load_record(list_runs(base)[-1])
+    (passed,) = run.all("passed")
+    assert (passed["scope"], passed["to"]) == {
+        "process": ("process", "command"),
+        "group": ("group", "group"),
+        "every process": ("all", "nobody"),
+    }[how]
+
+
+def test_a_signal_to_everything_called_whykilled_reaches_no_witness(base, tmp_path):
+    # `pkill -f whykilled` goes by the command line. A witness that it reached would make
+    # whykilled take it for a signal to the whole process group.
+    proc = start_cli("run", "--", PY, script(tmp_path, SLEEPER), base=base, start_new_session=True)
+    job = int(read_line(proc, "pid "))
+    table = processes()
+    helpers = {pid: words for pid, parent, _, words in table if parent == proc.pid and pid != job}
+    assert len(helpers) == 2
+    title = f"(signal witness of {proc.pid})"
+    assert [words.strip() for words in helpers.values()] == [title] * 2
+    assert "whykilled" in next(words for pid, _, _, words in table if pid == proc.pid)
+    proc.terminate()
+    proc.communicate(timeout=60)
+    assert proc.returncode == 128 + signal.SIGTERM
+    wait_for(lambda: not any(pid_alive(pid) for pid in helpers))
+
+
+def test_without_a_witness_a_signal_goes_to_the_command(base, tmp_path):
+    # A witness can be killed, like any other process. whykilled then passes signals on to
+    # the command alone, and the job goes on.
+    proc = start_cli("run", "--", PY, script(tmp_path, COUNTS), base=base, start_new_session=True)
+    job = int(read_line(proc, "pid ").split()[0])
+    for pid in [p for p, parent, _, _ in processes() if parent == proc.pid and p != job]:
+        os.kill(pid, signal.SIGKILL)
+    os.killpg(os.getpgid(proc.pid), signal.SIGUSR1)
+    assert counted(proc) == ["SIGUSR1"]
+    (passed,) = load_record(list_runs(base)[-1]).all("passed")
+    assert (passed["scope"], passed["to"]) == (None, "command")
+
+
+STARTS_LATE = """
+import os, signal, sys
+from whykilled import cli, supervisor
+
+start = supervisor.spawn
+
+def signalled_first(argv, *args, **kwargs):
+    if argv[0] == "sh":  # the command itself, and not a helper
+        os.kill(os.getpid(), signal.SIGTERM)
+    return start(argv, *args, **kwargs)
+
+supervisor.spawn = signalled_first
+sys.exit(cli.main(["run", "--no-gpu", "--", "sh", "-c", "sleep 5; echo finished"]))
+"""
+
+
+def test_a_stop_request_that_comes_before_the_command_has_started_is_passed_on(base, tmp_path):
+    env = dict(os.environ, WHYKILLED_DIR=str(base))
+    done = subprocess.run(
+        [PY, script(tmp_path, STARTS_LATE, "late.py")],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        start_new_session=True,
+    )
+    assert done.returncode == 128 + signal.SIGTERM, done.stderr
+    assert done.stdout == ""
+    run = load_record(list_runs(base)[-1])
+    (arrived,), (passed,), (spawned,) = run.all("signal"), run.all("passed"), run.all("spawn")
+    assert arrived["t"] < spawned["t"] and passed["to"] == "command"
+    assert why_json(base)["cause"] == "sigterm"
+
+
+# ------------------------------------------------------ output that nobody takes at the moment
+
+PRINTS_ON = """
+import os
+print("pid", os.getpid(), flush=True)
+number = 0
+while True:
+    print("line %07d" % number, flush=True)
+    number += 1
+"""
+
+
+def test_a_reader_that_takes_nothing_delays_neither_a_signal_nor_the_end(base, tmp_path):
+    # Like a pager that shows its first page. Without whykilled the job would end at once:
+    # a signal interrupts the write that it is waiting in.
+    proc = start_cli("run", "--", PY, script(tmp_path, PRINTS_ON), base=base)
+    job = int(read_line(proc, "pid "))
+    run = list_runs(base)[-1]
+
+    def stalled() -> bool:
+        before = [f.stat().st_mtime_ns for f in run.glob("output.*")]
+        time.sleep(0.5)
+        return before == [f.stat().st_mtime_ns for f in run.glob("output.*")]
+
+    wait_for(stalled)
+    asked = time.monotonic()
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=60) == 128 + signal.SIGTERM
+    assert time.monotonic() - asked < 30  # about two seconds, on a machine that is not busy
+    assert not pid_alive(job)
+    # The rest of the output is delivered to a reader that comes back, with nothing missing.
+    out, _err = proc.communicate(timeout=60)
+    numbers = [int(line.split()[1]) for line in out.splitlines() if len(line) == 12]
+    assert len(numbers) > 1000 and numbers == list(range(numbers[0], numbers[0] + len(numbers)))
+
+
+def test_a_program_that_reads_only_when_whykilled_has_ended_gets_everything(base):
+    # A pipe holds 64 KiB, so this works without whykilled too.
+    code = "import sys; sys.stdout.write('x' * 59999 + '\\n')"
+    proc = start_cli("run", "-q", "--", PY, "-c", code, base=base)
+    assert proc.wait(timeout=60) == 0
+    assert proc.stdout.read() == "x" * 59999 + "\n"
+    proc.stdout.close()
+    proc.stderr.close()
 
 
 def test_output_written_after_the_command_ended_still_arrives(base):
@@ -337,35 +543,77 @@ def test_in_a_script_ctrl_c_reaches_the_script_and_the_job_once(base, tmp_path, 
     term.finish()
     run = load_record(list_runs(base)[-1])
     assert run.meta["job_group"] == "shared"
-    received = [(ev["name"], ev["tty"], ev["forwarded"]) for ev in run.all("signal")]
-    assert received == [("SIGINT", True, False)]  # seen, and not sent on a second time
+    assert [ev["name"] for ev in run.all("signal")] == ["SIGINT"]
+    passed = [(ev["scope"], ev["to"], ev["tty"]) for ev in run.all("passed")]
+    assert passed == [("group", "nobody", True)]  # seen, and not sent on a second time
 
 
-def test_in_a_script_a_sigterm_to_the_whole_group_also_goes_through_whykilled(
-    base, tmp_path, terminal
-):
-    # Sent to the script's whole group, a SIGTERM reaches the command directly. whykilled
-    # cannot tell it from one sent to whykilled alone, so it passes it on as well. The
-    # script traps SIGTERM: a signal it ignored would stay ignored for whykilled too.
-    term = terminal(
-        "sh",
-        "-c",
-        'trap "echo script: got TERM" TERM; "$@"; echo "script: done"',
-        "sh",
-        *cli("run", "--", PY, script(tmp_path, COUNTS)),
-    )
-    script_group = int(term.line("shell: job "))
-    job, job_group = (int(word) for word in term.line("pid ").split())
-    term.pids += [script_group, job]
-    assert job_group == script_group
-    os.killpg(script_group, signal.SIGTERM)
-    got = term.line("got ").split()
-    assert set(got) == {"SIGTERM"} and len(got) <= 2  # two that come close together are one
+@pytest.mark.parametrize("how", list(REACHED))
+def test_signals_in_a_script_where_the_job_shares_its_process_group(base, tmp_path, terminal, how):
+    # The script traps the signal and does not ignore it: whykilled would inherit that.
+    words = ["sh", "-c", 'trap : USR1; "$@"; echo "script: done"', "sh"]
+    term = terminal(*words, *cli("run", "--", PY, script(tmp_path, FAMILY)))
+    term.pids.append(int(term.line("shell: job ")))
+    job, supervisor = (int(word) for word in term.line("command ").split())
+    term.line("child ")
+    assert os.getpgid(job) == os.getpgid(supervisor) != supervisor
+    send(how, supervisor)
+    assert (int(term.line("command got ")), int(term.line("child got "))) == REACHED[how]
     term.wait("script: done")
-    assert term.finish() == "0"
+    term.finish()
     run = load_record(list_runs(base)[-1])
-    received = [(ev["name"], ev["tty"], ev["forwarded"]) for ev in run.all("signal")]
-    assert received == [("SIGTERM", False, True)]
+    assert run.meta["job_group"] == "shared"
+    (passed,) = run.all("passed")
+    assert passed["to"] == ("command" if how == "process" else "nobody")
+
+
+# What a shell does for `whykilled run -- job | less`: both are one job, in one process group
+# that whykilled leads, and the pager reads its keys from the terminal.
+PIPELINE = """
+import os, sys
+read_end, write_end = os.pipe()
+if os.fork() == 0:
+    os.close(write_end)
+    with os.fdopen(read_end) as text:
+        print("pager: shows", text.readline().strip(), flush=True)
+        with open("/dev/tty") as keys:
+            print("pager: key", keys.readline().strip(), flush=True)
+        open(sys.argv[1], "w").close()  # the job waits for this
+        rest = text.read()
+    # Into a file: this small shell does not wait for the pager, as a real one would.
+    with open(sys.argv[1] + ".rest", "w") as fh:
+        fh.write(rest)
+    os._exit(0)
+os.dup2(write_end, 1)
+os.close(read_end)
+os.close(write_end)
+os.execvp(sys.argv[2], sys.argv[2:])
+"""
+
+WAITS_FOR_A_FILE = """
+import os, sys, time
+print("first page", flush=True)
+deadline = time.time() + 50
+while not os.path.exists(sys.argv[1]) and time.time() < deadline:
+    time.sleep(0.02)
+print("second page", flush=True)
+sys.exit(3)
+"""
+
+
+def test_a_pager_behind_whykilled_can_read_its_keys(base, tmp_path, terminal):
+    key = str(tmp_path / "key")
+    job = [PY, script(tmp_path, WAITS_FOR_A_FILE), key]
+    term = terminal(PY, script(tmp_path, PIPELINE, "pipeline.py"), key, *cli("run", "--", *job))
+    term.pids.append(int(term.line("shell: job ")))
+    assert term.line("pager: shows ") == "first page"
+    time.sleep(1.0)  # whykilled looks at the terminal every half second
+    term.type(b"q\n")
+    assert term.line("pager: key ") == "q"
+    assert term.finish() == "3"
+    rest = Path(key + ".rest")
+    wait_for(lambda: rest.exists() and rest.read_text() == "second page\n")
+    assert load_record(list_runs(base)[-1]).meta["job_group"] == "shared"
 
 
 def test_on_a_terminal_the_report_follows_the_death(base, tmp_path, terminal):

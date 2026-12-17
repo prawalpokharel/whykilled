@@ -16,6 +16,7 @@ KILL_CAUSES = (
     "oom-host",
     "oom-unattributed",
     "term-then-kill",
+    "cpu-limit",
     "external-sigkill",
     "pressure-kill",
     "vanished",
@@ -33,6 +34,21 @@ def _wrap(prefix: str, text: str) -> list[str]:
         break_long_words=False,
         break_on_hyphens=False,
     ) or [prefix.rstrip()]
+
+
+NO_STACKS = {
+    "no-gil": "this Python runs without the GIL, and the stacks of threads that are running "
+    "cannot be read safely there",
+    "interpreters": "the process had more than one interpreter, and before Python 3.15 "
+    "stacks cannot be read safely then",
+}
+
+
+def _why_blind(py: PyRecord | None) -> str | None:
+    """Why the hook of this process had stopped taking stacks, if it had."""
+    if py is None or py.blind is None:
+        return None
+    return NO_STACKS.get(py.blind[1], py.blind[1])
 
 
 def pick_python(rec: Record) -> PyRecord | None:
@@ -86,9 +102,11 @@ def _process_block(
     if py.argv and py.pid != rec.child_pid:
         argv = [os.path.basename(py.argv[0]), *py.argv[1:]]
         title += f" `{fmt_command(argv, 60)}`"
+    blind = _why_blind(py)
     if sample is None or not sample.threads:
         interval = py.interval or rec.meta.get("stack_interval") or 0
-        return [f"  {title}: it ended before the first sample (one every {interval} s)"]
+        reason = blind or f"it ended before the first sample (one every {interval} s)"
+        return [f"  {title}", *_wrap("    none: ", reason)]
     tids = list(sample.threads)
     main = tids[0]
     lines = []
@@ -101,14 +119,16 @@ def _process_block(
         more = "" if len(tids) <= 6 else ", ..."
         lines.append(f"    + {len(tids) - 1} more threads ({names}{more}); --all prints them")
     interval = float(py.interval or 0.1)
-    if end is not None and end - sample.t > max(1.0, 10 * interval) and py.exit_t is None:
+    if blind:
+        lines.extend(_wrap("    note: ", f"no stack was taken after that: {blind}."))
+    elif end is not None and end - sample.t > max(1.0, 10 * interval) and py.exit_t is None:
         lines.extend(
             _wrap(
                 "    note: ",
                 f"no sample was taken in the last {fmt_secs(end - sample.t)}. The sampler needs "
-                "the interpreter lock, so the main thread was probably inside one native call "
-                "that held it, or the process was stalled. The stack shows where the program "
-                "was just before that.",
+                "the interpreter lock, so one native call probably held it, or several Python "
+                "threads kept it busy, or the process was stalled. The stack shows where the "
+                "program was just before that.",
             )
         )
     elif sample.lag >= max(0.2, 2 * interval):
@@ -281,6 +301,7 @@ def to_json(rec: Record, diag: Diagnosis, lines: int = 15) -> dict:
         "check_next": diag.checks,
         "facts": diag.facts,
         "stack": stack,
+        "no_stack_because": _why_blind(py),
         "crash_tracebacks": {str(pid): text for pid, text in rec.faults.items()},
         "output": {
             names.get(tag, tag): [line.text for line in stream[len(stream) - lines :]]

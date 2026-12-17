@@ -2,7 +2,7 @@
 
     python scripts/overhead.py [--rounds 30] [--seconds 0.4]
 
-Five things are measured.
+Six things are measured.
 
 1. The cost of one stack sample, timed inside a job whose main thread is parked at a known
    stack depth.
@@ -15,8 +15,10 @@ Five things are measured.
    its interval is what this comparison cannot resolve.
 4. A loop that prints lines to a pipe, because `whykilled run` copies the output through
    and makes a piped Python stdout line-buffered.
-5. The supervisor itself: start-up time, the CPU cost of one memory sample, and its own
-   memory.
+5. How long the sampler has to wait for the interpreter lock beside busy Python threads,
+   as the longest time between two samples.
+6. The supervisor itself: start-up time, the CPU cost of one memory sample, its own memory
+   and that of its two witness processes.
 
 CPU time is process CPU time read inside the job, which includes the sampler thread.
 Wall-clock time is not compared: on a busy machine it measures the other jobs.
@@ -27,6 +29,7 @@ from __future__ import annotations
 import argparse
 import os
 import platform
+import re
 import statistics
 import subprocess
 import sys
@@ -35,7 +38,7 @@ import time
 from pathlib import Path
 
 from whykilled.probes import Probe
-from whykilled.record import RunWriter
+from whykilled.record import RunWriter, list_runs, load_record
 from whykilled.supervisor import HOOK_DIR
 
 CPU_LOOP = """
@@ -153,6 +156,27 @@ for pair in range(pairs):
         units, cpu = work(seconds)
         row[sampling] = (cpu / units, units, taken[0] - before)
     print(row[False][0], row[True][0], row[True][1], row[True][2], file=sys.stderr)
+"""
+
+# Keeps a number of threads busy that all need the interpreter lock. Prints the time when
+# they have all started, and the time when they stop.
+BUSY_THREADS = """
+import sys, threading, time
+
+seconds, count = float(sys.argv[1]), int(sys.argv[2])
+together = threading.Barrier(count + 1)
+
+def load():
+    together.wait()
+    end = time.time() + seconds
+    while time.time() < end:
+        sum(i * i for i in range(2000))
+
+for _ in range(count):
+    threading.Thread(target=load).start()
+together.wait()
+start = time.time()
+print(start, start + seconds, file=sys.stderr)
 """
 
 Timing = tuple[float, float, int]  # CPU of the job, CPU of every process, stack samples
@@ -358,6 +382,54 @@ def one_sample(bench: Bench) -> None:
     print()
 
 
+def beside_threads(bench: Bench, runs: int, seconds: float) -> None:
+    script = str(Path(bench.hook_dir).parent / "busy_threads.py")
+    Path(script).write_text(BUSY_THREADS)
+    print("stack samples beside busy Python threads, with a stack due every 0.1 s")
+    print(f"  {runs} runs of {seconds:g} s each")
+    for busy in (1, 2, 3):
+        counts, gaps = [], []
+        for _ in range(runs):
+            done = subprocess.run(
+                [bench.python, script, str(seconds), str(busy)],
+                env=hook_env(bench.hook_dir, "0.1"),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            start, end = (float(word) for word in done.stderr.split()[-2:])
+            (job,) = load_record(Path(bench.hook_dir)).py.values()
+            times = [s.t for s in job.samples if start < s.t < end]
+            counts.append(len(times))
+            edges = [start, *times, end]
+            gaps.append(max(later - t for t, later in zip(edges, edges[1:], strict=False)))
+            count_samples(bench.hook_dir)
+        name = f"{busy} busy thread{'s' if busy > 1 else ''}"
+        print(
+            f"  {name:15} {statistics.median(counts):3.0f} samples per run, longest time "
+            f"without one: {statistics.median(gaps):.2f} s (median), {max(gaps):.2f} s (worst)"
+        )
+    print()
+
+
+def witness_memory(probe: Probe, supervisor: int, command: int) -> list[int]:
+    """The bytes that each witness process has for itself alone.
+
+    What a forked process still shares with whykilled is whykilled's, and a memory limit
+    counts it once.
+    """
+    if probe.mac is not None:
+        children = [pid for pid in probe.mac.children(supervisor) if pid != command]
+        return [probe.mac.memory(pid)[1] for pid in children]
+    sizes = []
+    for pid in Path(f"/proc/{supervisor}/task/{supervisor}/children").read_text().split():
+        if int(pid) != command:
+            text = Path(f"/proc/{pid}/smaps_rollup").read_text()
+            private = re.findall(r"^Private_(?:Clean|Dirty): +(\d+) kB", text, re.M)
+            sizes.append(1024 * sum(int(number) for number in private))
+    return sizes
+
+
 def supervisor(bench: Bench) -> None:
     def startup(command: list[str], env: dict[str, str], n: int = 25) -> float:
         times = []
@@ -393,6 +465,8 @@ def supervisor(bench: Bench) -> None:
             writer.sample(row)
         costs.append((time.process_time() - start) / 200)
     writer.close()
+    command = load_record(list_runs(Path(bench.records))[-1]).child_pid
+    witnesses = witness_memory(probe, proc.pid, command)
     proc.terminate()  # whykilled passes the SIGTERM on to `sleep`
     proc.wait()
     cost = min(costs)
@@ -404,6 +478,9 @@ def supervisor(bench: Bench) -> None:
     if size:
         kind = "physical footprint" if probe.mem_kind == "footprint" else "resident memory"
         print(f"  its own {kind}: {size / (1 << 20):.1f} MiB")
+    kind = "physical footprint" if probe.mac is not None else "private memory"
+    sizes = " and ".join(f"{size / (1 << 20):.1f} MiB" for size in witnesses)
+    print(f"  {kind} of its witness processes: {sizes}")
 
 
 def main() -> int:
@@ -421,6 +498,7 @@ def main() -> int:
         paired(bench, args.pairs)
         cpu_bound(bench, args.rounds, args.seconds)
         printing(bench, max(5, args.rounds // 3), args.lines, 3 * args.lines)
+        beside_threads(bench, max(3, args.rounds // 3), 5.0)
         supervisor(bench)
         print(f"\nload average at the end: {os.getloadavg()[0]:.1f}")
     return 0

@@ -108,18 +108,21 @@ class RecordBuilder:
         self.samples.append(row)
         return self
 
-    def signal(self, t, name="SIGTERM", forwarded=True, tty=False, running=True):
-        number = {"SIGTERM": 15, "SIGINT": 2, "SIGHUP": 1, "SIGQUIT": 3, "SIGUSR1": 10}[name]
-        return self._event(
-            t, "signal", sig=number, name=name, forwarded=forwarded, tty=tty, running=running
-        )
+    def signal(self, t, name="SIGTERM", scope="process", to="command", tty=False, running=True):
+        """A signal that whykilled received, and what it did with it unless `to` is None."""
+        sig = {"SIGTERM": 15, "SIGINT": 2, "SIGHUP": 1, "SIGQUIT": 3, "SIGUSR1": 10}[name]
+        n = 1 + sum(ev["k"] == "signal" for ev in self.events)
+        self._event(t, "signal", n=n, sig=sig, name=name, running=running)
+        if running and to is not None:
+            self._event(t, "passed", n=n, scope=scope, to=to, tty=tty)
+        return self
 
     def kmsg(self, t, line):
         return self._event(t, "kmsg", line=line)
 
-    def exit(self, t, signal=None, code=None, name=None):
+    def exit(self, t, signal=None, code=None, name=None, **more):
         names = {9: "SIGKILL", 15: "SIGTERM", 11: "SIGSEGV", 2: "SIGINT", 6: "SIGABRT"}
-        fields = {"pid": self.child_pid, "signal": signal, "code": code}
+        fields = {"pid": self.child_pid, "signal": signal, "code": code, **more}
         if signal is not None:
             fields["name"] = name or names.get(signal, f"signal {signal}")
             fields["core"] = False
@@ -295,6 +298,15 @@ def read_line(proc: subprocess.Popen, prefix: str, timeout: float = 60.0) -> str
         f"no line starting with {prefix!r} from the command within {timeout} s. "
         f"Lines read: {seen!r}. Exit status: {proc.returncode}. stderr: {err[-2000:]!r}"
     )
+
+
+@pytest.fixture(autouse=True)
+def own_temp_folder(tmp_path, monkeypatch):
+    """whykilled falls back to a folder in $TMPDIR, and looks for runs there too. Keep the
+    tests out of the user's."""
+    path = tmp_path / "tmpdir"
+    path.mkdir()
+    monkeypatch.setenv("TMPDIR", str(path))
 
 
 @pytest.fixture

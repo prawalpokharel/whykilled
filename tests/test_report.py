@@ -124,7 +124,7 @@ def test_an_old_last_sample_is_explained():
     text = flat(text_of(b))
     assert "sampled 6.20 s before the end" in text
     assert "note: no sample was taken in the last 6.20 s." in text
-    assert "inside one native call" in text
+    assert "one native call probably held it, or several Python threads kept it busy" in text
     # A process that had already exited by itself needs no such note.
     b.py[100].exit_t = START + 4.05
     assert "note:" not in text_of(b)
@@ -143,7 +143,8 @@ def test_a_late_sample_is_explained():
 def test_a_process_that_ended_before_its_first_sample():
     b = killed()
     b.py[100] = python(100, [])
-    assert "  pid 100: it ended before the first sample (one every 0.1 s)" in text_of(b)
+    text = text_of(b)
+    assert "  pid 100\n    none: it ended before the first sample (one every 0.1 s)\n" in text
     assert to_json(b.build(), classify(b.build()))["stack"] is None
 
 

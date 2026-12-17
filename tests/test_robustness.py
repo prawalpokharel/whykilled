@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import resource
 import shutil
 import stat
 import subprocess
@@ -14,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import run_cli, why_json
+from conftest import cli, run_cli, why_json
 from whykilled.record import RUNS, is_record_dir, is_run_dir, list_runs, load_record
 from whykilled.supervisor import HOOK_DIR
 
@@ -291,6 +292,180 @@ def test_a_fallback_folder_that_others_can_write_is_not_used(base, tmp_path):
         os.chmod(base, 0o700)
 
 
+# ----------------------------------------------------- output that cannot be written
+
+WRITES_A_RESULT = """
+import sys
+for number in range(20000):
+    print("line %06d" % number)
+with open(sys.argv[1], "w") as fh:
+    fh.write("result")
+sys.exit(int(sys.argv[2]))
+"""
+
+
+@pytest.mark.parametrize("code", [0, 7])
+def test_output_over_the_file_size_limit_does_not_end_the_job(base, tmp_path, code):
+    # The same error as a full disk gives (ENOSPC), with a limit that a test can set.
+    limit = 100 * 1024
+    job, result, log = tmp_path / "job.py", tmp_path / "result", tmp_path / "log"
+    job.write_text(WRITES_A_RESULT)
+    with open(log, "wb") as out:
+        done = subprocess.run(
+            cli("run", "--", PY, str(job), str(result), str(code)),
+            env=dict(os.environ, WHYKILLED_DIR=str(base)),
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60,
+            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit)),
+        )
+    assert done.returncode == code
+    assert result.read_text() == "result"
+    assert log.stat().st_size == limit
+    lost = 20000 * 12 - limit
+    line = f"{lost / 1024:.1f} KiB of the command's stdout could not be written: File too large"
+    assert done.stderr.count(line) == 1, done.stderr
+    assert line in why_json(base)["evidence"]
+    assert line in " ".join(run_cli("why", base=base).stdout.split())
+
+
+# --------------------------------------------------- unusual places and commands
+
+NO_CURRENT_DIRECTORY = """
+import os, pathlib, sys
+from whykilled import cli
+
+def deleted():
+    raise FileNotFoundError(2, "No such file or directory")
+
+os.getcwd = deleted
+if hasattr(pathlib, "_NormalAccessor"):  # Python 3.10 has a reference of its own
+    pathlib._NormalAccessor.getcwd = staticmethod(deleted)
+sys.exit(cli.main(sys.argv[1:]))
+"""
+
+
+def test_a_working_directory_that_no_longer_exists(base, tmp_path):
+    wrapper = tmp_path / "wrapper.py"
+    wrapper.write_text(NO_CURRENT_DIRECTORY)
+
+    def run(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [PY, str(wrapper), *args],
+            cwd=str(tmp_path),
+            env=dict(os.environ, WHYKILLED_DIR=str(base)),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    done = run("run", "--", "sh", "-c", "echo hi; exit 3")
+    assert (done.returncode, done.stdout) == (3, "hi\n"), done.stderr
+    assert "cwd" not in load_record(list_runs(base)[-1]).meta
+    assert run("why").returncode == 0
+    # A relative folder has no meaning there: the record goes to the temporary folder.
+    done = run("run", "--dir", "relative", "--", "true")
+    assert done.returncode == 0 and "Writing it under " in done.stderr
+    assert len(done.stderr.splitlines()) == 1
+    refused = run("why", "--dir", "relative")
+    assert refused.returncode == 1 and "Traceback" not in refused.stderr
+    assert len(refused.stderr.splitlines()) == 1
+    assert not (tmp_path / "relative").exists()
+
+
+def test_a_relative_record_folder_and_a_job_that_changes_directory(base, tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    worker = "import time; time.sleep(0.5)"
+    code = (
+        "import os, subprocess, sys, time\n"
+        f"os.chdir({str(elsewhere)!r})\n"
+        "time.sleep(0.5)\n"
+        f"subprocess.run([sys.executable, '-c', {worker!r}])\n"
+        "sys.exit(3)\n"
+    )
+    done = run_cli("run", "--dir", "here", "--", PY, "-c", code, base=base, cwd=str(tmp_path))
+    assert done.returncode == 3, done.stderr
+    (run,) = list_runs(tmp_path / "here")
+    rec = load_record(run)
+    assert len(rec.py) == 2 and all(py.samples for py in rec.py.values())
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_a_script_without_an_interpreter_line_runs_as_it_does_from_a_shell(base, tmp_path):
+    job = tmp_path / "job"
+    job.write_text('echo "got $1"\nexit 4\n')
+    job.chmod(0o755)
+    done = run_cli("run", "-q", "--", str(job), "this", base=base)
+    assert (done.returncode, done.stdout, done.stderr) == (4, "got this\n", "")
+    path = os.pathsep.join([str(tmp_path), os.environ.get("PATH", "")])
+    done = run_cli("run", "-q", "--", "job", "that", base=base, env={"PATH": path})
+    assert (done.returncode, done.stdout, done.stderr) == (4, "got that\n", "")
+    job.write_bytes(b"\x7fELF\0\0 for another kind of machine")
+    done = run_cli("run", "--", str(job), base=base)
+    assert done.returncode == 126 and "cannot run" in done.stderr
+
+
+WRITES_TO_CLOSED_STREAMS = """
+import os, sys
+
+found = []
+for fd in (0, 1, 2):
+    try:
+        if fd:
+            os.write(fd, b"to stream %d\\n" % fd)
+        else:
+            os.fstat(fd)
+        found.append("yes")
+    except OSError:
+        found.append("no")
+with open(sys.argv[1], "w") as fh:
+    fh.write(" ".join(found))
+sys.exit(5)
+"""
+
+
+@pytest.mark.parametrize("closed", [(1,), (2,), (1, 2), (0, 1, 2)])
+def test_standard_streams_that_are_closed_stay_out_of_the_record(base, tmp_path, closed):
+    # As with `>&-`. A file that whykilled or its hook opened would get the number that is
+    # free, and what is meant for stdout would end up in the record.
+    result = tmp_path / "result"
+    job = tmp_path / "job.py"
+    job.write_text(WRITES_TO_CLOSED_STREAMS)
+
+    def close() -> None:
+        for fd in closed:
+            os.close(fd)
+
+    def outcome(*command: str) -> str:
+        done = subprocess.run(
+            [*command, PY, str(job), str(result)],
+            env=dict(os.environ, WHYKILLED_DIR=str(base)),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=60,
+            preexec_fn=close,
+        )
+        assert done.returncode == 5
+        return result.read_text()
+
+    expected = " ".join("no" if fd in closed else "yes" for fd in (0, 1, 2))
+    assert outcome("env") == expected
+    assert outcome(*cli("run", "--")) == expected
+    run = list_runs(base)[-1]
+    for path in run.iterdir():
+        if path.is_file() and not path.name.startswith("output."):
+            assert "to stream" not in path.read_text(), path.name
+    capture = load_record(run).meta["capture"]
+    assert [capture[name] == "closed" for name in ("stdout", "stderr")] == [
+        1 in closed,
+        2 in closed,
+    ]
+
+
 # ----------------------------------------------------------------------- option values
 
 
@@ -356,6 +531,17 @@ def test_an_nvidia_smi_that_fails_is_named_in_the_report(base, tmp_path):
     off = run_cli("run", "--no-gpu", "--", "sh", "-c", "kill -9 $$", base=base, env={"PATH": path})
     assert off.returncode == 137
     assert "GPU memory: turned off with --no-gpu" in why_json(base)["not_observable"]
+
+
+def test_an_nvidia_smi_that_does_not_end_does_not_hold_up_the_end(base, tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "nvidia-smi"
+    fake.write_text('#!/bin/sh\ntrap "" TERM\nwhile :; do sleep 1; done\n')
+    fake.chmod(0o755)
+    path = os.pathsep.join([str(bin_dir), os.environ.get("PATH", "")])
+    done = run_cli("run", "--", "sh", "-c", "echo hi; exit 3", base=base, env={"PATH": path})
+    assert (done.returncode, done.stdout) == (3, "hi\n")
 
 
 # ------------------------------------------------------------------ end-of-run report

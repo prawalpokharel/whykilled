@@ -581,6 +581,18 @@ def test_a_job_on_another_python_is_sampled(base, tmp_path, version, python):
     assert why_json(base)["stack"]["pid"] == child
 
 
+FREE_THREADED = [path for n in range(13, 20) if (path := shutil.which(f"python3.{n}t"))]
+
+
+@pytest.mark.skipif(not FREE_THREADED, reason="no free-threaded python3.Nt on PATH")
+def test_a_job_without_the_gil_runs_and_the_report_says_why_it_has_no_stack(base):
+    code = "import sys; print(sys._is_gil_enabled()); sys.exit(3)"
+    done = run_cli("run", "--", FREE_THREADED[-1], "-c", code, base=base)
+    assert (done.returncode, done.stdout) == (3, "False\n"), done.stderr
+    report = why_json(base)
+    assert report["stack"] is None and "runs without the GIL" in report["no_stack_because"]
+
+
 def test_stack_sampling_can_be_turned_off(base):
     done = run_cli(
         "run", "--stack-interval", "0", "--", PY, "-c", "import sys; sys.exit(2)", base=base
@@ -607,6 +619,38 @@ def test_a_wrapper_that_reports_137_for_its_child(base):
     external_kill(report)
     assert report["facts"]["exit_code"] == 137 and report["facts"]["signal"] is None
     assert any("exit code 137 is 128 + 9" in item for item in report["evidence"])
+
+
+# ------------------------------------------------------------- limits on a process (Linux)
+
+LINUX = sys.platform.startswith("linux")
+
+
+@pytest.mark.skipif(not LINUX, reason="only Linux ends a process at its hard CPU limit")
+@pytest.mark.parametrize("wrapped", [False, True], ids=["the command", "a child of it"])
+def test_a_job_that_reaches_its_cpu_time_limit(base, tmp_path, wrapped):
+    job = f"{PY} {script(tmp_path, SPIN)}"
+    command = f"ulimit -t 1; {job}; exit $?" if wrapped else f"ulimit -t 1; exec {job}"
+    done = run_cli("run", "--", "sh", "-c", command, base=base)
+    assert done.returncode == 137, done.stderr
+    assert "Likely cause: CPU time limit of the process (RLIMIT_CPU)" in done.stderr
+    report = why_json(base)
+    assert report["cause"] == "cpu-limit", report
+    assert report["confidence"] == ("medium" if wrapped else "high")
+    assert report["facts"]["cpu_limit"] == 1 and 0.88 <= report["facts"]["cpu_time"] < 6
+    assert "the hard CPU time limit (RLIMIT_CPU) was 1.00 s per process" in report["evidence"]
+
+
+@pytest.mark.skipif(not LINUX, reason="macOS does not enforce `ulimit -v`")
+def test_a_memory_error_under_an_address_space_limit(base):
+    command = f"ulimit -v 2000000; exec {PY} -c 'bytearray(8 << 30)'"
+    done = run_cli("run", "--", "sh", "-c", command, base=base)
+    assert done.returncode == 1 and "MemoryError" in done.stderr
+    report = why_json(base)
+    assert report["cause"] == "exit-code"
+    evidence = "\n".join(report["evidence"])
+    assert "a Python MemoryError: an allocation failed inside the process" in evidence
+    assert "the command could use at most 1.9 GiB of address space (`ulimit -v`)" in evidence
 
 
 # ------------------------------------------------------------------------ why and list
@@ -660,6 +704,7 @@ def test_json_report_shape(base):
         "check_next",
         "facts",
         "stack",
+        "no_stack_because",
         "crash_tracebacks",
         "output",
     }
