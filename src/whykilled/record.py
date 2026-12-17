@@ -1000,8 +1000,8 @@ def _finite_float(text: str) -> float:
     return value
 
 
-def _parse_py_segment(data: bytes) -> tuple[dict, PyRecord] | None:
-    """The header of one file of the ring, and what the file holds."""
+def _parse_py_segment(data: bytes) -> tuple[dict | None, PyRecord]:
+    """The header of one file of the ring, if it has a whole one, and what the file holds."""
     lines = data.decode("ascii", "replace").split("\n")
     lines.pop()  # empty after a complete last line, a torn line otherwise
     header: dict | None = None
@@ -1081,7 +1081,7 @@ def _parse_py_segment(data: bytes) -> tuple[dict, PyRecord] | None:
                 part.no_room.append((after, t))
                 failed = False
             seen = t
-    return None if header is None else (header, part)
+    return header, part
 
 
 def _read_py(run_dir: Path) -> dict[int, PyRecord]:
@@ -1099,11 +1099,14 @@ def _read_py(run_dir: Path) -> dict[int, PyRecord]:
         files = [_read_bytes(run_dir / f"py-{pid}.{idx}") for idx in (0, 1)]
         cut = any(map(_cut_short, files))
         parts: list[tuple[float, int, dict, PyRecord]] = []
+        headless: list[PyRecord] = []
         for idx, data in enumerate(files):
-            found = _parse_py_segment(data or b"")
-            if found is not None:
-                born, seq = _time(found[0].get("born")), _int(found[0].get("seq"))
-                parts.append((born or 0.0, idx if seq is None else seq, *found))
+            header, part = _parse_py_segment(data or b"")
+            if header is None:
+                headless.append(part)
+                continue
+            born, seq = _time(header.get("born")), _int(header.get("seq"))
+            parts.append((born or 0.0, idx if seq is None else seq, header, part))
         if not parts:  # not one whole header: the hook had no room for it, or no time
             begun = [data for data in files if data and data.startswith(b"H {")]
             torn = any(_cut_short(data) or b"\0" in data for data in begun)
@@ -1115,6 +1118,14 @@ def _read_py(run_dir: Path) -> dict[int, PyRecord]:
         parts.sort(key=lambda item: item[:2])
         parts = [part for part in parts if part[0] == parts[-1][0]]
         newest = parts[-1][2]
+        # The hook writes the start of a segment after the first line that gets in once the
+        # disk had no room for it, and the disk can refuse the start once more. The lines of
+        # such a file are the latest, if they are from after the program began.
+        for part in headless:
+            times = [sample.t for sample in part.samples]
+            times += [t for t in (part.exit_t, part.blind and part.blind[0]) if t is not None]
+            if times and min(times) >= parts[-1][0]:
+                parts.append((parts[-1][0], parts[-1][1] + 1, newest, part))
         argv = newest.get("argv")
         starts = [t for t in (_time(p[2].get("t")) for p in parts) if t is not None]
         interval = _number(newest.get("interval"))

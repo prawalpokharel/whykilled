@@ -674,6 +674,161 @@ def test_a_segment_whose_start_found_no_room_keeps_the_mark_of_it(tmp_path):
     assert any((a is None or a < after) and b > before for a, b in rec.no_room), rec.no_room
 
 
+EXIT_AFTER_A_FULL_DISK = """
+import errno, os, sys, time
+
+write, state = os.write, {"armed": True, "failing": False}
+
+def on_a_full_disk(fd, data):
+    data = bytes(data)
+    if state["armed"] and data[:3] == b"H {":  # the disk fills as the next segment begins
+        state["armed"], state["failing"] = False, True
+    if state["failing"]:
+        if data.lstrip(b"\\0\\n")[:2] != b"X ":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        state["failing"] = sys.argv[1] == "for the exit mark only"
+    return write(fd, data)
+
+def deep(n):
+    return deep(n - 1) if n else sum(range(1000))
+
+os.write = on_a_full_disk
+end = time.monotonic() + 10.0
+while not state["failing"] and time.monotonic() < end:
+    deep(30)
+began = time.monotonic()
+while time.monotonic() < began + 0.3:
+    deep(30)
+print(state["failing"])
+"""
+
+
+@pytest.mark.parametrize("room", ["again", "for the exit mark only"])
+def test_the_first_line_that_gets_in_after_a_segment_found_no_room_stays(tmp_path, room):
+    # The hook began the segment anew in the same file once a line had got in, and emptied the
+    # file. The exit mark was lost when it was that line. When the disk had no room for the
+    # start after it, the reader passed over the file.
+    done, run_dir = run_script(
+        tmp_path,
+        EXIT_AFTER_A_FULL_DISK,
+        room,
+        WHYKILLED_STACK_BYTES="4096",
+        WHYKILLED_STACK_INTERVAL="0.01",
+    )
+    assert (done.returncode, done.stdout, done.stderr) == (0, "True\n", ""), done.stderr
+    (newest,) = [
+        path.read_bytes() for path in run_dir.glob("py-*") if path.read_bytes()[:1] != b"H"
+    ]
+    assert newest.startswith(b"\0\nX ") and (b"\nH {" in newest) == (room == "again"), newest
+    (rec,) = load_record(run_dir).py.values()
+    assert rec.exit_t is not None and rec.samples and rec.exit_t > rec.samples[-1].t
+    assert any(b == rec.exit_t for a, b in rec.no_room), rec.no_room
+
+
+STARTED_TWICE = (
+    COUNTS_SAMPLERS
+    + """
+parent = os.getpid()
+real_write = os.write
+
+def write(fd, data):
+    done = real_write(fd, data)
+    if os.getpid() != parent and bytes(data[:3]) == b"H {":
+        os.write = real_write
+        os.kill(os.getpid(), signal.SIGALRM)  # the header is whole when the handler raises
+    return done
+
+class Timeout(Exception):
+    pass
+
+def handler(signum, frame):
+    raise Timeout
+
+signal.signal(signal.SIGALRM, handler)
+os.write = write
+try:
+    pid = os.fork()
+except Timeout:
+    pid = 0
+    print("raised in the child", flush=True)
+if pid == 0:
+    path = os.path.join(os.environ["WHYKILLED_RUN_DIR"], "py-%d.0" % os.getpid())
+
+    def sampled():
+        try:
+            with open(path, "rb") as file:
+                return sum(line[:2] in (b"S ", b"= ") for line in file)
+        except OSError:
+            return 0
+
+    end = time.monotonic() + 5.0
+    while sampled() < 3 and time.monotonic() < end:
+        for _ in range(100):
+            sum(range(1000))
+    print("child:", samplers(), flush=True)
+    os._exit(0)
+os.write = real_write
+os.waitpid(pid, 0)
+print("parent:", samplers())
+"""
+)
+
+
+def test_a_child_whose_start_was_interrupted_has_no_mark_of_a_failed_write(tmp_path):
+    # The second start of the child took over the mark that a write leaves while it is under
+    # way, although the files had been emptied, and the report put the gap down to the disk.
+    done, run_dir = run_script(tmp_path, STARTED_TWICE, flags=("-W", "ignore"))
+    assert (done.returncode, done.stderr) == (0, ""), done.stderr
+    assert done.stdout == "raised in the child\nchild: 1\nparent: 1\n"
+    child = next(rec for rec in load_record(run_dir).py.values() if rec.forked_from is not None)
+    assert len(child.samples) >= 3 and child.no_room == []
+    data = b"".join(path.read_bytes() for path in run_dir.glob(f"py-{child.pid}.*"))
+    assert b"\0" not in data
+
+
+@pytest.mark.parametrize("how", ["wrapper", "audit hook"])
+def test_an_error_of_the_hook_in_a_child_stays_the_hook_s_own(tmp_path, how):
+    # The program had replaced os.open with a function of its own, or refused the open in an
+    # audit hook. The hook took the error for one that a signal handler had raised, and it came
+    # out of os.fork() in the child.
+    if how == "wrapper" and os.geteuid() == 0:
+        pytest.skip("root writes whatever the permission bits")
+    source = """
+import os, sys
+import _whykilled_hook as hook
+
+parent = os.getpid()
+run_dir = os.environ["WHYKILLED_RUN_DIR"]
+if sys.argv[1] == "wrapper":
+    real_open = os.open
+
+    def traced_open(*args, **kwargs):
+        return real_open(*args, **kwargs)
+
+    os.open = traced_open
+    os.chmod(run_dir, 0o500)
+else:
+    def audit(event, args):
+        if event == "open" and os.getpid() != parent and str(args[0]).startswith(run_dir):
+            raise PermissionError("no files in there")
+
+    sys.addaudithook(audit)
+try:
+    pid = os.fork()
+except Exception as exc:
+    pid = 0
+    print("fork() raised in the child:", repr(exc), flush=True)
+if pid == 0:
+    print("child:", hook._STATE["sampler"], flush=True)
+    os._exit(0)
+os.waitpid(pid, 0)
+os.chmod(run_dir, 0o700)
+print("parent:", hook._STATE["sampler"].pid == os.getpid())
+"""
+    done, _ = run_script(tmp_path, source, how, flags=("-W", "ignore"))
+    assert (done.returncode, done.stdout, done.stderr) == (0, "child: None\nparent: True\n", "")
+
+
 def test_forks_stay_quick_after_timeouts_that_came_in_the_midst_of_some(tmp_path):
     # One that came between two steps of the hook left a lock locked, and every later fork
     # waited 1.5 s for it.

@@ -680,6 +680,28 @@ def test_the_stack_record_marks_where_a_write_found_no_room(tmp_path):
     assert load_record(tmp_path).py[4242].no_room == [(61.0, 62.0), (51.0, 65.0)]
 
 
+def test_the_newest_stacks_count_although_the_start_of_their_file_found_no_room(tmp_path):
+    # The hook writes the start of a segment after the first line that gets in once the disk
+    # had no room for it, and the disk can refuse the start once more.
+    stacks = ['C [0, "/app/a.py", "f", 1]', "S 61.000 7=0:3"]
+    _segment(tmp_path / "py-4242.0", 4, stacks, born=50.0)
+    newest = tmp_path / "py-4242.1"
+    newest.write_text("\0\nX 70.000\n")
+    rec = load_record(tmp_path).py[4242]
+    assert (rec.exit_t, rec.no_room, rec.cut) == (70.0, [(None, 70.0)], False)
+    newest.write_text('\0\nC [0, "/app/b.py", "g", 1]\nS 62.000 7=0:9\nN 62.500 closed\n')
+    rec = load_record(tmp_path).py[4242]
+    assert [s.t for s in rec.samples] == [61.0, 62.0] and rec.blind == (62.5, "closed")
+    assert rec.samples[-1].threads[7][0].func == "g" and rec.exit_t is None
+    # Lines from before the program began belong to another one with the same pid.
+    newest.write_text("\0\nX 40.000\n")
+    rec = load_record(tmp_path).py[4242]
+    assert (rec.exit_t, rec.no_room) == (None, [])
+    for start in ("", 'H {"v": 1, "pid": 42', "\0\n"):  # nothing in it with a time
+        newest.write_text(start)
+        assert [s.t for s in load_record(tmp_path).py[4242].samples] == [61.0]
+
+
 def test_a_stack_record_that_a_full_disk_has_ended_is_noticed(tmp_path):
     path = tmp_path / "py-4242.0"
     stacks = ['C [0, "/app/a.py", "f", 1]', "S 61.000 7=0:3"]

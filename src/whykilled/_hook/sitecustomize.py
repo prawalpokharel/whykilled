@@ -340,17 +340,26 @@ class _Sampler(object):
         self.noted = None
 
     def next_segment(self):
-        """Go on in the other file."""
-        again = self.file is self.files[self.seq & 1]  # the disk had no room for its start
+        """Go on in the other file.
+
+        When the disk had no room for the start of that file, write() comes back here after
+        the next line that got in. That line stays, with the mark of the failed write before
+        it, and the start follows it.
+        """
+        again = self.file is self.files[self.seq & 1]  # its start found no room
         self.file = self.files[self.seq & 1]
         if not _owned(*self.file):
             self.lost = time.monotonic()
             return
-        failed = self.torn or again  # a write after the last whole line found no room
-        os.ftruncate(self.file[0], 0)
-        self.forget()
+        failed = self.torn  # a write after the last whole line found no room
+        kept = 0
+        if again:  # the lines in it stay, and so does what has been noted for them
+            kept = self.nbytes - self.seg_bytes
+        else:
+            os.ftruncate(self.file[0], 0)
+            self.forget()
         self.torn = False
-        self.nbytes = self.seg_bytes  # so that write() comes back here if this fails
+        self.nbytes = self.seg_bytes + kept  # so that write() comes back here if this fails
         head = {
             "v": 1,
             "pid": self.pid,
@@ -367,7 +376,7 @@ class _Sampler(object):
             head["forked_from"] = self.forked_from
         data = ("H " + _json(head) + "\n").encode("ascii", "backslashreplace")
         self.append(data)
-        self.nbytes = len(data)
+        self.nbytes = kept + len(data)
         self.seq += 1
         self.torn = failed  # so the next line begins with the mark of that
 
@@ -641,11 +650,37 @@ def _run_over():
 
 def _from_program(exc):
     """Was it raised by a signal handler of the program that ran in the midst of this
-    module's code? Such an exception is the program's, and must get there."""
+    module's code? Such an exception is the program's, and must get there.
+
+    What a function raises that this module called is this module's, even when the program
+    has put a function of its own in place of os.open, say, or refuses the call in an audit
+    hook. A handler tells itself apart: it is passed the frame that it interrupted.
+    """
     trace = exc.__traceback__
-    while trace.tb_next is not None:
+    while trace is not None:
+        frame = trace.tb_frame
+        if frame.f_globals is not globals() and _interrupted(frame):
+            return True
         trace = trace.tb_next
-    return trace.tb_frame.f_globals is not globals()
+    return False
+
+
+def _interrupted(frame):
+    """Was the frame below `frame` passed to it, as a signal handler gets the one it ran in?"""
+    below = frame.f_back
+    if below is None:
+        return False
+    code = frame.f_code
+    count = code.co_argcount + code.co_kwonlyargcount + (code.co_flags & 0x04 != 0)  # *args
+    values = frame.f_locals
+    for name in code.co_varnames[:count]:
+        try:
+            value = values[name]
+        except KeyError:  # deleted
+            continue
+        if value is below or (type(value) is tuple and any(item is below for item in value)):
+            return True
+    return False
 
 
 def _resume(sampler):
@@ -685,6 +720,8 @@ def _start_in_child(old):
             _STATE["sampler"] = new
         if new.steps_left == 3:
             _close(new.files)  # those that a first run had opened
+            # The files are emptied, so nothing that a first run wrote, or failed to, is left.
+            new.file, new.seq, new.torn = None, 0, False
             new.open_files()
             new.steps_left = 2
         if new.steps_left == 2:
