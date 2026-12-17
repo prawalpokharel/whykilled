@@ -59,6 +59,8 @@ import time
 from _functools import partial
 
 RUN_CHECK = 5.0  # seconds between looks whether the run has ended
+HIGH_FD = 250  # bash uses 255, and macOS allows no number above that by default
+REOPEN = 1.0  # seconds after which a program that closed our files is done with that
 _STATE = {}
 
 # Taken now, because a program may replace them later, as gevent's monkey patching does.
@@ -98,19 +100,38 @@ def _chain(hook_dir):
 
 
 def _open(path, more=0):
-    """Open a file of the record for appending, with a number above those of the standard
-    streams. A program can run without stdout, for example (`>&-`), and what it prints all
-    the same, to the number that is free, must not end up in the record."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | more, 0o644)
-    low = []
+    """Open a file of the record for appending. Returns (descriptor, device, inode).
+
+    The descriptor gets a high number, which no file of the program gets. A program can
+    close all descriptors, as daemonising code does, and open files of its own. Those take
+    the lowest free numbers, perhaps just when the sampler is about to write to what was
+    its own file a moment ago. A program can also run without stdout, for example (`>&-`),
+    and what it prints all the same, to the number 1, must not end up in the record.
+    """
+    low = fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | more, 0o644)
+    # Not of the descriptor: by now `low` can be a file of the program, if that runs.
+    st = os.stat(path)
+    for number in range(_highest(), low, -1):
+        try:
+            os.fstat(number)
+        except OSError:  # it is free
+            fd = number
+            os.dup2(low, fd, False)
+            break
+    if fd != low:
+        _close([(low, st.st_dev, st.st_ino)])
+        if not _owned(fd, st.st_dev, st.st_ino):
+            os.close(fd)
+    return fd, st.st_dev, st.st_ino
+
+
+def _highest():
+    """The highest number to use. A process may have fewer files open than that."""
     try:
-        while fd < 3:
-            low.append(fd)
-            fd = os.dup(fd)
-    finally:
-        for number in low:
-            os.close(number)
-    return fd
+        most = os.sysconf("SC_OPEN_MAX")
+    except (OSError, ValueError):
+        most = 0
+    return min(most - 1, HIGH_FD) if most > 0 else HIGH_FD
 
 
 def _owned(fd, dev, ino):
@@ -122,6 +143,13 @@ def _owned(fd, dev, ino):
     except OSError:
         return False
     return st.st_ino == ino and st.st_dev == dev
+
+
+def _close(files):
+    """Close those of these files, as _open() returned them, that are still ours."""
+    for file in files:
+        if _owned(*file):
+            os.close(file[0])
 
 
 def _json(value):
@@ -235,9 +263,10 @@ class _Sampler(object):
         self.forked_from = forked_from
         self.pid = os.getpid()
         self.born = round(time.time(), 3)  # tells it from one before an os.execv()
-        self.fd = -1
-        self.dev = -1
-        self.ino = -1
+        self.files = ()  # both files of the ring, as _open() returns them
+        self.file = None  # the one that is written to now
+        self.lost = None  # when it turned out that the program has closed them
+        self.reopened = False  # after that
         self.seq = 0
         self.nbytes = 0
         self.codes = {}
@@ -258,17 +287,26 @@ class _Sampler(object):
         gil = getattr(sys, "_is_gil_enabled", None)
         self.blind = gil is not None and not gil()
 
-    def open_segment(self, close_old=True):
-        path = os.path.join(self.run_dir, "py-%d.%d" % (self.pid, self.seq & 1))
-        fd = _open(path, os.O_TRUNC)
-        st = os.fstat(fd)
-        old = self.fd
-        if close_old and _owned(old, self.dev, self.ino):
-            try:
-                os.close(old)
-            except OSError:
-                pass
-        self.fd, self.dev, self.ino = fd, st.st_dev, st.st_ino
+    def open_files(self, more=os.O_TRUNC):
+        """Open both files of the ring, and begin a segment.
+
+        They stay open, so nothing is opened in the midst of the program's work: a new file
+        has a low number for a moment (see _open). Here the program has not begun, or it has
+        only just forked.
+        """
+        self.files = ()
+        for which in (0, 1):
+            path = os.path.join(self.run_dir, "py-%d.%d" % (self.pid, which))
+            self.files += (_open(path, more),)
+        self.next_segment()
+
+    def next_segment(self):
+        """Go on in the other file."""
+        self.file = self.files[self.seq & 1]
+        if not _owned(*self.file):
+            self.lost = time.monotonic()
+            return
+        os.ftruncate(self.file[0], 0)
         self.codes = {}
         self.names = {}
         self.next_id = 0
@@ -289,24 +327,41 @@ class _Sampler(object):
         if self.forked_from is not None:
             head["forked_from"] = self.forked_from
         data = ("H " + _json(head) + "\n").encode("ascii", "backslashreplace")
-        os.write(fd, data)
+        os.write(self.file[0], data)
         self.nbytes = len(data)
         self.seq += 1
 
     def write(self, text):
-        data = text.encode("ascii", "backslashreplace")
-        if not _owned(self.fd, self.dev, self.ino):
-            # The program closed our descriptor (os.closerange, daemonising code) and the
-            # number may now belong to one of its own files. Never write to it: start a
-            # fresh segment, and drop this sample because its code ids are gone.
-            self.fd = -1
-            self.open_segment(close_old=False)
-            _fault_setup(self.run_dir)
+        if self.lost is not None:
             return
-        os.write(self.fd, data)
+        data = text.encode("ascii", "backslashreplace")
+        if not _owned(*self.file):
+            self.lost = time.monotonic()
+            return
+        os.write(self.file[0], data)
         self.nbytes += len(data)
         if self.nbytes > self.seg_bytes:
-            self.open_segment()
+            self.next_segment()
+
+    def recover(self):
+        """The program has closed our files. Open them again. False if there are none now.
+
+        Daemonising code closes every descriptor and opens files of its own right after that.
+        Nothing is opened while it may be at it, and nothing when it happens a second time.
+        """
+        if self.reopened:
+            self.finished = True
+            _close(self.files)
+            _fault_end()
+            return False
+        if time.monotonic() < self.lost + REOPEN:
+            return False
+        self.reopened = True
+        self.lost = None
+        _close(self.files)
+        self.open_files(more=0)  # the last segment stays: it has the latest stacks so far
+        _fault_setup(self.run_dir)
+        return self.lost is None
 
     def note(self, reason):
         """Record once that no samples are taken from here on."""
@@ -408,7 +463,8 @@ class _Sampler(object):
             # Set before the sample: while that writes, native code may take the lock.
             due = self.due = now + interval
             try:
-                self.sample(lag)
+                if self.lost is None or self.recover():
+                    self.sample(lag)
                 self.errors = 0
             except Exception as exc:  # the sampler must never disturb the program
                 self.errors += 1
@@ -477,8 +533,7 @@ class _Sampler(object):
         takes the interpreter lock again just as its thread state is freed can crash the
         process (Python 3.12 on macOS, SIGSEGV in take_gil after `python -c pass`).
         """
-        if self.finished:
-            return
+        over = self.finished
         self.finished = True
         if self.thread is not None:
             try:
@@ -487,6 +542,8 @@ class _Sampler(object):
                 self.thread.join(1.0)
             except BaseException:  # Ctrl-C while waiting: not this module's to report
                 pass
+        if over:
+            return
         try:
             self.write("X %.3f\n" % time.time())
         except Exception:
@@ -547,8 +604,7 @@ def _start_in_child():
         return
     _STATE["sampler"] = None  # the old one writes to the record of the parent
     try:
-        if _owned(old.fd, old.dev, old.ino):
-            os.close(old.fd)
+        _close(old.files)
         if _run_over():
             _fault_end()
             return
@@ -560,7 +616,7 @@ def _start_in_child():
             old.max_threads,
             forked_from=old.pid,
         )
-        new.open_segment()
+        new.open_files()
         _STATE["sampler"] = new
         new.start()
         _fault_setup(old.run_dir, forked=True)
@@ -708,18 +764,16 @@ def _fault_setup(run_dir, forked=False):
 
         old = _STATE.get("fault")
         if old is not None:
-            if not forked and _owned(old[0], old[1], old[2]):
+            if not forked and _owned(*old):
                 return
             # Ours, but closed by the program or inherited through fork: point it elsewhere.
             faulthandler.disable()
-            if forked and _owned(old[0], old[1], old[2]):
-                os.close(old[0])
+            if forked:
+                _close([old])
         elif faulthandler.is_enabled():
             return
-        fd = _open(os.path.join(run_dir, "fault-%d.txt" % os.getpid()))
-        st = os.fstat(fd)
-        faulthandler.enable(file=fd, all_threads=True)
-        _STATE["fault"] = (fd, st.st_dev, st.st_ino)
+        ours = _STATE["fault"] = _open(os.path.join(run_dir, "fault-%d.txt" % os.getpid()))
+        faulthandler.enable(file=ours[0], all_threads=True)
     except Exception as exc:
         if _from_program(exc):
             raise
@@ -733,8 +787,7 @@ def _fault_end():
         import faulthandler
 
         faulthandler.disable()
-        if _owned(*ours):
-            os.close(ours[0])
+        _close([ours])
 
 
 def _line_buffer():
@@ -793,7 +846,7 @@ def _start(run_dir):
         int(_number("WHYKILLED_STACK_DEPTH", "100", 1)),
         int(_number("WHYKILLED_STACK_THREADS", "64", 1)),
     )
-    sampler.open_segment()
+    sampler.open_files()
     _STATE["sampler"] = sampler
     sampler.start()
     atexit.register(_at_exit)

@@ -654,8 +654,8 @@ def test_the_report_at_the_end_shows_the_last_lines_of_output(base):
 
 
 SHOWS_THE_HOOK = """
-import os, sitecustomize
-folder = os.path.dirname(sitecustomize.__file__)
+import os, sys
+folder = os.path.dirname(sys.modules["_whykilled_hook"].__file__)
 print("hook", folder)
 print("bytecode", *os.listdir(os.path.join(folder, "__pycache__")))
 """

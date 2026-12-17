@@ -312,7 +312,7 @@ where = sys.argv[1]
 owner, name = {
     "before": (hook._Thread, "join"),  # while the sampler's thread ends
     "after": (hook._Thread, "wait_begun"),  # while the next one starts
-    "child": (hook._Sampler, "open_segment"),
+    "child": (hook._Sampler, "open_files"),
 }[where]
 real = getattr(owner, name)
 
@@ -788,7 +788,7 @@ def work(n):
 
 def before_the_restart():
     second = os.path.join(os.environ["WHYKILLED_RUN_DIR"], "py-%d.1" % os.getpid())
-    while not os.path.exists(second):
+    while not os.path.getsize(second):
         work(1000)
         time.sleep(0.002)  # a loop of short system calls would keep the lock from the sampler
 
@@ -808,7 +808,7 @@ after_the_restart()
     assert not any("before_the_restart" in funcs(sample) for sample in record.samples)
 
 
-def test_a_descriptor_closed_by_the_program_is_never_written_to(tmp_path):
+def test_sampling_goes_on_when_the_program_has_closed_every_descriptor(tmp_path):
     source = """
 import os, sys, time
 
@@ -817,21 +817,154 @@ def wait(seconds):
     while time.time() < deadline:
         pass
 
-wait(0.3)                      # the sampler has its file open by now
-os.closerange(3, 64)           # what daemonising code does
-fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC)  # takes a freed number
-os.write(fd, b"mine\\n")
+wait(0.3)
+os.closerange(3, 1024)         # what daemonising code does
+mine = [os.open(f"{sys.argv[1]}/{n}", os.O_WRONLY | os.O_CREAT) for n in range(5)]
 print(time.time())
-wait(0.6)
+wait(2.5)
+for fd in mine:
+    os.write(fd, b"mine\\n")
 """
-    victim = tmp_path / "victim.txt"
-    done, run_dir = run_script(tmp_path, source, str(victim))
+    files = tmp_path / "files"
+    files.mkdir()
+    done, run_dir = run_script(tmp_path, source, str(files))
     assert done.returncode == 0, done.stderr
-    assert victim.read_text() == "mine\n"  # no stack sample ended up in the program's file
+    assert [path.read_text() for path in files.iterdir()] == ["mine\n"] * 5
     closed_at = float(done.stdout)
     rec = next(iter(load_record(run_dir).py.values()))
-    assert any(s.t > closed_at + 0.1 for s in rec.samples)  # sampling went on in a new file
+    assert any(s.t < closed_at for s in rec.samples)
+    assert any(s.t > closed_at + 1.0 for s in rec.samples)
     assert rec.exit_t is not None
+
+
+CLOSES_EVERYTHING_AT_THE_WORST_TIME = """
+import os, sys
+
+folder, when = sys.argv[1:]
+sampler = sys.modules["_whykilled_hook"]._STATE["sampler"]
+
+def close_everything_after(name):
+    real = getattr(os, name)
+
+    def call(*args):
+        answer = real(*args)
+        setattr(os, name, real)
+        os.closerange(3, 1024)
+        for n in range(20):
+            os.open(f"{folder}/{n}", os.O_WRONLY | os.O_CREAT)
+        return answer
+
+    setattr(os, name, call)
+
+if when == "it writes":
+    close_everything_after("fstat")  # it has seen that the file is still its own
+else:
+    os.closerange(3, 1024)
+    sampler.write("S 1.000 1=0:1\\n")
+    sampler.lost -= 1.0
+    close_everything_after("open")  # it has opened a file again, which has a low number yet
+    sampler.recover()
+try:
+    sampler.write("S 1.000 1=0:1\\n")
+except OSError:
+    pass  # there is no such descriptor now
+theirs = [os.stat(f"{folder}/{n}") for n in range(20)]
+print("bytes", sum(st.st_size for st in theirs))
+for fd in range(3, 1024):
+    try:
+        if any(os.path.samestat(os.fstat(fd), st) for st in theirs):
+            print(fd)
+    except OSError:
+        pass
+"""
+
+
+@pytest.mark.parametrize("when", ["it writes", "it opens its files again"])
+def test_nothing_goes_into_a_file_that_takes_the_place_of_the_samplers(tmp_path, when):
+    files = tmp_path / "files"
+    files.mkdir()
+    done, _ = run_script(
+        tmp_path,
+        CLOSES_EVERYTHING_AT_THE_WORST_TIME,
+        str(files),
+        when,
+        WHYKILLED_STACK_INTERVAL="1000",
+    )
+    assert done.returncode == 0, done.stderr
+    # Nothing has been written to the program's files, and they are open as it opened them.
+    assert done.stdout.split() == ["bytes", "0", *map(str, range(3, 23))]
+
+
+def test_a_program_that_closes_every_descriptor_again_and_again_is_left_alone(tmp_path):
+    source = """
+import os, sys, time
+
+def wait(seconds):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        pass
+
+for n in range(150):
+    os.closerange(3, 1024)
+    mine = [os.open(f"{sys.argv[1]}/{n}-{m}", os.O_WRONLY | os.O_CREAT) for m in range(3)]
+    wait(0.02)
+    for fd in mine:
+        os.write(fd, b"mine\\n")
+os.closerange(3, 1024)
+wait(0.2)
+print(os.listdir("/dev/fd") if sys.platform == "darwin" else os.listdir("/proc/self/fd"))
+"""
+    files = tmp_path / "files"
+    files.mkdir()
+    done, _ = run_script(tmp_path, source, str(files))
+    assert done.returncode == 0, done.stderr
+    texts = [path.read_text() for path in files.iterdir()]
+    assert len(texts) == 450 and set(texts) == {"mine\n"}
+    # Nothing was opened again after the second time. The 3 is the folder that was listed.
+    assert sorted(ast.literal_eval(done.stdout)) == ["0", "1", "2", "3"]
+
+
+@pytest.mark.parametrize("most", [None, 64])
+def test_the_files_of_the_program_have_the_same_numbers_as_without_the_hook(tmp_path, most):
+    source = """
+import os, sys
+taken = []
+for fd in range(3, 1024):
+    try:
+        os.fstat(fd)
+        taken.append(fd)
+    except OSError:
+        pass
+print(os.open(os.devnull, os.O_RDONLY), len(taken), min(taken))
+"""
+    script = tmp_path / "job.py"
+    script.write_text(source)
+    limit = f"ulimit -S -n {most}; " if most else ""
+    done = subprocess.run(
+        ["sh", "-c", limit + 'exec "$0" "$@"', sys.executable, str(script)],
+        env=hook_env(tmp_path, WHYKILLED_FAULTHANDLER="1"),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    first, count, lowest = map(int, done.stdout.split())
+    assert first == 3 and count == 3  # both files of the ring, and the one for a crash
+    assert lowest == (most - 3 if most else 248)
+
+
+def test_the_thread_has_ended_at_the_exit_also_when_sampling_was_over(tmp_path):
+    source = """
+import sys
+sampler = sys.modules["_whykilled_hook"]._STATE["sampler"]
+sampler.finished = True  # as after the end of the run
+print(len(sys._current_frames()))
+sampler.mark_exit()
+print(len(sys._current_frames()))
+"""
+    done, _ = run_script(tmp_path, source, WHYKILLED_STACK_INTERVAL="1000")
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == ["2", "1"]
 
 
 def test_depth_and_thread_names(tmp_path):
@@ -931,7 +1064,7 @@ def sample(lag):
     now[0] += inside.pop(0)
 
 sampler.sample = sample
-sampler.open_segment()
+sampler.open_files()
 sampler.run()
 hook.time = time
 print(lags)
