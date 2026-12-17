@@ -87,6 +87,56 @@ def test_oom_kill_in_a_container_limited_to_256_mib(image):
     assert report["output"]["stdout"][-1].startswith("holding ")
 
 
+FILLS_THE_DISK = """
+import os, sys, time
+
+def save(path):
+    with open(path, "wb", buffering=0) as fh:
+        while True:
+            fh.write(bytes(4096))
+
+time.sleep(1)
+try:
+    save("/records/checkpoint")
+except OSError:
+    if sys.argv[1] == "dies":
+        raise
+os.kill(os.getpid(), 9)
+"""
+
+
+@pytest.mark.parametrize("what", ["dies", "is killed"])
+def test_a_job_that_fills_the_disk_of_its_record(image, what):
+    done = docker(
+        "run",
+        "--rm",
+        "--tmpfs=/records:size=1m",
+        "--env=WHYKILLED_DIR=/records",
+        image,
+        "sh",
+        "-c",
+        f"whykilled run -- python -c '{FILLS_THE_DISK}' '{what}'" + THEN_REPORT,
+    )
+    report = report_of(done.stdout)
+    if what == "dies":
+        assert done.returncode == 1 and report["cause"] == "exit-code", done.stderr[-2000:]
+        last = report["output"]["stderr"]
+        assert last[0] == "Traceback (most recent call last):"
+        assert last[-1] == "OSError: [Errno 28] No space left on device"
+    else:
+        assert done.returncode == 137 and report["cause"] == "sigkill", done.stderr[-2000:]
+        assert "stayed at 0 from the start to after the end" in "\n".join(report["evidence"])
+
+
+def test_the_exit_code_after_an_interrupt(image):
+    # As process 1, whykilled cannot end by SIGINT as the command did, and leaves with 130.
+    for options in ((), ("--init",)):
+        done = docker("run", "--rm", *options, image, "whykilled", "run", "--", *INTERRUPTED)
+        assert done.returncode == 130, done.stderr[-2000:]
+        assert "ended by SIGINT" in done.stderr
+
+
+INTERRUPTED = ("sh", "-c", "kill -INT $$")
 FILLS_SHARED_MEMORY = """
 import mmap, os, time
 with open("/dev/shm/batch", "w+b") as fh:

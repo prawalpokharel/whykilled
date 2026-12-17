@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -206,6 +207,42 @@ def fake_cgroup(tmp_path):
     path.mkdir()
     write_tree(path, v2_files(current=24 * MIB, peak=24 * MIB))
     return path
+
+
+# ----------------------------------------------------------------------------- processes
+
+
+def processes() -> list[tuple[int, int, int, str]]:
+    """(pid, parent, process group, command line) of every process on the machine."""
+    found = []
+    if sys.platform.startswith("linux"):  # slim images have no ps
+        for entry in os.listdir("/proc"):
+            try:
+                with open(f"/proc/{int(entry)}/stat") as fh:
+                    fields = fh.read().rsplit(")", 1)[1].split()
+                with open(f"/proc/{int(entry)}/cmdline", "rb") as fh:
+                    words = fh.read().rstrip(b"\0").replace(b"\0", b" ").decode("utf-8", "replace")
+            except (ValueError, OSError):
+                continue
+            found.append((int(entry), int(fields[1]), int(fields[2]), words))
+    else:
+        done = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,command="], capture_output=True)
+        for line in done.stdout.decode("utf-8", "replace").splitlines():
+            pid, parent, group, *words = line.split(None, 3)
+            found.append((int(pid), int(parent), int(group), "".join(words)))
+    return found
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):
+    """End the jobs that a failed test has left behind. Their scripts are in its folder."""
+    report = yield
+    if report.when == "call" and report.failed and "tmp_path" in item.funcargs:
+        for pid, _parent, _group, words in processes():
+            if f"{item.funcargs['tmp_path']}/" in words:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
+    return report
 
 
 # ------------------------------------------------------------------------------ CLI runs

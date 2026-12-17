@@ -84,6 +84,7 @@ SETTLE = 0.05  # seconds in which a sender that goes from process to process is 
 STALL = 2.0  # seconds a reader may take nothing before a stopped job stops waiting for it
 PIPE_MAX = 1 << 20  # bytes: the most that a pipe holds
 OUTPUT_LOST = 125  # exit code when all went well but for output that could not be written
+FILES = 21  # more than whykilled ever has open beside stdin, stdout and stderr
 
 
 @dataclass
@@ -236,6 +237,7 @@ class Supervisor:
         self.arrived: list[_Arrival] = []  # signals still to be recorded or passed on
         self.received = 0
         self.stop_asked = False
+        self.interrupted = False  # the command was ended by SIGINT, as after Ctrl-C
         self.gpu_tool: str | None = None
         self.started: float | None = None
         self.gpu = _Gpu()
@@ -1062,6 +1064,7 @@ class Supervisor:
         status = self.status
         sig = os.WTERMSIG(status) if os.WIFSIGNALED(status) else None
         code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else None
+        self.interrupted = sig == signal.SIGINT
         fields: dict = {"pid": self.child_pid, "signal": sig, "code": code, **self.spent}
         if sig is not None:
             fields["core"] = bool(os.WCOREDUMP(status))
@@ -1074,6 +1077,7 @@ class Supervisor:
         except Exception as exc:
             final = {}
             self._note(f"reading after the death failed: {exc!r}")
+        self.writer.use_reserve()
         self.writer.event("final", **final)
         self._kernel_log()
         self._dismiss_witnesses()
@@ -1152,6 +1156,24 @@ class Supervisor:
         _warn(f"cannot write a record under {where} ({first}). Writing it under {fallback}.")
         return True
 
+    def _files_left(self) -> bool:
+        """Can whykilled have the files open that it needs? `ulimit -n` can be very low."""
+        held: list[int] = []
+        try:
+            for _ in range(FILES):
+                held.append(os.dup(2))
+            return True
+        except OSError as exc:
+            problem = exc.strerror or str(exc)
+        finally:
+            for fd in held:
+                os.close(fd)
+        _warn(
+            f"cannot write a record with only {len(held)} more files open ({problem}; see "
+            "`ulimit -n`). Running the command without a record."
+        )
+        return False
+
     def _exec_without_record(self) -> int:
         """Run the command in place of whykilled, with nothing recorded."""
         argv = self.opts.argv
@@ -1172,7 +1194,7 @@ class Supervisor:
     def run(self) -> int:
         opts = self.opts
         self._occupy_closed()
-        if not self._open_record():
+        if not self._files_left() or not self._open_record():
             return self._exec_without_record()
         assert self.run_dir is not None and self.writer is not None
         started = self.started = time.time()

@@ -70,6 +70,7 @@ class Witness:
     def __init__(self, signals: Iterable[int], apart: bool) -> None:
         """Start a witness, with `apart` in a process group of its own. May raise OSError."""
         self.pid: int | None = None
+        self.silent = False  # it gave no answer in time
         self.renamed: bool | None = None  # it says so before its first answer
         self.sock, theirs = socket.socketpair()
         title = f"(signal witness of {os.getpid()})"
@@ -99,14 +100,19 @@ class Witness:
 
     def saw(self, sig: int, deadline: float) -> bool | None:
         """Has `sig` come since this was last asked? None when there is no answer."""
-        if self.pid is None:
+        if self.pid is None or self.silent:
             return None
         try:
             self.sock.sendall(bytes([sig]))
             if self.renamed is None:
                 self.renamed = self._read(deadline)
             return self._read(deadline)
-        except OSError:  # a timeout is one too: a late answer would be taken for the next
+        except TimeoutError:
+            # A late answer would be taken for the next one, so it is not asked again. It
+            # stays there, because it may guard the command.
+            self.silent = True
+            return None
+        except OSError:
             self.close()
             return None
 

@@ -336,6 +336,23 @@ def test_output_over_the_file_size_limit_does_not_end_the_job(base, tmp_path, co
     assert line in " ".join(run_cli("why", base=base).stdout.split())
 
 
+@pytest.mark.parametrize("limit", [5, 8, 12, 16, 20])
+def test_a_command_runs_where_hardly_any_file_can_be_open(base, limit):
+    # With so few, whykilled cannot write a record, and that is no reason to stop the job.
+    done = subprocess.run(
+        ["sh", "-c", f'ulimit -n {limit} && exec "$@"', "sh", *cli("run", "--", "sh", "-c")]
+        + ["echo ran; exit 7"],
+        env=dict(os.environ, WHYKILLED_DIR=str(base)),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 7 and done.stdout == "ran\n", done.stderr
+    assert "Running the command without a record." in done.stderr
+    assert "Traceback" not in done.stderr and not list_runs(base)
+
+
 # --------------------------------------------------- unusual places and commands
 
 NO_CURRENT_DIRECTORY = """

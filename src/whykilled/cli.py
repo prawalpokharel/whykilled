@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -55,9 +56,10 @@ def _parser() -> argparse.ArgumentParser:
         "run",
         help="run a command and record what explains its end",
         description="Run a command under the supervisor. The exit code is the command's own, "
-        "or 128 plus the signal number when a signal ended it. It is 125 when the command "
-        "exited with 0 but a part of its output could not be written. Pagers and full-screen "
-        "programs need --no-capture.",
+        "or 128 plus the signal number when a signal ended it. After Ctrl-C whykilled ends by "
+        "SIGINT as the command did, which stops a script or a loop around it too. The exit "
+        "code is 125 when the command exited with 0 but a part of its output could not be "
+        "written. Pagers and full-screen programs need --no-capture.",
     )
     run.add_argument("--dir", help="where records are kept (default: $WHYKILLED_DIR)")
     run.add_argument(
@@ -123,6 +125,22 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _end_by_interrupt() -> int:
+    """End by SIGINT, as other programs do after Ctrl-C.
+
+    A shell looks at that. When the program it waited for was ended by SIGINT, it ends the
+    script or the loop around it as well. After an exit code of 130 it goes on, because the
+    program has then dealt with Ctrl-C itself. Process 1 of a container cannot end by a
+    signal of its own, and leaves with that code.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            stream.flush()
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGINT)
+    return 128 + signal.SIGINT
+
+
 def _run(args: argparse.Namespace, title: list[str]) -> int:
     from .supervisor import Options, Supervisor
 
@@ -164,7 +182,9 @@ def _run(args: argparse.Namespace, title: list[str]) -> int:
         keep=args.keep,
         title=title,
     )
-    return Supervisor(options).run()
+    supervisor = Supervisor(options)
+    code = supervisor.run()
+    return _end_by_interrupt() if supervisor.interrupted else code
 
 
 def _unreadable(path: object, exc: BaseException) -> str:
@@ -320,11 +340,8 @@ def main(argv: list[str] | None = None) -> int:
             return _run(args, ["whykilled", *own] if argv is None else [])
         if args.action in ("why", "list"):
             return _look(args)
-    except KeyboardInterrupt:
-        # Ctrl-C while no job was running. End by it, as other programs do.
-        signal.signal(signal.SIGINT, signal.SIG_DFL)
-        os.kill(os.getpid(), signal.SIGINT)
-        return 128 + signal.SIGINT
+    except KeyboardInterrupt:  # Ctrl-C while no job was running
+        return _end_by_interrupt()
     parser.print_help()
     return 2
 

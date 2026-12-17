@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import subprocess
@@ -116,6 +117,70 @@ def test_a_line_cut_short_by_a_kill_is_skipped(tmp_path):
     rec = load_record(tmp_path)
     assert [ev["k"] for ev in rec.events] == ["spawn"]
     assert [s["t"] for s in rec.samples] == [2.0]
+
+
+class FullDisk:
+    """Stands in for os.write: there is room for so many more bytes."""
+
+    def __init__(self, room):
+        self.room, self.write = room, os.write
+
+    def __call__(self, fd, data):
+        fits = data[: self.room]
+        if not fits:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        self.room -= len(fits)
+        return self.write(fd, fits)
+
+
+def test_what_a_full_disk_has_no_room_for_is_written_later(tmp_path, monkeypatch):
+    writer = RunWriter(tmp_path)
+    assert (tmp_path / "reserve").stat().st_size == RunWriter.RESERVE
+    writer.event("spawn", t=1.0, pid=5)
+    disk = FullDisk(20)  # 20 bytes are too few for any row
+    monkeypatch.setattr(os, "write", disk)
+    writer.event("signal", t=2.0, n=1, name="SIGUSR1")
+    writer.event("exit", t=3.0, signal=9)
+    writer.sample({"t": 2.5, "mem": 7})
+    writer.out("e", b"Traceback (most recent call last):\n", 2.6)
+    writer.out("e", b"OSError: [Errno 28] No space left on device\n" + b"-" * 9000 + b"\n", 2.7)
+    rec = load_record(tmp_path)
+    assert [ev["k"] for ev in rec.events] == ["spawn"] and not rec.samples and not rec.output
+    disk.room = 100_000
+    writer.use_reserve()
+    writer.event("final", t=3.1)
+    writer.close()
+    assert not (tmp_path / "reserve").exists()
+    rec = load_record(tmp_path)
+    assert [ev["k"] for ev in rec.events] == ["spawn", "signal", "exit", "final"]
+    assert [sample["t"] for sample in rec.samples] == [2.5]
+    assert [line.text[:34] for line in rec.output["e"]] == [
+        "Traceback (most recent call last):",
+        "OSError: [Errno 28] No space left ",
+        "-" * 34,
+    ]
+
+
+def test_a_disk_that_stays_full_keeps_the_newest_rows_within_bounds(tmp_path, monkeypatch):
+    writer = RunWriter(tmp_path, max_samples=100)
+    disk = FullDisk(0)
+    monkeypatch.setattr(os, "write", disk)
+    for i in range(5000):
+        writer.sample({"t": float(i), "mem": i})
+        writer.out("o", f"line {i:04d}\n".encode(), float(i))
+        writer.event("signal", t=float(i), n=i, name="SIGUSR1")
+    assert writer.failed == 15_000
+    for out in (writer.samples.out, writer.output.out, writer.events.out):
+        assert sum(map(len, out.rows)) <= out.LATE
+    assert len(writer.samples.rows) <= 100 and len(writer.events.rows) <= writer.events.max_rows
+    disk.room = RunWriter.RESERVE  # what use_reserve() gives back
+    writer.use_reserve()
+    writer.close()
+    rec = load_record(tmp_path)
+    assert rec.samples[-1]["t"] == 4999.0 and rec.events[-1]["n"] == 4999
+    numbers = [int(line.text.split()[1]) for line in rec.output["o"][1:]]
+    assert numbers == list(range(numbers[0], 5000)) and len(numbers) > 200
+    assert not list(tmp_path.glob("*.tmp"))
 
 
 def test_a_failed_write_is_counted_and_not_raised(tmp_path):

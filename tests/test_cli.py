@@ -279,7 +279,7 @@ def test_sigint_without_a_terminal_is_forwarded(base, tmp_path):
     read_line(proc, "pid ")
     proc.send_signal(signal.SIGINT)
     _out, err = proc.communicate(timeout=60)
-    assert proc.returncode == 128 + signal.SIGINT
+    assert proc.returncode == -signal.SIGINT  # a shell shows 130 for that
     assert "KeyboardInterrupt" in err  # the command's own traceback came through
     report = why_json(base)
     assert report["cause"] == "signal" and report["title"] == "ended by SIGINT"

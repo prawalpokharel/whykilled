@@ -11,6 +11,7 @@ Runs are kept in `<base>/whykilled-runs/<run id>`. A run directory contains
   py-<pid>.0, .1    stack samples, written by the hook inside each Python process
   fault-<pid>.txt   faulthandler output, if a Python process crashed
   whykilled-hook/   the copy of the hook that the job's Python processes import
+  reserve           space for the last entries if the disk is full by then; gone at the end
 
 Everything is written with plain write() calls on append-mode descriptors, so what
 was written before a SIGKILL of the writer is still in the file afterwards.
@@ -23,6 +24,7 @@ from __future__ import annotations
 
 import codecs
 import contextlib
+import errno
 import json
 import math
 import os
@@ -30,6 +32,7 @@ import re
 import shutil
 import stat
 import time
+from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -316,13 +319,45 @@ def _dumps(obj: object) -> bytes:
 
 
 class _Appender:
-    """A file of one JSON object per line, each written with a single write() call."""
+    """A file of one JSON object per line, each written with a single write() call.
+
+    A row that the disk has no room for is kept, and written once there is room again. Of
+    many such rows the oldest are dropped.
+    """
+
+    LATE = 16 << 10  # bytes of such rows to keep
 
     def __init__(self, path: Path) -> None:
         self.fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        self.size = 0
+        self.cut = False  # the last line in the file lacks its end
+        self.rows: deque[bytes] = deque()
 
-    def write(self, data: bytes) -> None:
-        os.write(self.fd, data)
+    def write(self, *rows: bytes) -> None:
+        self.rows.extend(rows)
+        self.flush()
+
+    def flush(self) -> None:
+        """Write the rows that are not in the file yet."""
+        try:
+            while self.rows:
+                data = b"\n" + self.rows[0] if self.cut else self.rows[0]
+                done = os.write(self.fd, data)
+                self.size += done
+                self.cut = done < len(data)
+                if self.cut:
+                    raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+                self.rows.popleft()
+        finally:
+            if self.rows:
+                late = sum(map(len, self.rows))
+                while late > self.LATE and len(self.rows) > 1:
+                    late -= len(self.rows.popleft())
+
+    def restart(self) -> None:
+        """Make the file empty."""
+        os.ftruncate(self.fd, 0)
+        self.size, self.cut = 0, False
 
     def close(self) -> None:
         if self.fd >= 0:
@@ -334,9 +369,14 @@ class _Appender:
 def _rewrite(path: Path, rows: Iterable[bytes]) -> _Appender:
     """Replace a log in one step, and open it again for appending."""
     tmp = path.with_suffix(".tmp")
-    with open(tmp, "wb") as fh:
-        fh.writelines(rows)
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "wb") as fh:
+            fh.writelines(rows)
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
     return _Appender(path)
 
 
@@ -360,9 +400,11 @@ class EventLog:
         data = _dumps(event)
         self.rows.append((about_signal, data))
         self.signals += about_signal
-        self.out.write(data)
-        if self.signals > self.max_rows:
-            self._compact()
+        try:
+            self.out.write(data)
+        finally:
+            if self.signals > self.max_rows:
+                self._compact()
 
     def _compact(self) -> None:
         # "passed" comes after "signal", so no signal is left without what became of it.
@@ -400,9 +442,11 @@ class SampleLog:
     def append(self, sample: dict) -> None:
         data = _dumps(sample)
         self.rows.append(data)
-        self.out.write(data)
-        if len(self.rows) > self.max_rows:
-            self._compact()
+        try:
+            self.out.write(data)
+        finally:
+            if len(self.rows) > self.max_rows:
+                self._compact()
 
     def _compact(self) -> None:
         half = len(self.rows) // 2
@@ -427,11 +471,10 @@ class OutputRing:
     def __init__(self, run_dir: Path, seg_bytes: int = 65536) -> None:
         self.seg_bytes = seg_bytes
         self.seq = 0
-        self.fds: list[int] = []
+        self.files: list[_Appender] = []
         try:
             for idx in (0, 1):
-                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND
-                self.fds.append(os.open(run_dir / f"output.{idx}.jsonl", flags, 0o600))
+                self.files.append(_Appender(run_dir / f"output.{idx}.jsonl"))
             self._next()
         except OSError:
             self.close()
@@ -439,31 +482,36 @@ class OutputRing:
 
     def _next(self) -> None:
         """Go on in the other file."""
-        self.fd = self.fds[self.seq & 1]
-        os.ftruncate(self.fd, 0)
+        self.out = self.files[self.seq & 1]
+        self.out.restart()
         head = _dumps({"seq": self.seq})
-        os.write(self.fd, head)
-        self.nbytes = len(head)
         self.seq += 1
+        self.out.write(head)
 
     def write(self, stream: str, text: str, t: float) -> None:
         # A large read is stored in pieces, so that a segment ends close to its size limit
         # however far behind the supervisor was when it read.
+        failure = None
         for start in range(0, len(text), self.PIECE):
-            data = _dumps({"t": round(t, 3), "s": stream, "d": text[start : start + self.PIECE]})
-            os.write(self.fd, data)
-            self.nbytes += len(data)
-            if self.nbytes > self.seg_bytes:
-                self._next()
+            row = {"t": round(t, 3), "s": stream, "d": text[start : start + self.PIECE]}
+            try:
+                self.out.write(_dumps(row))
+                if self.out.size > self.seg_bytes:
+                    self._next()
+            except OSError as exc:
+                failure = exc  # the file has kept the row for later
+        if failure is not None:
+            raise failure
 
     def close(self) -> None:
-        while self.fds:
-            with contextlib.suppress(OSError):
-                os.close(self.fds.pop())
+        for file in self.files:
+            file.close()
 
 
 class RunWriter:
     """Everything the supervisor writes. A failed write is counted and never raised."""
+
+    RESERVE = 4 * _Appender.LATE  # bytes: what the three logs may have kept, and the last entries
 
     def __init__(self, path: Path, max_samples: int = 2400, output_bytes: int = 65536) -> None:
         self.path = path
@@ -472,6 +520,21 @@ class RunWriter:
         self.samples = SampleLog(path / "samples.jsonl", max_samples)
         self.output = OutputRing(path, output_bytes)
         self._decoders: dict[str, codecs.IncrementalDecoder] = {}
+        self.reserve = path / "reserve"
+        with contextlib.suppress(OSError):
+            # Random, because a file system that compresses would store zeros in no space.
+            self.reserve.write_bytes(os.urandom(self.RESERVE))
+
+    def use_reserve(self) -> None:
+        """Make room for the last entries. When a job ends because the disk is full, its
+        error and the reading after its end are what the record is for."""
+        with contextlib.suppress(OSError):
+            self.reserve.unlink()
+        for out in (self.events.out, self.output.out, self.samples.out):
+            try:
+                out.flush()
+            except OSError:
+                self.failed += 1
 
     def write_meta(self, meta: dict, strict: bool = False) -> None:
         """Write meta.json in one step. With `strict`, a failure is raised, not counted."""

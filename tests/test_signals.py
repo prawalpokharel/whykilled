@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import cli, read_line, start_cli, wait_for, why_json
+from conftest import cli, processes, read_line, start_cli, wait_for, why_json
 from whykilled.record import list_runs, load_record, pid_alive
 
 PY = sys.executable
@@ -159,27 +159,6 @@ else:
     child.wait()
     print("command got", len(got), flush=True)
 """
-
-
-def processes() -> list[tuple[int, int, int, str]]:
-    """(pid, parent, process group, command line) of every process on the machine."""
-    found = []
-    if LINUX:  # slim images have no ps
-        for entry in os.listdir("/proc"):
-            try:
-                with open(f"/proc/{int(entry)}/stat") as fh:
-                    fields = fh.read().rsplit(")", 1)[1].split()
-                with open(f"/proc/{int(entry)}/cmdline", "rb") as fh:
-                    words = fh.read().rstrip(b"\0").replace(b"\0", b" ").decode("utf-8", "replace")
-            except (ValueError, OSError):
-                continue
-            found.append((int(entry), int(fields[1]), int(fields[2]), words))
-    else:
-        done = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,command="], capture_output=True)
-        for line in done.stdout.decode("utf-8", "replace").splitlines():
-            pid, parent, group, *words = line.split(None, 3)
-            found.append((int(pid), int(parent), int(group), "".join(words)))
-    return found
 
 
 def family_of(pid: int) -> list[int]:
@@ -369,6 +348,52 @@ def test_a_job_started_by_a_script_may_make_a_session_of_its_own(base, tmp_path)
         )
         assert done.stdout.split() == ["session", "True", "code", "0"]
     assert load_record(list_runs(base)[-1]).meta["job_group"] == "shared"
+
+
+SLOW_WITNESS = """
+import os, signal, sys, time
+from whykilled import cli, witness
+
+witness.ANSWER = 0.2
+witnesses = []
+start = witness.Witness.__init__
+
+def noted(self, *args, **kwargs):
+    start(self, *args, **kwargs)
+    witnesses.append(self.pid)
+    if len(witnesses) == 2:
+        for pid in witnesses:
+            os.kill(pid, signal.SIGSTOP)  # as on a machine that has swapped them out
+        print("witnesses", *witnesses, flush=True)
+
+witness.Witness.__init__ = noted
+sys.exit(cli.main(["run", "--no-gpu", "--", "sh", "-c", "trap 'echo asked' TERM; echo ready; "
+                   "for i in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 1; done"]))
+"""
+
+
+def test_a_witness_that_gave_no_answer_still_guards_the_command(base, tmp_path):
+    proc = subprocess.Popen(
+        [PY, script(tmp_path, SLOW_WITNESS, "slow.py")],
+        env=dict(os.environ, WHYKILLED_DIR=str(base)),
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        witnesses = [int(pid) for pid in read_line(proc, "witnesses ").split()]
+        read_line(proc, "ready")
+        proc.send_signal(signal.SIGTERM)  # nobody says who this was sent to
+        read_line(proc, "asked")
+        command = load_record(list_runs(base)[-1]).child_pid
+        for pid in witnesses:
+            os.kill(pid, signal.SIGCONT)
+        assert pid_alive(command)
+        proc.kill()
+        wait_for(lambda: not pid_alive(command), timeout=10)
+    finally:
+        proc.kill()
+        proc.communicate(timeout=30)
 
 
 def test_without_a_witness_a_signal_goes_to_the_command(base, tmp_path):
@@ -775,6 +800,48 @@ def test_in_a_script_ctrl_c_reaches_the_script_and_the_job_once(base, tmp_path, 
     assert [ev["name"] for ev in run.all("signal")] == ["SIGINT"]
     passed = [(ev["scope"], ev["to"], ev["tty"]) for ev in run.all("passed")]
     assert passed == [("group", "nobody", True)]  # seen, and not sent on a second time
+
+
+WAITS = """
+import signal, sys, time
+
+if sys.argv[1] == "handles it":
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
+print("waiting", flush=True)
+time.sleep(60)
+"""
+
+
+@pytest.mark.parametrize("shell", ["sh", "bash", "zsh"])
+def test_ctrl_c_ends_the_loop_around_a_job(base, tmp_path, terminal, shell):
+    # A shell goes on with its loop when the program left with an exit code, even with 130.
+    if shutil.which(shell) is None:
+        pytest.skip(f"no {shell} here")
+    loop = 'for i in 1 2; do "$@"; echo "loop: round $i"; done'
+    job = [PY, script(tmp_path, WAITS), "leaves it"]
+    for command in (job, cli("run", "--", *job)):
+        term = terminal(shell, "-c", loop, shell, *command)
+        term.pids.append(int(term.line("shell: job ")))
+        term.wait("waiting")
+        time.sleep(0.3)
+        term.type(b"\x03")
+        assert term.finish() == str(-signal.SIGINT)
+        assert "loop: " not in term.text
+    assert "whykilled: " in term.text and "ended by SIGINT" in term.text  # the report is there
+
+
+def test_a_loop_goes_on_after_a_job_that_deals_with_ctrl_c_itself(base, tmp_path, terminal):
+    loop = 'for i in 1 2; do "$@"; echo "loop: $i, $?"; done'
+    job = [PY, script(tmp_path, WAITS), "handles it"]
+    for command in (job, cli("run", "--", *job)):
+        term = terminal("sh", "-c", loop, "sh", *command)
+        term.pids.append(int(term.line("shell: job ")))
+        for i in (1, 2):
+            term.wait("waiting" if i == 1 else "loop: 1, 130\r\nwaiting")
+            time.sleep(0.3)
+            term.type(b"\x03")
+            term.wait(f"loop: {i}, 130")
+        assert term.finish() == "0"
 
 
 @pytest.mark.parametrize("how", list(REACHED))

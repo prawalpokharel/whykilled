@@ -47,12 +47,14 @@ Record format, one record per line:
   = <time>                   a sample identical to the previous one
   L <seconds>                the next sample was taken this much later than it was due,
                              because the interpreter lock or the CPU was not available
-  N <time> <reason>          no samples from here on: "no-gil" or "interpreters" (see above)
+  N <time> <reason>          no samples from here on: "no-gil" or "interpreters" (see
+                             above), or "closed" (see _Sampler.recover)
   X <time>                   the interpreter reached its normal exit
 """
 
 import _signal
 import _thread
+import _weakref
 import os
 import sys
 import time
@@ -69,6 +71,7 @@ _get_ident = _thread.get_ident
 _get_native_id = getattr(_thread, "get_native_id", lambda: None)
 _start_new_thread = _thread.start_new_thread
 _start_joinable_thread = getattr(_thread, "start_joinable_thread", None)  # Python 3.13
+_ThreadHandle = getattr(_thread, "_ThreadHandle", None)  # 3.13
 _set_sentinel = getattr(_thread, "_set_sentinel", None)  # before 3.13
 _sleep = time.sleep
 
@@ -202,53 +205,74 @@ def _crowded():
     return False
 
 
+def _passed(lock, timeout):
+    """Wait until `lock` is free, and leave it free. False if it is not after `timeout` seconds.
+
+    C code takes it and gives it back in one go. Between two lines of Python a signal handler
+    of the program can raise, and the lock would stay locked for good.
+    """
+    take = partial(lock.acquire, True, timeout)
+    return all(map(next, (iter(take, None), iter(lock.release, None))))  # no second item: True
+
+
 class _Thread(object):
     """A thread that takes no signals, and that can be joined although the threading module
     does not know it."""
 
     def __init__(self, target):
-        self.target = target
-        self.handle = None  # Python 3.13 and later
+        self.target = target  # called with a function that waits until the thread has to stop
         self.native_id = None
+        self.started = []  # gets an item when there is a thread
         self.begun = _allocate_lock()  # held until the thread runs
         self.begun.acquire()
-        self.alive = None  # before 3.13: held until the interpreter has dropped the thread
+        self.stop = _allocate_lock()  # held until it has to stop
+        self.stop.acquire()
+        self.asked = False  # to stop
+        self.alive = None  # before Python 3.13: held until the interpreter has dropped the thread
+        self.handle = _ThreadHandle() if _ThreadHandle is not None else None  # since then
 
     def start(self):
-        if _start_joinable_thread is not None:
-            self.handle = _start_joinable_thread(self._main)
+        if self.handle is not None:
+            begin = map(partial(_start_joinable_thread, handle=self.handle), (self._main,))
         else:
-            _start_new_thread(self._main, ())
+            begin = map(_start_new_thread, (self._main,), ((),))
+        # In one go as well: either there is a thread and it is known, or there is none.
+        self.started.extend(begin)
 
     def _main(self):
         _signal.pthread_sigmask(_signal.SIG_BLOCK, _every_signal())
         self.native_id = _get_native_id()
-        if _start_joinable_thread is None:
+        if self.handle is None:
             self.alive = _set_sentinel()
             self.alive.acquire()
+        asked = self.asked  # by a thread that forked just before there was this one
         self.begun.release()
-        self.target()
+        if not asked:
+            self.target(self.stop.acquire)
 
     def wait_begun(self, timeout):
         """Wait until the thread runs. False if it does not after `timeout` seconds."""
-        if not self.begun.acquire(True, timeout):
-            return False
-        self.begun.release()
-        return True
+        return _passed(self.begun, timeout)
+
+    def ask_stop(self):
+        self.asked = True
+        try:
+            self.stop.release()
+        except RuntimeError:
+            pass  # it was asked before
 
     def join(self, timeout):
         """Wait until the thread has ended. False if it has not after `timeout` seconds."""
+        if not self.started:
+            return True  # if it starts yet, it does nothing: it has been asked to stop
+        if not self.wait_begun(timeout):
+            return False
         if self.handle is not None:
             self.handle.join(timeout)
             if not self.handle.is_done():
                 return False
-        else:
-            if not self.wait_begun(timeout):
-                return False
-            if self.alive is not None:
-                if not self.alive.acquire(True, timeout):
-                    return False
-                self.alive.release()
+        elif not _passed(self.alive, timeout):
+            return False
         _wait_gone(self.native_id, max(timeout, 1.0))
         return True
 
@@ -269,20 +293,18 @@ class _Sampler(object):
         self.reopened = False  # after that
         self.seq = 0
         self.nbytes = 0
-        self.codes = {}
-        self.names = {}
-        self.next_id = 0
-        self.last_body = None
+        self.torn = False  # the last line in the file lacks its end
         self.errors = 0
-        self.thread = None
-        self.stop = None
-        self.asked = False  # has the thread been asked to stop?
+        self.forget()
+        # These three change in single steps only, because threads of the program that fork
+        # at the same time work on them, and a signal handler can raise between two steps.
+        self.threads = {}  # the sampler's thread, as a key, until it is known to have ended
         self.forking = {}  # the threads of the program that are in a fork right now
+        self.starter = {}  # the one of them that starts the sampler's thread after that
         self.begun = None
         self.due = None  # when to take the next sample: one thread hands it on to the next
         self.ident = None
         self.main = _get_ident()  # made in the main thread, or in the only one after a fork
-        self.noted = None
         self.finished = False
         gil = getattr(sys, "_is_gil_enabled", None)
         self.blind = gil is not None and not gil()
@@ -298,7 +320,18 @@ class _Sampler(object):
         for which in (0, 1):
             path = os.path.join(self.run_dir, "py-%d.%d" % (self.pid, which))
             self.files += (_open(path, more),)
-        self.next_segment()
+        try:
+            self.next_segment()
+        except OSError as exc:  # no room on the disk, so far
+            _debug("segment failed: %r" % (exc,))
+
+    def forget(self):
+        """Nothing that the file says counts any more. What comes next has to say it anew."""
+        self.codes = {}
+        self.names = {}
+        self.next_id = 0
+        self.last_body = None
+        self.noted = None
 
     def next_segment(self):
         """Go on in the other file."""
@@ -307,11 +340,9 @@ class _Sampler(object):
             self.lost = time.monotonic()
             return
         os.ftruncate(self.file[0], 0)
-        self.codes = {}
-        self.names = {}
-        self.next_id = 0
-        self.last_body = None
-        self.noted = None
+        self.forget()
+        self.torn = False
+        self.nbytes = self.seg_bytes  # so that write() comes back here if this fails
         head = {
             "v": 1,
             "pid": self.pid,
@@ -327,9 +358,20 @@ class _Sampler(object):
         if self.forked_from is not None:
             head["forked_from"] = self.forked_from
         data = ("H " + _json(head) + "\n").encode("ascii", "backslashreplace")
-        os.write(self.file[0], data)
+        self.append(data)
         self.nbytes = len(data)
         self.seq += 1
+
+    def append(self, data):
+        """Write whole lines. The disk may have room for a part of them only, or for none."""
+        if self.torn:
+            data = b"\n" + data
+        self.torn = True
+        done = os.write(self.file[0], data)
+        self.nbytes += done
+        if done < len(data):
+            raise OSError("no room for a whole line")
+        self.torn = False
 
     def write(self, text):
         if self.lost is not None:
@@ -338,8 +380,7 @@ class _Sampler(object):
         if not _owned(*self.file):
             self.lost = time.monotonic()
             return
-        os.write(self.file[0], data)
-        self.nbytes += len(data)
+        self.append(data)
         if self.nbytes > self.seg_bytes:
             self.next_segment()
 
@@ -347,19 +388,24 @@ class _Sampler(object):
         """The program has closed our files. Open them again. False if there are none now.
 
         Daemonising code closes every descriptor and opens files of its own right after that.
-        Nothing is opened while it may be at it, and nothing when it happens a second time.
+        Nothing is opened while it may be at it. When it happens a second time, the files are
+        opened only to say that there are no more samples.
         """
-        if self.reopened:
-            self.finished = True
-            _close(self.files)
-            _fault_end()
-            return False
         if time.monotonic() < self.lost + REOPEN:
             return False
+        again = self.reopened
         self.reopened = True
         self.lost = None
         _close(self.files)
         self.open_files(more=0)  # the last segment stays: it has the latest stacks so far
+        if again:
+            self.finished = True
+            try:
+                self.note("closed")
+            finally:
+                _close(self.files)
+                _fault_end()
+            return False
         _fault_setup(self.run_dir)
         return self.lost is None
 
@@ -437,14 +483,13 @@ class _Sampler(object):
             out.append("S %.3f %s\n" % (now, body))
             self.write("".join(out))
 
-    def run(self):
+    def run(self, stopped):
         """Take a sample whenever one is due, until asked to stop.
 
         A program that forks more often than samples are due stops this thread before each
         of them. So a sample that is due is taken first, and then the thread stops.
         """
         self.ident = _get_ident()
-        stopped = self.stop.acquire
         interval = self.interval
         clock = time.monotonic
         due = max(self.due, self.begun)  # not late before this thread was started
@@ -467,64 +512,66 @@ class _Sampler(object):
                     self.sample(lag)
                 self.errors = 0
             except Exception as exc:  # the sampler must never disturb the program
+                self.forget()
                 self.errors += 1
                 if self.errors == 1:
                     _debug("sample failed: %r" % (exc,))
-                if self.errors >= 50:
-                    return
+                if self.errors >= 50 and not isinstance(exc, OSError):
+                    return  # else the disk is full, and can have room again
             wait = interval
 
     def start(self):
         if self.blind:
             self.note("no-gil")
             return
-        self.stop = _allocate_lock()
-        self.stop.acquire()
-        self.asked = False
         self.begun = time.monotonic()  # the thread itself may have to wait for the lock
         if self.due is None:
             self.due = self.begun + self.interval
-        self.thread = thread = _Thread(self.run)
+        thread = _Thread(self.run)
+        self.threads[thread] = None
         try:
             thread.start()
-        except Exception as exc:
-            if not _from_program(exc):
-                self.thread = None  # there is none: the system allows no more threads
-            raise
+        finally:
+            if not thread.started:  # no more threads allowed, or a signal handler raised
+                self.threads.pop(thread, None)
         # It blocks its signals first of all. From then on none meant for the program can
         # go to it. And faulthandler shows no stack of any thread (Python 3.14) if the
         # program crashes while there is one that does not run yet.
         thread.wait_begun(1.0)
 
-    def ask_stop(self):
-        self.asked = True
-        try:
-            self.stop.release()
-        except RuntimeError:
-            pass  # it was asked before
-
     def pause(self, patience=1.0):
         self.forking[_get_ident()] = True
-        thread = self.thread
-        if thread is not None:
-            self.ask_stop()
-            if thread.join(patience) and self.thread is thread:
-                self.thread = None
+        for thread in tuple(self.threads):
+            thread.ask_stop()
+            if thread.join(patience):
+                self.threads.pop(thread, None)
             # else it is stuck, and resume() must not start a second one beside it
 
     def resume(self):
-        self.forking.pop(_get_ident(), None)
-        thread = self.thread
-        if thread is not None:
-            if not self.asked:
-                return  # another thread of the program forked too, and has started it again
-            self.ask_stop()
+        me = _get_ident()
+        self.forking.pop(me, None)
+        for thread in tuple(self.threads):
+            if not thread.asked:
+                # It is new already. Another thread of the program that forked has started it,
+                # or this one did when a signal handler raised.
+                thread.wait_begun(1.0)
+                return
             if not thread.join(0.5):
                 _debug("sampler did not stop for a fork; stack samples end here")
                 return
-            self.thread = None
-        if not self.finished and not self.forking:
-            self.start()
+            self.threads.pop(thread, None)
+        if self.blind:
+            return  # there never is a thread
+        while not (self.threads or self.finished or self.forking):
+            # Two threads that have just forked can both get here. One of them goes on, and
+            # looks again afterwards: the other may have forked once more in the meantime.
+            if self.starter.setdefault(0, me) != me:
+                return
+            try:
+                if not self.threads:
+                    self.start()
+            finally:
+                self.starter.pop(0, None)
 
     def mark_exit(self):
         """Stop the thread for good, wait for it to end, then note the normal exit.
@@ -535,11 +582,11 @@ class _Sampler(object):
         """
         over = self.finished
         self.finished = True
-        if self.thread is not None:
+        for thread in tuple(self.threads):
             try:
-                self.ask_stop()
+                thread.ask_stop()
                 # A sample takes microseconds, and a stuck one may not hold up the exit.
-                self.thread.join(1.0)
+                thread.join(1.0)
             except BaseException:  # Ctrl-C while waiting: not this module's to report
                 pass
         if over:
@@ -589,13 +636,18 @@ def _from_program(exc):
     return trace.tb_frame.f_globals is not globals()
 
 
-def _resume(sampler):
+def _resume(sampler, again=True):
+    """Start the sampler after a fork. When a signal handler of the program raises in the
+    midst of it, the sampler is started all the same, and the program gets the exception."""
     try:
         sampler.resume()
-    except Exception as exc:
-        if _from_program(exc):
-            raise
-        _debug("could not restart after fork: %r" % (exc,))
+    except BaseException as exc:
+        if isinstance(exc, Exception) and not _from_program(exc):
+            _debug("could not restart after fork: %r" % (exc,))
+            return
+        if again:
+            _resume(sampler, False)
+        raise
 
 
 def _start_in_child():
@@ -709,8 +761,15 @@ def _wrap_fork_exec_when_used():
         _wrap_fork_exec(sys.modules[name])
         return
     stand_in = type(sys)(name)
+    del stand_in.__spec__  # it is None, which importlib.util.find_spec() takes for an error
 
     def load(attribute):
+        if attribute == "__spec__":
+            for finder in sys.meta_path:
+                spec = finder.find_spec(name, None)
+                if spec is not None:
+                    stand_in.__spec__ = spec
+                    return spec
         if attribute != "fork_exec":  # the one thing in there
             # Nothing is loaded for a program that asks every module for something: that
             # would change sys.modules while the program is going through it.
@@ -755,6 +814,18 @@ def _at_exit():
         sampler.mark_exit()
 
 
+class _FaultFile(object):
+    """What faulthandler gets as its file. It keeps this object for as long as it writes
+    there. When the program calls faulthandler.enable() or disable() itself, the object goes,
+    and a weak reference to it shows that the setting is the program's now."""
+
+    def __init__(self, fd):
+        self.fd = fd
+
+    def fileno(self):
+        return self.fd
+
+
 def _fault_setup(run_dir, forked=False):
     """Send faulthandler's crash tracebacks to fault-<pid>.txt, unless the program set it up."""
     if not _STATE.get("fault_wanted"):
@@ -762,18 +833,24 @@ def _fault_setup(run_dir, forked=False):
     try:
         import faulthandler
 
-        old = _STATE.get("fault")
-        if old is not None:
-            if not forked and _owned(*old):
+        stream, file = _STATE.get("fault") or (None, None)
+        if stream is None:
+            taken = faulthandler.is_enabled()
+        else:
+            taken = stream() is None
+            if not (taken or forked) and _owned(*file):
                 return
-            # Ours, but closed by the program or inherited through fork: point it elsewhere.
-            faulthandler.disable()
-            if forked:
-                _close([old])
-        elif faulthandler.is_enabled():
+        if taken:
+            _STATE["fault_wanted"] = False  # it stays as the program wants it
+            _fault_end()
             return
-        ours = _STATE["fault"] = _open(os.path.join(run_dir, "fault-%d.txt" % os.getpid()))
-        faulthandler.enable(file=ours[0], all_threads=True)
+        if stream is not None:
+            # Ours, but closed by the program or inherited through fork: point it elsewhere.
+            _fault_end()
+        file = _open(os.path.join(run_dir, "fault-%d.txt" % os.getpid()))
+        stream = _FaultFile(file[0])
+        _STATE["fault"] = (_weakref.ref(stream), file)
+        faulthandler.enable(file=stream, all_threads=True)
     except Exception as exc:
         if _from_program(exc):
             raise
@@ -782,12 +859,14 @@ def _fault_setup(run_dir, forked=False):
 
 def _fault_end():
     """No crash traceback goes to the record from now on."""
-    ours = _STATE.pop("fault", None)
-    if ours is not None:
+    stream, file = _STATE.pop("fault", None) or (None, None)
+    if stream is None:
+        return
+    if stream() is not None:
         import faulthandler
 
         faulthandler.disable()
-        _close([ours])
+    _close([file])
 
 
 def _line_buffer():
