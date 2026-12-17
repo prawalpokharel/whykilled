@@ -686,11 +686,17 @@ class Terminal:
                 break
         assert pattern in self.text, self.text[-3000:]
 
-    def line(self, prefix: str) -> str:
-        """The rest of the first line that starts with `prefix`, once it is complete."""
-        self.wait(prefix)
-        self.wait(prefix + self.text.split(prefix, 1)[1].split("\n", 1)[0] + "\n")
-        return self.text.split(prefix, 1)[1].split("\n", 1)[0].strip()
+    def line(self, prefix: str, timeout: float = 60.0) -> str:
+        """The rest of the first line that starts with `prefix`, once it is complete. The
+        terminal can hand over a line in pieces, and ends it with "\r\n"."""
+        self.wait(prefix, timeout)
+        deadline = time.monotonic() + timeout
+        while "\n" not in self.text.split(prefix, 1)[1] and time.monotonic() < deadline:
+            if not self._read(0.2):
+                break
+        rest = self.text.split(prefix, 1)[1]
+        assert "\n" in rest, self.text[-3000:]
+        return rest.split("\n", 1)[0].strip()
 
     def type(self, data: bytes) -> None:
         os.write(self.master, data)
