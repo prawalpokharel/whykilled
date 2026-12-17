@@ -1,0 +1,304 @@
+"""Shared helpers: a builder for synthetic records, fake cgroup trees, CLI runners."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from whykilled.record import Record
+
+# A shell without job control that starts the suite with `&` ignores SIGINT, and every
+# process started from here would inherit that. whykilled leaves a signal alone that was
+# ignored when it started, as under nohup, so the forwarding tests need SIGINT back.
+if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+
+MIB = 1 << 20
+GIB = 1 << 30
+
+CG2 = {"version": 2, "path": "/", "dir": "/sys/fs/cgroup", "own": True, "source": "auto"}
+CG1 = {
+    "version": 1,
+    "path": "/docker/abc",
+    "dir": "/sys/fs/cgroup/memory",
+    "own": True,
+    "source": "auto",
+}
+
+
+def cg(cur, limit=256 * MIB, oom_kill=0, oom=0, hits=0, **more):
+    """One cgroup v2 reading. `limit=None` is "max"; `limit=...` leaves the limit out."""
+    out = {"cur": cur, "ev": {"low": 0, "high": 0, "max": hits, "oom": oom, "oom_kill": oom_kill}}
+    if limit is not ...:
+        out["max"] = limit
+    out.update(more)
+    return out
+
+
+def cg_v1(cur, limit=256 * MIB, oom_kill=0, failcnt=0, **more):
+    out = {"cur": cur, "max": limit, "ev": {"max": failcnt, "oom_kill": oom_kill}}
+    out.update(more)
+    return out
+
+
+def host(avail, total=16 * GIB, oom_kill=0, **more):
+    out = {"total": total, "avail": avail, "oom_kill": oom_kill}
+    out.update(more)
+    return out
+
+
+class RecordBuilder:
+    """Builds the Record that a run would have left, with times given as seconds after start."""
+
+    START = 1_700_000_000.0
+
+    def __init__(self, platform="linux", argv=("python", "train.py"), cgroup=CG2, **meta):
+        self.meta = {
+            "format": 1,
+            "argv": list(argv),
+            "started": self.START,
+            "host": "some-other-host",
+            "platform": platform,
+            "supervisor_pid": 4242,
+            "interval": 0.5,
+            "stack_interval": 0.1,
+            "capture": {"stdout": "pipe", "stderr": "pipe"},
+            "mem_kind": "rss" if platform == "linux" else "footprint",
+            "cgroup": cgroup if platform == "linux" else None,
+            "kernel_log": "Permission denied" if platform == "linux" else None,
+            "gpu_tool": None,
+            "job_group": "own",
+            "pdeathsig": platform == "linux",  # as whykilled records it on each system
+        }
+        self.meta.update(meta)
+        self.events: list[dict] = []
+        self.samples: list[dict] = []
+        self.output: dict = {}
+        self.py: dict = {}
+        self.faults: dict = {}
+        self.child_pid = 100
+
+    def _event(self, t, kind, **fields):
+        self.events.append({"t": self.START + t, "k": kind, **fields})
+        return self
+
+    def baseline(self, cg=None, host=None, static=None):
+        fields = {"static": static or {}}
+        if cg is not None:
+            fields["cg"] = cg
+        if host is not None:
+            fields["host"] = host
+        self._event(0.0, "baseline", **fields)
+        return self._event(0.01, "spawn", pid=self.child_pid)
+
+    def sample(self, t, mem=None, cg=None, host=None, **more):
+        row = {"t": self.START + t}
+        for key, value in (("mem", mem), ("cg", cg), ("host", host)):
+            if value is not None:
+                row[key] = value
+        row.update(more)
+        self.samples.append(row)
+        return self
+
+    def signal(self, t, name="SIGTERM", forwarded=True, tty=False, running=True):
+        number = {"SIGTERM": 15, "SIGINT": 2, "SIGHUP": 1, "SIGQUIT": 3, "SIGUSR1": 10}[name]
+        return self._event(
+            t, "signal", sig=number, name=name, forwarded=forwarded, tty=tty, running=running
+        )
+
+    def kmsg(self, t, line):
+        return self._event(t, "kmsg", line=line)
+
+    def exit(self, t, signal=None, code=None, name=None):
+        names = {9: "SIGKILL", 15: "SIGTERM", 11: "SIGSEGV", 2: "SIGINT", 6: "SIGABRT"}
+        fields = {"pid": self.child_pid, "signal": signal, "code": code}
+        if signal is not None:
+            fields["name"] = name or names.get(signal, f"signal {signal}")
+            fields["core"] = False
+        self._exit_t = t
+        return self._event(t, "exit", **fields)
+
+    def final(self, cg=None, host=None, static=None, t=None):
+        t = self._exit_t + 0.002 if t is None else t
+        fields = {"static": static or {}}
+        if cg is not None:
+            fields["cg"] = cg
+        if host is not None:
+            fields["host"] = host
+        self._event(t, "final", **fields)
+        return self._event(t + 0.01, "end")
+
+    def out(self, t, text, stream="t"):
+        from whykilled.record import OutLine
+
+        self.output.setdefault(stream, []).append(OutLine(self.START + t, stream, text))
+        return self
+
+    def build(self, path="/nonexistent/run") -> Record:
+        return Record(
+            path=Path(path),
+            meta=dict(self.meta),
+            events=list(self.events),
+            samples=list(self.samples),
+            output=dict(self.output),
+            py=dict(self.py),
+            faults=dict(self.faults),
+        )
+
+
+@pytest.fixture
+def rb():
+    return RecordBuilder
+
+
+# --------------------------------------------------------------------------- fake cgroups
+
+
+def write_tree(root: Path, files: dict[str, str]) -> None:
+    for name, text in files.items():
+        path = root / name.lstrip("/")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+
+def v2_files(
+    current=100 * MIB,
+    limit: int | str = 256 * MIB,
+    oom=0,
+    oom_kill=0,
+    hits=0,
+    peak: int | None = None,
+) -> dict[str, str]:
+    files = {
+        "memory.current": f"{current}\n",
+        "memory.max": f"{limit}\n",
+        "memory.events": f"low 0\nhigh 0\nmax {hits}\noom {oom}\noom_kill {oom_kill}\n"
+        "oom_group_kill 0\n",
+        "memory.swap.current": "0\n",
+        "memory.swap.max": "0\n",
+        "memory.high": "max\n",
+        "memory.oom.group": "0\n",
+        "memory.stat": f"anon {current - 6 * MIB}\nfile {4 * MIB}\nkernel {2 * MIB}\n"
+        "shmem 0\nsock 0\n",
+        "memory.pressure": "some avg10=1.50 avg60=0.40 avg300=0.10 total=1234\n"
+        "full avg10=0.75 avg60=0.20 avg300=0.05 total=617\n",
+    }
+    if peak is not None:
+        files["memory.peak"] = f"{peak}\n"
+    return files
+
+
+@pytest.fixture
+def fake_cgroup(tmp_path):
+    """A directory with the memory files of a cgroup v2 limited to 256 MiB."""
+    path = tmp_path / "cgroup"
+    path.mkdir()
+    write_tree(path, v2_files(current=24 * MIB, peak=24 * MIB))
+    return path
+
+
+# ------------------------------------------------------------------------------ CLI runs
+
+
+def cli(*args: str) -> list[str]:
+    return [sys.executable, "-m", "whykilled", *args]
+
+
+def run_cli(*args, base: Path, timeout: float = 60, **kwargs) -> subprocess.CompletedProcess:
+    env = dict(os.environ, WHYKILLED_DIR=str(base))
+    env.pop("PYTHONPATH", None)
+    env.update(kwargs.pop("env", {}))
+    return subprocess.run(
+        cli(*args),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        **kwargs,
+    )
+
+
+def start_cli(*args, base: Path, **kwargs) -> subprocess.Popen:
+    env = dict(os.environ, WHYKILLED_DIR=str(base))
+    env.pop("PYTHONPATH", None)
+    env.update(kwargs.pop("env", {}))
+    return subprocess.Popen(
+        cli(*args),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        **kwargs,
+    )
+
+
+def why_json(base: Path, *args: str) -> dict:
+    done = run_cli("why", "--json", *args, base=base)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def external_kill(report: dict) -> None:
+    """Check a report on a SIGKILL that the test sent from outside the job.
+
+    A test's job holds a tiny share of the machine's memory, so the verdict must be a kill
+    from outside even when memory is short; the report then names the shortage and the
+    job's share of it. When the kernel's OOM killer acted on this machine during the test,
+    the record cannot tell that apart from the test's own kill, and the test is skipped.
+    """
+    if report["cause"] == "oom-host":
+        pytest.skip("the OOM killer acted on this machine during the test: " + report["summary"])
+    assert report["cause"] == "external-sigkill", report["summary"]
+    assert report["title"].startswith("SIGKILL sent from outside")
+    if "job_memory" in report["facts"]:
+        evidence = "\n".join(report["evidence"])
+        assert "at the last sample" in evidence and "the job's processes held" in evidence
+
+
+def wait_for(predicate, timeout: float = 60.0, step: float = 0.02):
+    """Poll until `predicate()` returns something true, and return it."""
+    deadline = time.monotonic() + timeout
+    while True:
+        value = predicate()
+        if value:
+            return value
+        if time.monotonic() > deadline:
+            raise AssertionError("timed out waiting for the condition")
+        time.sleep(step)
+
+
+def read_line(proc: subprocess.Popen, prefix: str, timeout: float = 60.0) -> str:
+    """Read stdout lines of `proc` until one starts with `prefix`; return the rest of it."""
+    seen = []
+    timer = threading.Timer(timeout, proc.kill)  # ends a read that would block for ever
+    timer.start()
+    try:
+        for line in iter(proc.stdout.readline, ""):
+            if line.startswith(prefix):
+                return line[len(prefix) :].strip()
+            seen.append(line)
+    finally:
+        timer.cancel()
+    proc.kill()
+    _out, err = proc.communicate()
+    raise AssertionError(
+        f"no line starting with {prefix!r} from the command within {timeout} s. "
+        f"Lines read: {seen!r}. Exit status: {proc.returncode}. stderr: {err[-2000:]!r}"
+    )
+
+
+@pytest.fixture
+def base(tmp_path):
+    path = tmp_path / "records"
+    path.mkdir()
+    return path

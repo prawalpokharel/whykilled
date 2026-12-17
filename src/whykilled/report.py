@@ -1,0 +1,291 @@
+"""Render a diagnosis and the record behind it as text or as JSON."""
+
+from __future__ import annotations
+
+import linecache
+import os
+import textwrap
+
+from .classify import Diagnosis
+from .record import Frame, PyRecord, Record, StackSample
+from .text import fmt_command, fmt_day, fmt_secs
+
+WIDTH = 100
+KILL_CAUSES = (
+    "oom-cgroup",
+    "oom-host",
+    "oom-unattributed",
+    "term-then-kill",
+    "external-sigkill",
+    "pressure-kill",
+    "vanished",
+    "unknown",
+)
+STREAM_TITLES = (("t", "Last output"), ("e", "Last stderr"), ("o", "Last stdout"))
+
+
+def _wrap(prefix: str, text: str) -> list[str]:
+    return textwrap.wrap(
+        text,
+        WIDTH,
+        initial_indent=prefix,
+        subsequent_indent=" " * len(prefix),
+        break_long_words=False,
+        break_on_hyphens=False,
+    ) or [prefix.rstrip()]
+
+
+def pick_python(rec: Record) -> PyRecord | None:
+    """The Python process whose stack the report leads with."""
+    if not rec.py:
+        return None
+    child = rec.child_pid
+    if child in rec.py:
+        return rec.py[child]
+    sampled = [r for r in rec.py.values() if r.samples] or list(rec.py.values())
+    return min(sampled, key=lambda r: r.started or 0.0)
+
+
+def _source(frame: Frame, started: float | None) -> str | None:
+    """The source line of a frame, unless the file changed after the run began."""
+    try:
+        if started is not None and os.path.getmtime(frame.file) > started:
+            return None
+    except OSError:
+        return None
+    line = linecache.getline(frame.file, frame.line).strip()
+    return line or None
+
+
+def _stack_lines(frames: list[Frame], cut: bool, started: float | None, limit: int) -> list[str]:
+    shown = frames[:limit]
+    hidden = len(frames) - len(shown)
+    lines = []
+    if hidden or cut:
+        count = f"{hidden} " if hidden and not cut else ""
+        lines.append(f"    ... {count}outer frames not shown")
+    for frame in reversed(shown):
+        lines.append(f'    File "{frame.file}", line {frame.line}, in {frame.func}')
+        source = _source(frame, started)
+        if source:
+            lines.append(f"      {source}")
+    return lines
+
+
+def _age(end: float | None, t: float) -> str:
+    if end is None:
+        return ""
+    return f"sampled {fmt_secs(max(0.0, end - t))} before the end"
+
+
+def _process_block(
+    rec: Record, py: PyRecord, end: float | None, all_threads: bool, limit: int
+) -> list[str]:
+    sample: StackSample | None = py.last
+    title = f"pid {py.pid}"
+    if py.argv and py.pid != rec.child_pid:
+        argv = [os.path.basename(py.argv[0]), *py.argv[1:]]
+        title += f" `{fmt_command(argv, 60)}`"
+    if sample is None or not sample.threads:
+        interval = py.interval or rec.meta.get("stack_interval") or 0
+        return [f"  {title}: it ended before the first sample (one every {interval} s)"]
+    tids = list(sample.threads)
+    main = tids[0]
+    lines = []
+    for tid in tids if all_threads else [main]:
+        name = py.names.get(tid, "?")
+        lines.append(f"  {title}, thread {name}, {_age(end, sample.t)}")
+        lines.extend(_stack_lines(sample.threads[tid], tid in sample.cut, rec.started, limit))
+    if not all_threads and len(tids) > 1:
+        names = ", ".join(py.names.get(tid, "?") for tid in tids[1:6])
+        more = "" if len(tids) <= 6 else ", ..."
+        lines.append(f"    + {len(tids) - 1} more threads ({names}{more}); --all prints them")
+    interval = float(py.interval or 0.1)
+    if end is not None and end - sample.t > max(1.0, 10 * interval) and py.exit_t is None:
+        lines.extend(
+            _wrap(
+                "    note: ",
+                f"no sample was taken in the last {fmt_secs(end - sample.t)}. The sampler needs "
+                "the interpreter lock, so the main thread was probably inside one native call "
+                "that held it, or the process was stalled. The stack shows where the program "
+                "was just before that.",
+            )
+        )
+    elif sample.lag >= max(0.2, 2 * interval):
+        lines.extend(
+            _wrap(
+                "    note: ",
+                f"this sample was taken {fmt_secs(sample.lag)} late, because native code held "
+                "the interpreter lock or the process was not scheduled. The line shown is "
+                "where the program was when the lock came free, which is at or shortly after "
+                "the native call that held it.",
+            )
+        )
+    return lines
+
+
+def _python_section(rec: Record, diag: Diagnosis, all_stacks: bool, limit: int) -> list[str]:
+    end = diag.facts.get("ended")
+    py = pick_python(rec)
+    if py is None:
+        if not rec.meta.get("stack_interval"):
+            reason = "stack sampling was off for this run"
+        else:
+            reason = (
+                "no Python process loaded the hook. It loads through PYTHONPATH, so "
+                "interpreters started with -I, -E or -S and frozen applications are not sampled"
+            )
+        return ["Last Python stack", *_wrap("  none: ", reason)]
+    lines = ["Last Python stack (most recent call last)"]
+    lines.extend(_process_block(rec, py, end, all_stacks, limit))
+    others = [r for pid, r in sorted(rec.py.items()) if pid != py.pid]
+    if others and all_stacks:
+        for other in others:
+            lines.extend(_process_block(rec, other, end, True, limit))
+    elif others:
+        pids = ", ".join(str(r.pid) for r in others[:8])
+        more = "" if len(others) <= 8 else ", ..."
+        lines.append(
+            f"  + {len(others)} more Python processes left a stack record "
+            f"(pids {pids}{more}); --all prints them"
+        )
+    return lines
+
+
+def _fault_section(rec: Record) -> list[str]:
+    lines: list[str] = []
+    for pid, text in sorted(rec.faults.items()):
+        lines.append(f"Python stack at the crash, written by faulthandler (pid {pid})")
+        body = text.splitlines()
+        lines.extend(f"  {line}" for line in body[:40])
+        if len(body) > 40:
+            lines.append(f"  ... {len(body) - 40} more lines in fault-{pid}.txt")
+    return lines
+
+
+def _output_section(rec: Record, diag: Diagnosis, count: int) -> list[str]:
+    end = diag.facts.get("ended")
+    lines: list[str] = []
+    for tag, title in STREAM_TITLES:
+        stream = rec.output.get(tag) or []
+        if not stream:
+            continue
+        last = stream[-1]
+        age = ""
+        if end is not None and last.t:
+            age = f" (last line {fmt_secs(max(0.0, end - last.t))} before the end)"
+        if lines:
+            lines.append("")
+        lines.append(f"{title}{age}")
+        for line in stream[len(stream) - count :] if count > 0 else []:
+            text = line.text if len(line.text) <= 200 else line.text[:197] + "..."
+            lines.append(f"  | {text}")
+    if not lines:
+        capture = rec.meta.get("capture") or {}
+        if capture and all(mode == "inherit" for mode in capture.values()):
+            return ["Last output", "  not recorded: the run used --no-capture"]
+        return ["Last output", "  the command wrote nothing"]
+    return lines
+
+
+def _cause_label(diag: Diagnosis) -> str:
+    if diag.cause in KILL_CAUSES:
+        return "Likely cause"
+    if diag.cause in ("sigterm", "signal", "crash"):
+        return "Cause"
+    return "Outcome"
+
+
+def render(
+    rec: Record,
+    diag: Diagnosis,
+    output: bool = True,
+    footer: bool = False,
+    all_stacks: bool = False,
+    lines: int = 15,
+    frames: int = 12,
+) -> str:
+    out = [f"whykilled: {diag.headline}", ""]
+    label = _cause_label(diag)
+    confidence = f"  [confidence: {diag.confidence}]" if diag.confidence else ""
+    out.append(f"{label}: {diag.title}{confidence}")
+    out.extend(_wrap("  ", diag.summary))
+    if diag.evidence:
+        out += ["", "Evidence"]
+        for item in diag.evidence:
+            out.extend(_wrap("  - ", item))
+    if diag.cause != "ok":
+        out.append("")
+        out.extend(_python_section(rec, diag, all_stacks, frames))
+        fault = _fault_section(rec)
+        if fault:
+            out.append("")
+            out.extend(fault)
+        if output:
+            out.append("")
+            out.extend(_output_section(rec, diag, lines))
+    if diag.unseen:
+        out += ["", "Not observable"]
+        for item in diag.unseen:
+            out.extend(_wrap("  - ", item))
+    if diag.checks:
+        out += ["", "Check next"]
+        for item in diag.checks:
+            out.extend(_wrap("  - ", item))
+    out += ["", f"Record: {rec.path}"]
+    if footer:
+        out.append("`whykilled why` prints this report again; add `--lines N` for more output.")
+    return "\n".join(out) + "\n"
+
+
+def one_line(rec: Record, diag: Diagnosis) -> str:
+    return (
+        f"whykilled: {diag.headline}. Nothing killed it. "
+        "`whykilled why` shows its last stack and output.\n"
+    )
+
+
+def to_json(rec: Record, diag: Diagnosis, lines: int = 15) -> dict:
+    """The same content as the text report, for scripts."""
+    end = diag.facts.get("ended")
+    stack = None
+    py = pick_python(rec)
+    if py is not None and py.last is not None and py.last.threads:
+        sample = py.last
+        tid = next(iter(sample.threads))
+        stack = {
+            "pid": py.pid,
+            "argv": py.argv,
+            "thread": py.names.get(tid, "?"),
+            "sampled_at": sample.t,
+            "late_by": sample.lag,
+            "age": None if end is None else round(max(0.0, end - sample.t), 3),
+            "frames": [
+                {"file": f.file, "line": f.line, "func": f.func}
+                for f in reversed(sample.threads[tid])
+            ],
+        }
+    names = {"t": "output", "e": "stderr", "o": "stdout"}
+    return {
+        "run": rec.path.name,
+        "record": str(rec.path),
+        "command": rec.meta.get("argv"),
+        "started": fmt_day(rec.started),
+        "cause": diag.cause,
+        "title": diag.title,
+        "confidence": diag.confidence,
+        "headline": diag.headline,
+        "summary": diag.summary,
+        "evidence": diag.evidence,
+        "not_observable": diag.unseen,
+        "check_next": diag.checks,
+        "facts": diag.facts,
+        "stack": stack,
+        "crash_tracebacks": {str(pid): text for pid, text in rec.faults.items()},
+        "output": {
+            names.get(tag, tag): [line.text for line in stream[len(stream) - lines :]]
+            if lines > 0
+            else []
+            for tag, stream in rec.output.items()
+        },
+    }

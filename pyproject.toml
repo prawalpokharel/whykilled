@@ -1,0 +1,80 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "whykilled"
+dynamic = ["version"]
+description = "Explains why a job died with `Killed` or exit code 137."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "The whykilled contributors" }]
+keywords = ["oom", "sigkill", "exit-code-137", "cgroup", "post-mortem", "debugging"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Software Development :: Debuggers",
+    "Topic :: System :: Monitoring",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.8"]
+
+[project.urls]
+Homepage = "https://github.com/prawalpokharel/whykilled"
+Repository = "https://github.com/prawalpokharel/whykilled"
+Issues = "https://github.com/prawalpokharel/whykilled/issues"
+
+[project.scripts]
+whykilled = "whykilled.cli:main"
+
+[tool.hatch.version]
+path = "src/whykilled/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/whykilled"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src",
+    "tests",
+    "examples",
+    "scripts",
+    "recorded",
+    "Dockerfile",
+    "README.md",
+    "LICENSE",
+    "pyproject.toml",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["docker: needs a running Docker daemon (skipped when it is down)"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+# `try: os.close(fd) / except OSError: pass` is the plain form in the fd and signal code.
+ignore = ["SIM105"]
+
+[tool.ruff.lint.per-file-ignores]
+# The hook is imported by whatever Python the job uses, so it keeps to old syntax.
+"src/whykilled/_hook/sitecustomize.py" = ["UP"]

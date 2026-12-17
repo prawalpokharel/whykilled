@@ -1,0 +1,891 @@
+"""The on-disk record of one run: where it lives, how it is written and how it is read.
+
+Runs are kept in `<base>/whykilled-runs/<run id>`. A run directory contains
+
+  meta.json         written once at start: command, host, settings
+  events.jsonl      append-only: spawn, signals, exit, the reading taken after the death
+  samples.jsonl     memory samples; old samples are thinned so the file stays small
+  output.0.jsonl    a two-file ring with the most recent output of the job
+  output.1.jsonl
+  py-<pid>.0, .1    stack samples, written by the hook inside each Python process
+  fault-<pid>.txt   faulthandler output, if a Python process crashed
+  whykilled-hook/   the copy of the hook that the job's Python processes import
+
+Everything is written with plain write() calls on append-mode descriptors, so what
+was written before a SIGKILL of the writer is still in the file afterwards.
+
+Everything read back is checked: a value of the wrong type is dropped, and text is
+cleaned of escape sequences and control characters before it can reach a terminal.
+"""
+
+from __future__ import annotations
+
+import codecs
+import contextlib
+import json
+import math
+import os
+import re
+import shutil
+import socket
+import stat
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+FORMAT_VERSION = 1
+RUNS = "whykilled-runs"  # not `runs`, which TensorBoard and others use for their own folders
+RUN_ID = re.compile(r"\d{8}-\d{6}-\d{3}-\d+(?:-\d+)?")
+
+
+def base_dir(override: str | os.PathLike[str] | None = None) -> Path:
+    """Directory that holds all runs: --dir, then WHYKILLED_DIR, then the XDG state dir."""
+    if override:
+        return Path(override).expanduser()
+    env = os.environ.get("WHYKILLED_DIR")
+    if env:
+        return Path(env).expanduser()
+    state = os.environ.get("XDG_STATE_HOME")
+    root = Path(state).expanduser() if state else Path.home() / ".local" / "state"
+    return root / "whykilled"
+
+
+def fallback_dir() -> Path:
+    """Where records go when the usual directory cannot be written, as on a read-only root.
+
+    $TMPDIR, or /tmp. Not tempfile.gettempdir(): that tries other folders when one cannot
+    be written, the current directory last, and a record must not land in a project.
+    """
+    return Path(os.environ.get("TMPDIR") or "/tmp") / f"whykilled-{os.getuid()}"
+
+
+def private_dir(path: Path) -> Path:
+    """Create `path` for this user alone, or check that it already is. Raise OSError if not."""
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(path, 0o700)
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise PermissionError(f"{path} is not a directory that only this user can use")
+    return path
+
+
+def new_run_dir(base: Path, now: float | None = None) -> Path:
+    now = time.time() if now is None else now
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now))
+    name = f"{stamp}-{int(now * 1000) % 1000:03d}-{os.getpid()}"
+    runs = base / RUNS
+    runs.mkdir(parents=True, exist_ok=True)
+    path = runs / name
+    suffix = 0
+    while True:
+        try:
+            path.mkdir(mode=0o700)
+            return path
+        except FileExistsError:
+            suffix += 1
+            path = runs / f"{name}-{suffix}"
+
+
+def _whykilled_meta(path: Path) -> dict | None:
+    """The meta.json of a record that whykilled wrote, or None for any other directory."""
+    meta = _read_json(path / "meta.json")
+    if meta is None or not isinstance(meta.get("format"), int) or "whykilled" not in meta:
+        return None
+    return meta
+
+
+def is_record_dir(path: Path) -> bool:
+    """True for a directory with a meta.json that whykilled wrote, whatever its name."""
+    try:
+        if not path.is_dir():
+            return False
+    except OSError:
+        return False
+    return _whykilled_meta(path) is not None
+
+
+def is_run_dir(path: Path) -> bool:
+    """True for a directory that whykilled made: a run id for a name and its own meta.json."""
+    if not RUN_ID.fullmatch(path.name):
+        return False
+    try:
+        if path.is_symlink() or not path.is_dir():
+            return False
+    except OSError:
+        return False
+    meta = _whykilled_meta(path)
+    return meta is not None and meta.get("id") == path.name
+
+
+def _runs_in(base: Path) -> list[Path]:
+    try:
+        entries = list((base / RUNS).iterdir())
+    except OSError:
+        return []
+    return [p for p in entries if is_run_dir(p)]
+
+
+def record_bases(base: Path) -> list[Path]:
+    """`base`, and the fallback directory when it exists and belongs to this user."""
+    bases = [base]
+    try:
+        fallback = fallback_dir()
+        st = os.lstat(fallback)
+    except OSError:
+        return bases
+    mine = stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077
+    if mine and fallback.resolve() != base.resolve():
+        bases.append(fallback)
+    return bases
+
+
+def list_runs(base: Path) -> list[Path]:
+    """Run directories under `base` and the fallback directory, oldest first.
+
+    Only directories that whykilled made are listed, so a folder that something else keeps
+    next to them is never read, and never pruned.
+    """
+    runs = [p for root in record_bases(base) for p in _runs_in(root)]
+    return sorted(runs, key=lambda p: p.name)
+
+
+def find_run(base: Path, ref: str | None) -> Path | None:
+    """Resolve a run reference: nothing (latest), a path, a run id or a unique prefix.
+
+    A path must lead to a record that whykilled wrote (see `is_record_dir`).
+    """
+    if ref:
+        as_path = Path(ref).expanduser()
+        if as_path.is_dir():
+            return as_path if is_record_dir(as_path) else None
+        matches = [p for p in list_runs(base) if p.name.startswith(ref)]
+        return matches[-1] if matches else None
+    runs = list_runs(base)
+    return runs[-1] if runs else None
+
+
+def pid_alive(pid: int) -> bool:
+    """Is there a live process with this pid? A zombie is not one: in a container without
+    an init process, nothing reaps an orphan, and it stays a zombie for good."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass  # it exists, and belongs to another user
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            stat = fh.read()
+    except OSError:
+        return True  # no /proc here, as on macOS
+    state = stat.rsplit(b")", 1)[-1].split()[:1]
+    return state not in ([b"Z"], [b"X"])
+
+
+def prune_runs(base: Path, keep: int) -> int:
+    """Delete the oldest runs under `base` beyond `keep`. Runs still being written are kept.
+
+    Only directories that whykilled made are counted and deleted (see `is_run_dir`).
+    """
+    removed = 0
+    runs = sorted(_runs_in(base), key=lambda p: p.name)
+    for path in runs[: max(0, len(runs) - keep)]:
+        meta = _read_json(path / "meta.json") or {}
+        pid = meta.get("supervisor_pid")
+        if (
+            isinstance(pid, int)
+            and meta.get("host") == socket.gethostname()
+            and pid_alive(pid)
+            and not _ended(path)
+        ):
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+        removed += 1
+    return removed
+
+
+def _ended(path: Path) -> bool:
+    """Has the run written its end entry? False when that cannot be read: keep the run."""
+    try:
+        return any(ev.get("k") == "end" for ev in _read_jsonl(path / "events.jsonl"))
+    except OSError:
+        return False
+
+
+def _read_bytes(path: Path, limit: int = -1) -> bytes | None:
+    """A file's bytes, or None when it does not exist. Any other error is raised: a file
+    that is there but cannot be read must not pass for an empty one."""
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(limit)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def _load_meta(path: Path) -> dict | None:
+    data = _read_bytes(path)
+    if data is None:
+        return None
+    try:
+        meta = json.loads(data)
+    except (ValueError, RecursionError):
+        return None
+    return meta if isinstance(meta, dict) else None
+
+
+def _read_json(path: Path) -> dict | None:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _dumps(obj: object) -> bytes:
+    return (json.dumps(obj, separators=(",", ":")) + "\n").encode("ascii")
+
+
+class _Appender:
+    """One JSON object per line, each written with a single write() call."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+
+    def line(self, obj: object) -> int:
+        data = _dumps(obj)
+        os.write(self.fd, data)
+        return len(data)
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(self.fd)
+            self.fd = -1
+
+
+class SampleLog:
+    """Append-only samples with a size bound.
+
+    When more than `max_rows` samples exist, every second sample of the older half is
+    dropped and the file is rewritten. The newest half always stays at full
+    resolution, the history back to the first sample stays at a coarser one.
+    """
+
+    def __init__(self, path: Path, max_rows: int = 2400) -> None:
+        self.path = path
+        self.max_rows = max(8, max_rows)
+        self.rows: list[bytes] = []
+        self.out = _Appender(path)
+
+    def append(self, sample: dict) -> None:
+        data = _dumps(sample)
+        self.rows.append(data)
+        os.write(self.out.fd, data)
+        if len(self.rows) > self.max_rows:
+            self._compact()
+
+    def _compact(self) -> None:
+        half = len(self.rows) // 2
+        self.rows = self.rows[:half][::2] + self.rows[half:]
+        tmp = self.path.with_suffix(".tmp")
+        with open(tmp, "wb") as fh:
+            fh.writelines(self.rows)
+        os.replace(tmp, self.path)
+        self.out.close()
+        self.out = _Appender(self.path)
+
+    def close(self) -> None:
+        self.out.close()
+
+
+class OutputRing:
+    """The most recent output of the job, in two files that are overwritten in turn."""
+
+    PIECE = 8192  # characters of output per stored line
+
+    def __init__(self, run_dir: Path, seg_bytes: int = 65536) -> None:
+        self.run_dir = run_dir
+        self.seg_bytes = seg_bytes
+        self.seq = 0
+        self.fd = -1
+        self.nbytes = 0
+        self._open()
+
+    def _open(self) -> None:
+        path = self.run_dir / f"output.{self.seq & 1}.jsonl"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND, 0o600)
+        if self.fd >= 0:
+            os.close(self.fd)
+        self.fd = fd
+        head = _dumps({"seq": self.seq})
+        os.write(fd, head)
+        self.nbytes = len(head)
+        self.seq += 1
+
+    def write(self, stream: str, text: str, t: float) -> None:
+        # A large read is stored in pieces, so that a segment ends close to its size limit
+        # however far behind the supervisor was when it read.
+        for start in range(0, len(text), self.PIECE):
+            data = _dumps({"t": round(t, 3), "s": stream, "d": text[start : start + self.PIECE]})
+            os.write(self.fd, data)
+            self.nbytes += len(data)
+            if self.nbytes > self.seg_bytes:
+                self._open()
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(self.fd)
+            self.fd = -1
+
+
+class RunWriter:
+    """Everything the supervisor writes. A failed write is counted and never raised."""
+
+    def __init__(self, path: Path, max_samples: int = 2400, output_bytes: int = 65536) -> None:
+        self.path = path
+        self.failed = 0
+        self.events = _Appender(path / "events.jsonl")
+        self.samples = SampleLog(path / "samples.jsonl", max_samples)
+        self.output = OutputRing(path, output_bytes)
+        self._decoders: dict[str, codecs.IncrementalDecoder] = {}
+
+    def write_meta(self, meta: dict, strict: bool = False) -> None:
+        """Write meta.json in one step. With `strict`, a failure is raised, not counted."""
+        try:
+            tmp = self.path / "meta.json.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(meta, fh, indent=1)
+                fh.write("\n")
+            os.replace(tmp, self.path / "meta.json")
+        except OSError:
+            if strict:
+                raise
+            self.failed += 1
+
+    def event(self, kind: str, t: float | None = None, **fields: object) -> None:
+        row = {"t": round(time.time() if t is None else t, 3), "k": kind}
+        row.update(fields)
+        try:
+            self.events.line(row)
+        except (OSError, ValueError, TypeError):
+            self.failed += 1
+
+    def sample(self, sample: dict) -> None:
+        try:
+            self.samples.append(sample)
+        except (OSError, ValueError, TypeError):
+            self.failed += 1
+
+    def out(self, stream: str, data: bytes, t: float) -> None:
+        decoder = self._decoders.get(stream)
+        if decoder is None:
+            decoder = self._decoders[stream] = codecs.getincrementaldecoder("utf-8")("replace")
+        text = decoder.decode(data)
+        if not text:
+            return
+        try:
+            self.output.write(stream, text, t)
+        except OSError:
+            self.failed += 1
+
+    def close(self) -> None:
+        self.events.close()
+        self.samples.close()
+        self.output.close()
+
+
+# ----------------------------------------------------------------------------- reading
+
+
+@dataclass
+class Frame:
+    file: str
+    line: int
+    func: str
+
+
+@dataclass
+class StackSample:
+    t: float
+    threads: dict[int, list[Frame]]  # innermost frame first, main thread first
+    cut: frozenset[int] = frozenset()  # threads whose outer frames were cut off
+    lag: float = 0.0  # seconds this sample was taken later than it was due
+
+
+@dataclass
+class PyRecord:
+    pid: int
+    ppid: int | None = None
+    argv: list[str] = field(default_factory=list)
+    exe: str | None = None
+    py: str | None = None
+    started: float | None = None
+    interval: float | None = None
+    forked_from: int | None = None
+    samples: list[StackSample] = field(default_factory=list)
+    names: dict[int, str] = field(default_factory=dict)
+    exit_t: float | None = None
+
+    @property
+    def last(self) -> StackSample | None:
+        return self.samples[-1] if self.samples else None
+
+
+@dataclass
+class OutLine:
+    t: float
+    stream: str
+    text: str
+
+
+@dataclass
+class Record:
+    path: Path
+    meta: dict = field(default_factory=dict)
+    events: list[dict] = field(default_factory=list)
+    samples: list[dict] = field(default_factory=list)
+    output: dict[str, list[OutLine]] = field(default_factory=dict)
+    py: dict[int, PyRecord] = field(default_factory=dict)
+    faults: dict[int, str] = field(default_factory=dict)
+
+    def first(self, kind: str) -> dict | None:
+        for ev in self.events:
+            if ev.get("k") == kind:
+                return ev
+        return None
+
+    def all(self, kind: str) -> list[dict]:
+        return [ev for ev in self.events if ev.get("k") == kind]
+
+    @property
+    def started(self) -> float | None:
+        t = self.meta.get("started")
+        if isinstance(t, (int, float)):
+            return float(t)
+        return self.events[0]["t"] if self.events else None
+
+    @property
+    def child_pid(self) -> int | None:
+        ev = self.first("spawn")
+        return ev.get("pid") if ev else None
+
+    @property
+    def exit(self) -> dict | None:
+        return self.first("exit")
+
+    @property
+    def final(self) -> dict | None:
+        return self.first("final")
+
+    def last_activity(self) -> float | None:
+        """Latest timestamp found anywhere in the record."""
+        times = [ev["t"] for ev in self.events[-1:] if "t" in ev]
+        times += [s["t"] for s in self.samples[-1:] if "t" in s]
+        for lines in self.output.values():
+            times += [line.t for line in lines[-1:]]
+        for rec in self.py.values():
+            if rec.samples:
+                times.append(rec.samples[-1].t)
+            if rec.exit_t is not None:
+                times.append(rec.exit_t)
+        return max(times) if times else None
+
+    def supervisor_last(self) -> float | None:
+        """Latest time at which whykilled itself wrote: an event, a sample or copied output."""
+        times = [ev["t"] for ev in self.events[-1:]]
+        times += [s["t"] for s in self.samples[-1:]]
+        for lines in self.output.values():
+            times += [line.t for line in lines[-1:] if line.t]
+        return max(times) if times else None
+
+    def python_last(self) -> tuple[float, int] | None:
+        """Latest stack sample or exit mark of a Python process of the job: (time, pid)."""
+        best: tuple[float, int] | None = None
+        for pid, rec in self.py.items():
+            for t in (rec.samples[-1].t if rec.samples else None, rec.exit_t):
+                if t is not None and (best is None or t > best[0]):
+                    best = (t, pid)
+        return best
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    rows: list[dict] = []
+    data = _read_bytes(path)
+    if data is None:
+        return rows
+    for raw in data.split(b"\n"):
+        if not raw:
+            continue
+        try:
+            row = json.loads(raw)
+        except (ValueError, RecursionError):
+            continue  # a line that was cut short by a kill, or one that is not ours
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows
+
+
+# ------------------------------------------------------------------- checking what was read
+
+_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])")
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_SPACING = re.compile(r"[\t\n\r]")
+_EVERY_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def clean_line(text: str) -> str:
+    """What a terminal would have left on screen for this line, without escape codes."""
+    text = _ANSI.sub("", text.rstrip("\r"))
+    if "\r" in text:
+        parts = [p for p in text.split("\r") if p.strip()]
+        text = parts[-1] if parts else ""
+    return _CONTROL.sub("", text)
+
+
+def clean_text(text: str) -> str:
+    """A name or a path from the record as one line that is safe to print."""
+    return _EVERY_CONTROL.sub("", _SPACING.sub(" ", _ANSI.sub("", text)))
+
+
+def _number(value: object) -> float | int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _time(value: object) -> float | None:
+    """A wall-clock time: a number of seconds between 1970 and the year 5000."""
+    number = _number(value)
+    return float(number) if number is not None and 0 <= number < 1e11 else None
+
+
+def _text(value: object) -> str | None:
+    return clean_text(value) if isinstance(value, str) else None
+
+
+def _numbers(value: object, strings: tuple[str, ...] = ("dir", "path", "source")) -> dict | None:
+    """A reading such as a cgroup's or the host's: numbers only, and its event counters."""
+    if not isinstance(value, dict):
+        return None
+    out: dict = {}
+    for key, item in value.items():
+        if not isinstance(key, str):
+            continue
+        if key == "ev":
+            counters = _numbers(item, ())
+            if counters is not None:
+                out[key] = counters
+        elif key in strings:
+            if isinstance(item, str):
+                out[key] = clean_text(item)
+        elif item is None or _number(item) is not None:
+            out[key] = item
+    return out
+
+
+def _rows(value: object) -> list[list] | None:
+    """A small table such as the largest processes or the GPUs: rows of numbers and names."""
+    if not isinstance(value, list):
+        return None
+    rows = []
+    for row in value:
+        if isinstance(row, list):
+            rows.append([clean_text(c) if isinstance(c, str) else _number(c) for c in row])
+    return rows
+
+
+def _static(value: object) -> dict | None:
+    out = _numbers(value)
+    if out is None:
+        return None
+    parents = value.get("parents") if isinstance(value, dict) else None
+    if isinstance(parents, list):
+        out["parents"] = [p for p in (_numbers(row) for row in parents) if p is not None]
+    return out
+
+
+_READINGS = {"cg": _numbers, "host": _numbers, "static": _static}
+_EVENT_FIELDS = {
+    "pid": _int,
+    "pgid": _int,
+    "signal": _int,
+    "code": _int,
+    "sig": _int,
+    "core": lambda v: v if isinstance(v, bool) else None,
+    "forwarded": lambda v: v if isinstance(v, bool) else None,
+    "tty": lambda v: v if isinstance(v, bool) else None,
+    "running": lambda v: v if isinstance(v, bool) else None,
+    "name": _text,
+    "text": _text,
+    "line": _text,
+    "error": _text,
+    **_READINGS,
+}
+
+
+def _event(row: dict) -> dict | None:
+    t, kind = _time(row.get("t")), row.get("k")
+    if t is None or not isinstance(kind, str):
+        return None
+    out: dict = {"t": t, "k": clean_text(kind)}
+    for key, check in _EVENT_FIELDS.items():
+        if key in row:
+            value = None if row[key] is None else check(row[key])
+            if value is not None or row[key] is None:
+                out[key] = value  # an explicit null stays, a value of the wrong type goes
+    return out
+
+
+def _sample(row: dict) -> dict | None:
+    t = _time(row.get("t"))
+    if t is None:
+        return None
+    out: dict = {"t": t}
+    for key in ("mem", "rss", "n", "child"):
+        value = _int(row.get(key))
+        if value is not None:
+            out[key] = value
+    for key, check in (("cg", _numbers), ("host", _numbers), ("top", _rows), ("gpu", _rows)):
+        value = check(row.get(key))
+        if value is not None:
+            out[key] = value
+    return out
+
+
+def _meta(raw: dict | None) -> dict:
+    if not raw:
+        return {}
+    out: dict = {}
+    argv = raw.get("argv")
+    if isinstance(argv, list):
+        out["argv"] = [a for a in argv if isinstance(a, str)]  # shown through fmt_command
+    for key in ("id", "cwd", "host", "platform", "kernel", "machine", "python", "whykilled"):
+        if isinstance(raw.get(key), str):
+            out[key] = clean_text(raw[key])
+    for key in ("mem_kind", "kernel_log", "gpu_tool", "job_group"):
+        if isinstance(raw.get(key), str):
+            out[key] = clean_text(raw[key])
+    for key in ("format", "supervisor_pid"):
+        if _int(raw.get(key)) is not None:
+            out[key] = raw[key]
+    started = _time(raw.get("started"))
+    if started is not None:
+        out["started"] = started
+    for key in ("interval", "stack_interval"):
+        number = _number(raw.get(key))
+        if number is not None and number >= 0:
+            out[key] = number
+    for key in ("pid1", "line_buffer", "faulthandler", "pdeathsig", "no_gpu"):
+        if isinstance(raw.get(key), bool):
+            out[key] = raw[key]
+    capture = raw.get("capture")
+    if isinstance(capture, dict):
+        out["capture"] = {
+            clean_text(k): clean_text(v)
+            for k, v in capture.items()
+            if isinstance(k, str) and isinstance(v, str)
+        }
+    cgroup = raw.get("cgroup")
+    if isinstance(cgroup, dict):
+        cg = _numbers(cgroup) or {}
+        if isinstance(cgroup.get("own"), bool):
+            cg["own"] = cgroup["own"]
+        out["cgroup"] = cg
+    return out
+
+
+# ----------------------------------------------------------------------------- reading
+
+
+def _read_output(run_dir: Path) -> dict[str, list[OutLine]]:
+    segments = []
+    for idx in (0, 1):
+        rows = _read_jsonl(run_dir / f"output.{idx}.jsonl")
+        if rows and _int(rows[0].get("seq")) is not None:
+            segments.append((rows[0]["seq"], rows[1:]))
+    segments.sort(key=lambda item: item[0])
+    rotated = bool(segments) and segments[0][0] > 0
+    buffers: dict[str, str] = {}
+    stamps: dict[str, float] = {}
+    lines: dict[str, list[OutLine]] = {}
+    skipped: set[str] = set()
+    for _seq, rows in segments:
+        for row in rows:
+            stream, text, t = row.get("s"), row.get("d"), _time(row.get("t"))
+            if stream not in ("o", "e", "t") or not isinstance(text, str):
+                continue
+            t = 0.0 if t is None else t
+            buf = buffers.get(stream, "") + text
+            while "\n" in buf:
+                line, buf = buf.split("\n", 1)
+                if rotated and stream not in skipped:
+                    skipped.add(stream)  # its beginning was in a file that was overwritten
+                    continue
+                lines.setdefault(stream, []).append(OutLine(t, stream, clean_line(line)))
+            buffers[stream] = buf
+            stamps[stream] = t
+    for stream, buf in buffers.items():
+        rest = clean_line(buf)  # an unfinished last line: a prompt, or output cut by the kill
+        if rest:
+            lines.setdefault(stream, []).append(OutLine(stamps.get(stream, 0.0), stream, rest))
+    return lines
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(text)
+    return value
+
+
+def _parse_py_segment(
+    path: Path,
+) -> tuple[dict | None, list[StackSample], dict[int, str], float | None]:
+    data = _read_bytes(path)
+    if data is None:
+        return None, [], {}, None
+    lines = data.decode("ascii", "replace").split("\n")
+    lines.pop()  # empty after a complete last line, a torn line otherwise
+    header: dict | None = None
+    codes: dict[str, tuple[str, str]] = {}
+    names: dict[int, str] = {}
+    samples: list[StackSample] = []
+    exit_t: float | None = None
+    last: StackSample | None = None
+    lag = 0.0
+    for line in lines:
+        tag, rest = line[:2], line[2:]
+        try:
+            if tag == "L ":
+                lag = max(0.0, _finite_float(rest))
+            elif tag == "S ":
+                stamp, _, body = rest.partition(" ")
+                threads: dict[int, list[Frame]] = {}
+                cut: set[int] = set()
+                for part in body.split(" "):
+                    if not part:
+                        continue
+                    tid_text, _, segs = part.partition("=")
+                    tid = int(tid_text)
+                    frames: list[Frame] = []
+                    for seg in segs.split(","):
+                        if seg == "+":
+                            cut.add(tid)
+                            continue
+                        if not seg:
+                            continue
+                        cid, _, lineno = seg.partition(":")
+                        file, func = codes.get(cid, ("?", "?"))
+                        frames.append(Frame(file, int(lineno), func))
+                    threads[tid] = frames
+                last = StackSample(_finite_float(stamp), threads, frozenset(cut), lag)
+                samples.append(last)
+                lag = 0.0
+            elif tag == "= ":
+                if last is not None:
+                    last = StackSample(_finite_float(rest), last.threads, last.cut, lag)
+                    samples.append(last)
+                lag = 0.0
+            elif tag == "C ":
+                cid, file, func, _first = json.loads(rest)
+                if isinstance(file, str) and isinstance(func, str):
+                    codes[str(cid)] = (clean_text(file), clean_text(func))
+            elif tag == "T ":
+                tid, name = json.loads(rest)
+                if isinstance(name, str):
+                    names[int(tid)] = clean_text(name)
+            elif tag == "H ":
+                parsed = json.loads(rest)
+                if isinstance(parsed, dict):
+                    header = parsed
+            elif tag == "X ":
+                exit_t = _finite_float(rest)
+        except (ValueError, TypeError, RecursionError):
+            continue
+    return header, samples, names, exit_t
+
+
+def _read_py(run_dir: Path) -> dict[int, PyRecord]:
+    records: dict[int, PyRecord] = {}
+    pids: set[int] = set()
+    try:
+        names = os.listdir(run_dir)
+    except FileNotFoundError:
+        return records
+    for name in names:
+        match = re.fullmatch(r"py-(\d+)\.[01]", name)
+        if match:
+            pids.add(int(match.group(1)))
+    for pid in sorted(pids):
+        parts = []
+        for idx in (0, 1):
+            header, samples, thread_names, exit_t = _parse_py_segment(run_dir / f"py-{pid}.{idx}")
+            if header is not None:
+                seq = _int(header.get("seq"))
+                parts.append((idx if seq is None else seq, header, samples, thread_names, exit_t))
+        if not parts:
+            continue
+        parts.sort(key=lambda item: item[0])
+        newest = parts[-1][1]
+        argv = newest.get("argv")
+        starts = [t for t in (_time(p[1].get("t")) for p in parts) if t is not None]
+        interval = _number(newest.get("interval"))
+        rec = PyRecord(
+            pid=pid,
+            ppid=_int(newest.get("ppid")),
+            argv=[a for a in argv if isinstance(a, str)] if isinstance(argv, list) else [],
+            exe=_text(newest.get("exe")),
+            py=_text(newest.get("py")),
+            started=min(starts) if starts else None,
+            interval=interval if interval is not None and interval > 0 else None,
+            forked_from=_int(newest.get("forked_from")),
+        )
+        for _seq, _header, samples, thread_names, exit_t in parts:
+            rec.samples.extend(samples)
+            rec.names.update(thread_names)
+            if exit_t is not None:
+                rec.exit_t = exit_t
+        records[pid] = rec
+    return records
+
+
+def _read_faults(run_dir: Path) -> dict[int, str]:
+    faults: dict[int, str] = {}
+    try:
+        names = os.listdir(run_dir)
+    except FileNotFoundError:
+        return faults
+    for name in names:
+        match = re.fullmatch(r"fault-(\d+)\.txt", name)
+        if not match:
+            continue
+        data = _read_bytes(run_dir / name, 64 * 1024)
+        if data is None:
+            continue
+        text = data.decode("utf-8", "replace")
+        text = "\n".join(clean_text(line) for line in text.splitlines()).strip()
+        if text:
+            faults[int(match.group(1))] = text
+    return faults
+
+
+def load_record(path: Path) -> Record:
+    path = Path(path)
+    events = [ev for ev in map(_event, _read_jsonl(path / "events.jsonl")) if ev is not None]
+    samples = [s for s in map(_sample, _read_jsonl(path / "samples.jsonl")) if s is not None]
+    return Record(
+        path=path,
+        meta=_meta(_load_meta(path / "meta.json")),
+        events=events,
+        samples=samples,
+        output=_read_output(path),
+        py=_read_py(path),
+        faults=_read_faults(path),
+    )

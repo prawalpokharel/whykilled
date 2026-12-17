@@ -1,0 +1,291 @@
+"""The text and JSON reports, rendered from synthetic records."""
+
+from __future__ import annotations
+
+import os
+
+from conftest import GIB, MIB, RecordBuilder, cg, host
+from whykilled.classify import classify
+from whykilled.record import Frame, PyRecord, StackSample
+from whykilled.report import one_line, pick_python, render, to_json
+
+START = RecordBuilder.START
+ROOMY = host(8 * GIB)
+
+
+def stack(*funcs: str, file: str = "/app/train.py") -> list[Frame]:
+    """Frames named innermost first, the way a sample stores them."""
+    return [Frame(file, 10 + i, func) for i, func in enumerate(funcs)]
+
+
+def python(pid: int, samples: list[StackSample], **more) -> PyRecord:
+    names = {tid: name for tid, name in ((1, "MainThread"), (2, "loader"), (3, "writer"))}
+    return PyRecord(pid=pid, started=START, interval=0.1, samples=samples, names=names, **more)
+
+
+def killed(b: RecordBuilder | None = None) -> RecordBuilder:
+    """A run that an outside SIGKILL ended after ten seconds, with calm counters."""
+    b = b or RecordBuilder()
+    b.baseline(cg=cg(20 * MIB), host=ROOMY)
+    for i in range(1, 21):
+        b.sample(i * 0.5, mem=70 * MIB, cg=cg(80 * MIB), host=ROOMY)
+    return b.exit(10.2, signal=9).final(cg=cg(30 * MIB), host=ROOMY)
+
+
+def text_of(b: RecordBuilder, **options) -> str:
+    rec = b.build()
+    return render(rec, classify(rec), **options)
+
+
+def flat(text: str) -> str:
+    """The report with its line wrapping undone."""
+    return " ".join(text.split())
+
+
+def test_sections_come_in_a_fixed_order():
+    b = killed()
+    b.py[100] = python(100, [StackSample(START + 10.1, {1: stack("step", "train", "<module>")})])
+    b.out(9.9, "epoch 3 step 120", "o").out(10.0, "warning: slow batch", "e")
+    text = text_of(b)
+    order = [
+        "whykilled: `python train.py` was killed by SIGKILL after 10.2 s (exit status 137)",
+        "Likely cause: SIGKILL sent from outside, with no memory pressure  [confidence: high]",
+        "Evidence",
+        "Last Python stack (most recent call last)",
+        "Last stderr (last line 0.20 s before the end)",
+        "Last stdout (last line 0.30 s before the end)",
+        "Not observable",
+        "Check next",
+        "Record: /nonexistent/run",
+    ]
+    positions = [text.index(item) for item in order]
+    assert positions == sorted(positions)
+    assert "  | epoch 3 step 120" in text and "  | warning: slow batch" in text
+    assert text.endswith("Record: /nonexistent/run\n")
+
+
+def test_the_stack_is_printed_outermost_frame_first_like_a_traceback():
+    b = killed()
+    b.py[100] = python(100, [StackSample(START + 10.1, {1: stack("step", "train", "<module>")})])
+    lines = text_of(b).splitlines()
+    at = lines.index("Last Python stack (most recent call last)")
+    assert lines[at + 1] == "  pid 100, thread MainThread, sampled 0.10 s before the end"
+    assert lines[at + 2 : at + 5] == [
+        '    File "/app/train.py", line 12, in <module>',
+        '    File "/app/train.py", line 11, in train',
+        '    File "/app/train.py", line 10, in step',
+    ]
+
+
+def test_source_lines_are_shown_only_for_files_unchanged_since_the_run_began(tmp_path):
+    source = tmp_path / "job.py"
+    source.write_text("import time\n\ntime.sleep(60)\n")
+    b = killed()
+    b.py[100] = python(100, [StackSample(START + 10.1, {1: [Frame(str(source), 3, "<module>")]})])
+    os.utime(source, (START - 100, START - 100))
+    assert "      time.sleep(60)" in text_of(b)
+    os.utime(source, (START + 5, START + 5))  # edited while the job ran
+    assert "time.sleep(60)" not in text_of(b)
+
+
+def test_other_threads_and_processes_are_counted_and_printed_with_all():
+    b = killed()
+    threads = {1: stack("step", "<module>"), 2: stack("get", "run"), 3: stack("flush", "run")}
+    b.py[100] = python(100, [StackSample(START + 10.1, threads)])
+    b.py[205] = python(
+        205,
+        [StackSample(START + 10.0, {1: stack("decode", "<module>", file="/app/worker.py")})],
+        argv=["/usr/bin/python3", "/app/worker.py", "--shard", "3"],
+    )
+    brief = text_of(b)
+    assert "    + 2 more threads (loader, writer); --all prints them" in brief
+    assert "  + 1 more Python processes left a stack record (pids 205); --all prints them" in brief
+    assert "in get" not in brief and "worker.py" not in brief
+    full = text_of(b, all_stacks=True)
+    assert "  pid 100, thread loader, sampled 0.10 s before the end" in full
+    assert "  pid 205 `python3 /app/worker.py --shard 3`, thread MainThread, sampled" in full
+    assert 'File "/app/worker.py", line 10, in decode' in full
+
+
+def test_deep_stacks_and_cut_stacks_say_what_is_left_out():
+    deep = stack(*[f"f{i}" for i in range(30)])
+    b = killed()
+    b.py[100] = python(100, [StackSample(START + 10.1, {1: deep})])
+    text = text_of(b)
+    assert "    ... 18 outer frames not shown" in text
+    assert "in f0" in text and "in f11" in text and "in f12" not in text
+    b.py[100] = python(100, [StackSample(START + 10.1, {1: deep[:5]}, cut=frozenset({1}))])
+    assert "    ... outer frames not shown" in text_of(b)
+
+
+def test_an_old_last_sample_is_explained():
+    b = killed()
+    b.py[100] = python(100, [StackSample(START + 4.0, {1: stack("solve", "<module>")})])
+    text = flat(text_of(b))
+    assert "sampled 6.20 s before the end" in text
+    assert "note: no sample was taken in the last 6.20 s." in text
+    assert "inside one native call" in text
+    # A process that had already exited by itself needs no such note.
+    b.py[100].exit_t = START + 4.05
+    assert "note:" not in text_of(b)
+
+
+def test_a_late_sample_is_explained():
+    late = StackSample(START + 10.1, {1: stack("solve", "<module>")}, lag=3.5)
+    b = killed()
+    b.py[100] = python(100, [late])
+    text = flat(text_of(b))
+    assert "note: this sample was taken 3.50 s late" in text
+    assert "where the program was when the lock came free" in text
+    assert to_json(b.build(), classify(b.build()))["stack"]["late_by"] == 3.5
+
+
+def test_a_process_that_ended_before_its_first_sample():
+    b = killed()
+    b.py[100] = python(100, [])
+    assert "  pid 100: it ended before the first sample (one every 0.1 s)" in text_of(b)
+    assert to_json(b.build(), classify(b.build()))["stack"] is None
+
+
+def test_no_python_process_in_the_record():
+    text = text_of(killed())
+    assert "Last Python stack\n  none: no Python process loaded the hook." in text
+    assert "interpreters started with -I, -E or -S" in flat(text)
+    off = text_of(killed(RecordBuilder(stack_interval=0)))
+    assert "  none: stack sampling was off for this run" in off
+
+
+def test_the_stack_of_the_command_leads_and_a_wrapper_falls_back_to_its_first_python():
+    b = killed()
+    b.py[300] = python(300, [StackSample(START + 9.0, {1: stack("late", "<module>")})])
+    b.py[200] = python(200, [StackSample(START + 9.0, {1: stack("early", "<module>")})])
+    b.py[300].started = START + 2.0
+    b.py[200].started = START + 1.0
+    assert pick_python(b.build()).pid == 200  # the command (pid 100) is not Python
+    b.py[100] = python(100, [])
+    assert pick_python(b.build()).pid == 100
+
+
+def test_output_sections():
+    b = killed()
+    for i in range(40):
+        b.out(1.0 + i * 0.1, f"line {i}", "t")
+    b.out(9.0, "x" * 500, "t")
+    text = text_of(b, lines=5)
+    assert "Last output (last line 1.20 s before the end)" in text
+    assert "  | line 36" in text and "  | line 35" not in text
+    assert "  | " + "x" * 197 + "..." in text
+    assert "Last output\n  the command wrote nothing" in text_of(killed())
+    silent = killed(RecordBuilder(capture={"stdout": "inherit", "stderr": "inherit"}))
+    assert "Last output\n  not recorded: the run used --no-capture" in text_of(silent)
+    assert "Last output" not in text_of(killed(), output=False)
+    footer = text_of(killed(), output=False, footer=True)
+    assert footer.endswith("prints this report again; add `--lines N` for more output.\n")
+
+
+def test_lines_zero_keeps_the_section_titles_and_prints_no_lines():
+    b = killed()
+    b.out(9.0, "last words", "t")
+    text = text_of(b, lines=0)
+    assert "Last output (last line 1.20 s before the end)" in text
+    assert "last words" not in text
+    rec = b.build()
+    assert to_json(rec, classify(rec), lines=0)["output"] == {"output": []}
+    assert to_json(rec, classify(rec), lines=1)["output"] == {"output": ["last words"]}
+
+
+def test_control_characters_in_the_command_are_shown_escaped():
+    b = killed(RecordBuilder(argv=("python", "-c", "print(1)\nprint(2)", "\x1b[2J")))
+    first = text_of(b).splitlines()[0]
+    assert first.startswith("whykilled: `python -c ")
+    assert "\\n" in first and "\\x1b[2J" in first
+    assert not any(ord(c) < 32 or 127 <= ord(c) < 160 for c in first)
+
+
+def test_a_job_that_outlived_whykilled_is_an_outcome_and_not_a_cause():
+    calm = {"total": 16 * GIB, "pressure": 1, "free_pct": 61}
+    b = RecordBuilder(platform="darwin").baseline(host=calm)
+    for i in range(1, 11):
+        b.sample(i * 0.5, mem=40 * MIB, host=calm)
+    later = [StackSample(START + t, {1: stack("train")}) for t in (1.0, 12.0, 20.0)]
+    b.py[b.child_pid] = python(b.child_pid, later)
+    text = text_of(b)
+    assert "\nOutcome: whykilled was stopped, but the job ran on  [confidence: high]" in text
+
+
+def test_the_cause_line_says_likely_only_for_kills():
+    drained = host(300 * MIB, swap_total=2 * GIB, swap_free=20 * MIB)
+    b = RecordBuilder().baseline(cg=cg(20 * MIB, None), host=ROOMY)
+    b.sample(9.9, mem=11 * GIB, cg=cg(11 * GIB, None), host=drained)
+    b.exit(10.2, signal=9).final(cg=cg(30 * MIB, None), host=ROOMY)
+    assert "Likely cause: SIGKILL sent from outside while memory was running out" in text_of(b)
+
+    b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
+    b.exit(3.0, signal=15).final(cg=cg(30 * MIB), host=ROOMY)
+    assert "\nCause: terminated by SIGTERM, a stop request it did not handle" in text_of(b)
+
+    b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
+    b.exit(3.0, signal=11).final(cg=cg(30 * MIB), host=ROOMY)
+    b.faults[100] = "Fatal Python error: Segmentation fault\n\nCurrent thread 0x01 (most recent)"
+    text = text_of(b)
+    assert "\nCause: crash in native code (SIGSEGV)  [confidence: high]" in text
+    assert "Python stack at the crash, written by faulthandler (pid 100)" in text
+    assert "  Fatal Python error: Segmentation fault" in text
+
+    b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
+    b.exit(3.0, code=3).final(cg=cg(30 * MIB), host=ROOMY)
+    text = text_of(b)
+    assert "\nOutcome: exited by itself with an error code\n" in text and "confidence" not in text
+    rec = b.build()
+    assert one_line(rec, classify(rec)) == (
+        "whykilled: `python train.py` exited with code 3 after 3.00 s. Nothing killed it. "
+        "`whykilled why` shows its last stack and output.\n"
+    )
+
+
+def test_a_clean_exit_prints_no_stack_and_no_output():
+    b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
+    b.exit(3.0, code=0).final(cg=cg(30 * MIB), host=ROOMY)
+    b.py[100] = python(100, [StackSample(START + 2.9, {1: stack("<module>")})])
+    b.out(1.0, "done", "o")
+    text = text_of(b)
+    assert "Outcome: exited normally" in text
+    assert "Last Python stack" not in text and "Last stdout" not in text
+
+
+def test_long_evidence_lines_wrap_under_their_bullet():
+    text = text_of(killed())
+    assert all(len(line) <= 100 for line in text.splitlines())
+    wrapped = [line for line in text.splitlines() if line.startswith("    ") and line.strip()]
+    assert wrapped  # continuation lines are indented past the "  - "
+
+
+def test_json_report_has_the_same_content():
+    b = killed()
+    b.py[100] = python(
+        100,
+        [StackSample(START + 10.1, {1: stack("step", "<module>")})],
+        argv=["python", "train.py"],
+    )
+    b.out(9.9, "epoch 3", "o").out(10.0, "warning", "e").out(10.0, "both", "t")
+    rec = b.build()
+    report = to_json(rec, classify(rec), lines=5)
+    assert report["cause"] == "external-sigkill" and report["confidence"] == "high"
+    assert report["title"] == "SIGKILL sent from outside, with no memory pressure"
+    assert report["command"] == ["python", "train.py"] and report["run"] == "run"
+    assert report["facts"]["signal"] == "SIGKILL" and report["facts"]["duration"] == 10.2
+    assert report["stack"] == {
+        "pid": 100,
+        "argv": ["python", "train.py"],
+        "thread": "MainThread",
+        "sampled_at": START + 10.1,
+        "late_by": 0.0,
+        "age": 0.1,
+        "frames": [
+            {"file": "/app/train.py", "line": 11, "func": "<module>"},
+            {"file": "/app/train.py", "line": 10, "func": "step"},
+        ],
+    }
+    assert report["output"] == {"stdout": ["epoch 3"], "stderr": ["warning"], "output": ["both"]}
+    assert report["evidence"] and report["not_observable"] and report["check_next"]
+    assert report["crash_tracebacks"] == {}

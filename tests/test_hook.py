@@ -1,0 +1,489 @@
+"""The in-process hook, exercised in real child interpreters."""
+
+from __future__ import annotations
+
+import ast
+import os
+import select
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from conftest import wait_for
+from whykilled.record import load_record
+from whykilled.supervisor import HOOK_DIR
+
+SPIN = """
+import time
+
+def spin():
+    print("ready", flush=True)
+    while True:
+        sum(range(1000))
+
+def main():
+    spin()
+
+main()
+"""
+
+
+def hook_env(run_dir, **extra):
+    env = dict(os.environ)
+    env["PYTHONPATH"] = HOOK_DIR
+    env["WHYKILLED_RUN_DIR"] = str(run_dir)
+    env["WHYKILLED_STACK_INTERVAL"] = "0.01"
+    env.pop("WHYKILLED_DEBUG", None)
+    env.update(extra)
+    return env
+
+
+def run_script(tmp_path, source, *args, flags=(), timeout=60, **extra):
+    script = tmp_path / "job.py"
+    script.write_text(source)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(exist_ok=True)
+    done = subprocess.run(
+        [sys.executable, *flags, str(script), *args],
+        env=hook_env(run_dir, **extra),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    return done, run_dir
+
+
+def funcs(sample, tid=None):
+    tid = next(iter(sample.threads)) if tid is None else tid
+    return [frame.func for frame in sample.threads[tid]]
+
+
+def test_hook_source_keeps_to_python_37_syntax():
+    source = (Path(HOOK_DIR) / "sitecustomize.py").read_text()
+    ast.parse(source, feature_version=(3, 7))
+
+
+def test_samples_carry_function_file_and_line(tmp_path):
+    source = """
+import time
+
+def inner():
+    deadline = time.time() + 0.6
+    while time.time() < deadline:
+        pass
+
+def outer():
+    inner()
+
+outer()
+"""
+    done, run_dir = run_script(tmp_path, source)
+    assert done.returncode == 0, done.stderr
+    records = load_record(run_dir).py
+    assert len(records) == 1
+    rec = next(iter(records.values()))
+    assert rec.argv[-1].endswith("job.py") and rec.exe == sys.executable
+    assert rec.interval == 0.01 and rec.forked_from is None
+    assert len(rec.samples) >= 5
+    busy = [s for s in rec.samples if funcs(s)[:3] == ["inner", "outer", "<module>"]]
+    assert busy, [funcs(s) for s in rec.samples]
+    frame = busy[0].threads[next(iter(busy[0].threads))][0]
+    assert frame.file == str(tmp_path / "job.py") and frame.line in (6, 7)
+    assert list(rec.names.values()) == ["MainThread"]  # the sampler leaves itself out
+    assert rec.exit_t is not None  # the interpreter reached its normal exit
+    assert done.stdout == "" and done.stderr == ""
+
+
+def test_sigkill_leaves_the_last_stack_on_disk(tmp_path):
+    script = tmp_path / "job.py"
+    script.write_text(SPIN)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    proc = subprocess.Popen(
+        [sys.executable, str(script)], env=hook_env(run_dir), stdout=subprocess.PIPE, text=True
+    )
+    try:
+        assert proc.stdout.readline().strip() == "ready"
+        wait_for(lambda: len(load_record(run_dir).py.get(proc.pid, ()).__dict__["samples"]) > 3)
+    finally:
+        killed_at = time.time()
+        proc.kill()
+        proc.wait()
+    rec = load_record(run_dir).py[proc.pid]
+    assert rec.exit_t is None  # no normal exit was reached
+    last = rec.last
+    assert "spin" in funcs(last)[:2] and funcs(last)[-2:] == ["main", "<module>"]
+    assert killed_at - last.t < 1.0
+
+
+def test_stack_ring_stays_small_however_long_the_job_runs(tmp_path):
+    source = """
+import json, os, time
+
+def dive(n):
+    if n:
+        return dive(n - 1)
+    deadline = time.time() + 0.004
+    while time.time() < deadline:
+        pass
+
+def times_round():
+    # How often the ring of this process has started a new segment so far.
+    best = 0
+    for index in (0, 1):
+        name = "py-%d.%d" % (os.getpid(), index)
+        try:
+            with open(os.path.join(os.environ["WHYKILLED_RUN_DIR"], name)) as fh:
+                best = max(best, json.loads(fh.readline()[2:])["seq"])
+        except (OSError, ValueError, KeyError):
+            pass
+    return best
+
+end = time.time() + 60
+i = 0
+while time.time() < end:
+    i += 1
+    dive(i % 40)
+    if i % 20 == 0 and times_round() >= 4:
+        break
+"""
+    done, run_dir = run_script(
+        tmp_path, source, WHYKILLED_STACK_INTERVAL="0.002", WHYKILLED_STACK_BYTES="4096"
+    )
+    assert done.returncode == 0, done.stderr
+    files = sorted(run_dir.glob("py-*"))
+    assert len(files) == 2
+    assert all(f.stat().st_size < 4096 + 4096 for f in files)  # a segment plus one write
+    seqs = [int(f.read_text().split('"seq": ')[1].split(",")[0]) for f in files]
+    assert max(seqs) >= 3  # the ring went round more than once
+    rec = next(iter(load_record(run_dir).py.values()))
+    assert len(rec.samples) > 10
+    stacks = [funcs(s) for s in rec.samples]
+    tail = stacks[-10:]
+    # Code ids are numbered per segment: every frame still has its name after the ring went
+    # round. The very last samples may show the interpreter shutting down.
+    assert all(names and "?" not in names for names in tail), tail
+    # The deep stacks are in the ring as well. The tail alone can fall inside the last file
+    # read, which lets the sampler in at every interval on a busy machine.
+    assert sum("dive" in names for names in stacks) >= 5, tail
+
+
+def test_an_existing_sitecustomize_still_runs(tmp_path):
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text("import builtins\nbuiltins.THEIRS = __file__\n")
+    source = """
+import builtins, sys, threading
+print(builtins.THEIRS)
+print(sys.modules["sitecustomize"].__file__)
+print(any(p.endswith("_hook") for p in sys.path))
+print(sorted(t.name for t in threading.enumerate()))
+"""
+    done, _ = run_script(tmp_path, source, PYTHONPATH=os.pathsep.join([HOOK_DIR, str(site)]))
+    assert done.returncode == 0, done.stderr
+    theirs, loaded, on_path, threads = done.stdout.splitlines()
+    assert theirs == loaded == str(site / "sitecustomize.py")
+    assert on_path == "False"
+    assert "whykilled-sampler" in threads
+
+
+def test_a_broken_sitecustomize_fails_the_same_way_as_without_the_hook(tmp_path):
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text("import module_that_does_not_exist\n")
+    done, run_dir = run_script(
+        tmp_path, "print('still running')", PYTHONPATH=os.pathsep.join([HOOK_DIR, str(site)])
+    )
+    # Python reports a failing sitecustomize and carries on; the hook must not hide that.
+    assert "module_that_does_not_exist" in done.stderr
+    assert done.stdout.strip() == "still running"
+    assert list(run_dir.glob("py-*"))  # and the sampler started all the same
+
+
+def test_forked_children_get_their_own_record_and_fork_stays_quiet(tmp_path):
+    source = """
+import os, time
+
+def child_work():
+    deadline = time.time() + 0.4
+    while time.time() < deadline:
+        pass
+
+pid = os.fork()
+if pid == 0:
+    child_work()
+    os._exit(0)
+os.waitpid(pid, 0)
+deadline = time.time() + 0.2
+while time.time() < deadline:
+    pass
+print(os.getpid(), pid)
+"""
+    # -W always shows Python 3.12's "fork in a multi-threaded process" warning every time.
+    # (-W error does not help: the interpreter clears that warning when it is an error.)
+    done, run_dir = run_script(tmp_path, source, flags=("-W", "always"))
+    assert done.returncode == 0, done.stderr
+    assert done.stderr == ""
+    parent, child = (int(word) for word in done.stdout.split())
+    records = load_record(run_dir).py
+    assert set(records) == {parent, child}
+    assert records[child].forked_from == parent and records[parent].forked_from is None
+    assert any("child_work" in funcs(s) for s in records[child].samples)
+    after_fork = [s for s in records[parent].samples if s.t > records[child].started]
+    assert after_fork  # the parent's sampler came back after the fork
+
+
+MANY_FORKS = """
+import os, sys, time
+
+deadline = time.time() + 0.3
+while time.time() < deadline:  # long enough for the sampler thread to be running
+    pass
+for _ in range(int(sys.argv[1])):
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0)
+    os.waitpid(pid, 0)
+print("forked")
+"""
+
+
+def test_many_forks_in_a_row_stay_quiet(tmp_path):
+    # Python 3.12 counts threads before the hook's fork handlers have let the sampler's
+    # thread end, and 3.13 counts them after the handler that starts it again. Either way
+    # the job sees a warning that its own code did not cause. Rare on 3.12, so fork often.
+    done, run_dir = run_script(tmp_path, MANY_FORKS, "300", flags=("-W", "always"))
+    assert done.returncode == 0 and done.stdout == "forked\n", done.stderr
+    assert done.stderr == ""
+    assert list(run_dir.glob("py-*"))  # the sampler did run
+
+
+EXIT_DURING_A_SAMPLE = """
+import sys, threading, time
+import _whykilled_hook as hook
+
+sampler = hook._STATE["sampler"]
+inside = threading.Event()
+take = sampler.sample
+
+def slow_sample(lag=0.0):
+    take(lag)
+    inside.set()
+    time.sleep(float(sys.argv[1]))  # still sampling when the program ends
+
+sampler.sample = slow_sample
+assert inside.wait(30)
+thread = sampler.thread
+started = time.monotonic()
+hook._at_exit()  # what atexit runs, last of all the exit handlers
+print(thread.is_alive(), round(time.monotonic() - started, 2))
+"""
+
+
+def test_the_sampler_has_ended_before_the_interpreter_finalizes(tmp_path):
+    # A daemon thread that wakes up while the interpreter finalizes can crash it: Python
+    # 3.12.16 on macOS died with SIGSEGV in take_gil that way after `python -c pass`,
+    # because the exit handler had just woken the sampler. It now waits for the thread.
+    done, run_dir = run_script(tmp_path, EXIT_DURING_A_SAMPLE, "0.2")
+    assert done.returncode == 0, done.stderr
+    alive, _waited = done.stdout.split()
+    assert alive == "False"
+    rec = next(iter(load_record(run_dir).py.values()))
+    assert rec.exit_t is not None
+    assert all(s.t <= rec.exit_t for s in rec.samples)  # the exit is noted after the last one
+
+
+def test_a_stuck_sampler_holds_up_the_exit_for_a_second_at_most(tmp_path):
+    done, run_dir = run_script(tmp_path, EXIT_DURING_A_SAMPLE, "30")
+    assert done.returncode == 0, done.stderr
+    alive, waited = done.stdout.split()
+    assert alive == "True" and 0.9 <= float(waited) < 5.0
+    assert next(iter(load_record(run_dir).py.values())).exit_t is not None
+
+
+def test_an_interrupt_while_the_exit_handler_waits_is_not_shown(tmp_path):
+    source = """
+import _whykilled_hook as hook
+
+def interrupted(timeout=None):
+    raise KeyboardInterrupt  # as if Ctrl-C came while the exit handler waited
+
+hook._STATE["sampler"].thread.join = interrupted
+"""
+    done, run_dir = run_script(tmp_path, source)
+    assert done.returncode == 0 and done.stderr == ""
+    assert next(iter(load_record(run_dir).py.values())).exit_t is not None
+
+
+def test_stdout_is_line_buffered_only_when_asked(tmp_path):
+    script = tmp_path / "job.py"
+    script.write_text("import time\nprint('early')\ntime.sleep(30)\n")
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+
+    def first_output_within(seconds, linebuf):
+        proc = subprocess.Popen(
+            [sys.executable, str(script)],
+            env=hook_env(run_dir, WHYKILLED_LINEBUF=linebuf),
+            stdout=subprocess.PIPE,
+        )
+        try:
+            # Wait until the interpreter is past the print, shown by its first stack sample.
+            wait_for(lambda: load_record(run_dir).py.get(proc.pid, None) is not None)
+            wait_for(lambda: load_record(run_dir).py[proc.pid].samples)
+            ready, _, _ = select.select([proc.stdout], [], [], seconds)
+            return os.read(proc.stdout.fileno(), 100) if ready else b""
+        finally:
+            proc.kill()
+            proc.wait()
+            proc.stdout.close()
+
+    assert first_output_within(10.0, "1") == b"early\n"
+    assert first_output_within(0.5, "0") == b""  # still in the block buffer, as usual
+
+
+def test_without_a_run_directory_the_hook_does_nothing(tmp_path):
+    source = """
+import faulthandler, sys, threading
+print(sorted(t.name for t in threading.enumerate()), faulthandler.is_enabled())
+print(any(p.endswith("_hook") for p in sys.path))
+"""
+    script = tmp_path / "job.py"
+    script.write_text(source)
+    env = hook_env(tmp_path)
+    del env["WHYKILLED_RUN_DIR"]
+    done = subprocess.run(
+        [sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=60
+    )
+    assert done.stdout.splitlines() == ["['MainThread'] False", "False"]
+    assert not list(tmp_path.glob("py-*"))
+
+
+def test_interval_zero_turns_sampling_off(tmp_path):
+    source = "import threading\nprint(sorted(t.name for t in threading.enumerate()))\n"
+    done, run_dir = run_script(tmp_path, source, WHYKILLED_STACK_INTERVAL="0")
+    assert done.stdout.strip() == "['MainThread']"
+    assert not list(run_dir.glob("py-*"))
+
+
+def test_a_descriptor_closed_by_the_program_is_never_written_to(tmp_path):
+    source = """
+import os, sys, time
+
+def wait(seconds):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        pass
+
+wait(0.3)                      # the sampler has its file open by now
+os.closerange(3, 64)           # what daemonising code does
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC)  # takes a freed number
+os.write(fd, b"mine\\n")
+print(time.time())
+wait(0.6)
+"""
+    victim = tmp_path / "victim.txt"
+    done, run_dir = run_script(tmp_path, source, str(victim))
+    assert done.returncode == 0, done.stderr
+    assert victim.read_text() == "mine\n"  # no stack sample ended up in the program's file
+    closed_at = float(done.stdout)
+    rec = next(iter(load_record(run_dir).py.values()))
+    assert any(s.t > closed_at + 0.1 for s in rec.samples)  # sampling went on in a new file
+    assert rec.exit_t is not None
+
+
+def test_depth_and_thread_names(tmp_path):
+    source = """
+import threading, time
+
+def load():
+    deadline = time.time() + 0.6
+    while time.time() < deadline:
+        pass
+
+def deep(n):
+    if n:
+        return deep(n - 1)
+    deadline = time.time() + 0.6
+    while time.time() < deadline:
+        pass
+
+threading.Thread(target=load, name="loader").start()
+deep(40)
+"""
+    done, run_dir = run_script(tmp_path, source, WHYKILLED_STACK_DEPTH="5")
+    assert done.returncode == 0, done.stderr
+    rec = next(iter(load_record(run_dir).py.values()))
+    names = set(rec.names.values())
+    assert names == {"MainThread", "loader"}
+    both = [s for s in rec.samples if len(s.threads) == 2]
+    assert both
+    sample = both[len(both) // 2]
+    main_tid, loader_tid = list(sample.threads)
+    assert rec.names[main_tid] == "MainThread"  # the main thread is always listed first
+    assert funcs(sample, main_tid) == ["deep"] * 5 and main_tid in sample.cut
+    assert funcs(sample, loader_tid)[0] == "load" and loader_tid not in sample.cut
+
+
+def test_faulthandler_set_by_the_program_is_left_alone(tmp_path):
+    source = "import faulthandler\nprint(faulthandler.is_enabled())\n"
+    done, run_dir = run_script(tmp_path, source)
+    assert done.stdout.strip() == "False"  # not asked for: left off
+    done, run_dir = run_script(
+        tmp_path, source, flags=("-X", "faulthandler"), WHYKILLED_FAULTHANDLER="1"
+    )
+    assert done.stdout.strip() == "True"
+    assert not list(run_dir.glob("fault-*"))  # theirs was on first, so ours was not installed
+    done, run_dir = run_script(tmp_path, source, WHYKILLED_FAULTHANDLER="1")
+    assert done.stdout.strip() == "True"
+    assert len(list(run_dir.glob("fault-*"))) == 1
+
+
+def test_a_sample_delayed_by_native_code_says_how_late_it_was(tmp_path):
+    source = """
+import time
+
+def native_call_that_keeps_the_lock():
+    bytes(400_000_000).count(b"x")  # C code that does not release the interpreter lock
+
+def step():
+    native_call_that_keeps_the_lock()
+    deadline = time.time() + 0.3
+    while time.time() < deadline:
+        pass
+
+step()
+"""
+    done, run_dir = run_script(tmp_path, source)
+    assert done.returncode == 0, done.stderr
+    rec = next(iter(load_record(run_dir).py.values()))
+    late = [s for s in rec.samples if s.lag >= 0.05]
+    on_time = [s for s in rec.samples if s.lag == 0.0]
+    assert late and len(on_time) > len(late)
+    assert max(s.lag for s in late) < 30
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin" and not os.environ.get("WHYKILLED_TEST_CRASH"),
+    reason="a deliberate crash leaves a report in ~/Library/Logs/DiagnosticReports; "
+    "set WHYKILLED_TEST_CRASH=1 to run it",
+)
+def test_a_crash_leaves_its_python_stack_in_the_record(tmp_path):
+    source = """
+import os, signal
+
+def crash_here():
+    os.kill(os.getpid(), signal.SIGSEGV)
+
+crash_here()
+"""
+    done, run_dir = run_script(tmp_path, source, WHYKILLED_FAULTHANDLER="1")
+    assert done.returncode == -signal.SIGSEGV
+    faults = load_record(run_dir).faults
+    assert len(faults) == 1
+    text = next(iter(faults.values()))
+    assert "Segmentation fault" in text and "crash_here" in text

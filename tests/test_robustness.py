@@ -1,0 +1,398 @@
+"""Folders that are not whykilled's, records that are damaged or hostile, folders that
+cannot be written, bad option values and a GPU tool that fails."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from conftest import run_cli, why_json
+from whykilled.record import RUNS, is_record_dir, is_run_dir, list_runs, load_record
+from whykilled.supervisor import HOOK_DIR
+
+PY = sys.executable
+ROOT = os.geteuid() == 0  # permission bits do not stop root
+
+
+# ---------------------------------------------------------- folders that are not runs
+
+
+def test_folders_that_whykilled_did_not_make_survive_keep_and_are_not_listed(base):
+    runs = base / RUNS
+    runs.mkdir()
+    foreign = {
+        "checkpoints": None,  # a folder of the user's own
+        "20240101-000000-000-1": None,  # named like a run, with no meta.json
+        "20240101-000000-000-2": {"id": "20240101-000000-000-2"},  # another tool's meta.json
+        "20240101-000000-000-3": {"format": 1, "whykilled": "0.1", "id": "something-else"},
+    }
+    for name, meta in foreign.items():
+        (runs / name).mkdir()
+        (runs / name / "keep.txt").write_text("mine")
+        if meta is not None:
+            (runs / name / "meta.json").write_text(json.dumps(meta))
+    elsewhere = base / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "keep.txt").write_text("mine")
+    (runs / "20240101-000000-000-4").symlink_to(elsewhere)  # a link named like a run
+    tensorboard = base / "runs" / "20240101-000000-000-5"  # a `runs` folder of another tool
+    tensorboard.mkdir(parents=True)
+    (tensorboard / "keep.txt").write_text("mine")
+
+    for _ in range(3):
+        assert run_cli("run", "--keep", "1", "--", "true", base=base).returncode == 0
+
+    for name in foreign:
+        assert (runs / name / "keep.txt").read_text() == "mine"
+    assert (runs / "20240101-000000-000-4").is_symlink()
+    assert (elsewhere / "keep.txt").read_text() == "mine"
+    assert (tensorboard / "keep.txt").read_text() == "mine"
+    ours = list_runs(base)
+    assert len(ours) == 1 and is_run_dir(ours[0])
+    listing = run_cli("list", base=base).stdout.splitlines()[1:]
+    assert [line.split()[0] for line in listing] == [ours[0].name]
+    assert why_json(base)["run"] == ours[0].name
+
+
+def test_why_refuses_a_folder_that_is_not_a_record(base, tmp_path):
+    folder = tmp_path / "photos"
+    folder.mkdir()
+    done = run_cli("why", str(folder), base=base)
+    assert done.returncode == 1
+    assert done.stderr.strip() == (
+        f"whykilled: {folder} is not a record that whykilled wrote "
+        "(it has no meta.json from whykilled)"
+    )
+    # A record copied elsewhere under another name is still one.
+    run_cli("run", "--", "sh", "-c", "exit 4", base=base)
+    copy = tmp_path / "attached-to-a-bug-report"
+    shutil.copytree(list_runs(base)[-1], copy)
+    assert is_record_dir(copy) and not is_run_dir(copy)
+    assert why_json(base, str(copy))["facts"]["exit_code"] == 4
+
+
+# --------------------------------------------------------------- damaged records
+
+JOB = """
+import os, threading, time
+threading.current_thread().name = "\\x1b]0;window title\\x07\\x1b[2Jcleared"
+print("\\x1b[31mred\\x1b[0m and a bell\\x07", flush=True)
+def stuck():
+    time.sleep(0.6)
+    os.kill(os.getpid(), 9)
+stuck()
+"""
+
+
+@pytest.fixture(scope="module")
+def good_record(tmp_path_factory) -> Path:
+    base = tmp_path_factory.mktemp("good")
+    job = tmp_path_factory.mktemp("job") / "job.py"
+    job.write_text(JOB)
+    done = run_cli("run", "-q", "--", PY, str(job), base=base)
+    assert done.returncode == 137, done.stderr
+    return list_runs(base)[-1]
+
+
+def _lines(path: Path, change) -> None:
+    lines = path.read_text().splitlines()
+    path.write_text("\n".join(change(lines)) + "\n")
+
+
+def _events(change):
+    def apply(run: Path) -> None:
+        _lines(run / "events.jsonl", lambda ls: [json.dumps(change(json.loads(x))) for x in ls])
+
+    return apply
+
+
+def _exit(**fields):
+    return _events(lambda ev: {**ev, **fields} if ev.get("k") == "exit" else ev)
+
+
+def _meta(**fields):
+    def apply(run: Path) -> None:
+        meta = json.loads((run / "meta.json").read_text())
+        meta.update(fields)
+        (run / "meta.json").write_text(json.dumps(meta))
+
+    return apply
+
+
+def _deep(run: Path) -> None:
+    with open(run / "events.jsonl", "a") as fh:
+        fh.write("[" * 100_000 + "]" * 100_000 + "\n")
+
+
+def _stack_file(run: Path) -> Path:
+    return sorted(run.glob("py-*"))[0]
+
+
+def _py_header(**fields):
+    def apply(run: Path) -> None:
+        path = _stack_file(run)
+        _lines(path, lambda ls: ["H " + json.dumps({**json.loads(ls[0][2:]), **fields}), *ls[1:]])
+
+    return apply
+
+
+def _py_names(run: Path) -> None:
+    def change(line: str) -> str:
+        if not line.startswith("C "):
+            return line
+        index = json.loads(line[2:])[0]
+        return "C " + json.dumps([index, "\x1b[31mred.py", "\x1b[2Jfunc\nsecond line", 1])
+
+    _lines(_stack_file(run), lambda ls: [change(x) for x in ls])
+
+
+def _output_seq(run: Path) -> None:
+    _lines(run / "output.0.jsonl", lambda ls: [json.dumps({"seq": "a"}), *ls[1:]])
+    (run / "output.1.jsonl").write_text(json.dumps({"seq": 1}) + "\n")
+
+
+def _samples(change):
+    def apply(run: Path) -> None:
+        _lines(run / "samples.jsonl", lambda ls: [json.dumps(change(json.loads(x))) for x in ls])
+
+    return apply
+
+
+DAMAGE = {
+    "unchanged": lambda run: None,
+    "exit signal of the wrong type": _exit(signal="9x"),
+    "exit time of the wrong type": _exit(t="late"),
+    "exit code of the wrong type": _exit(code="x", signal=None),
+    "an event nested 100000 deep": _deep,
+    "start time far in the future": _meta(started=1e300),
+    "start time not a number": _meta(started=float("nan")),
+    "command not a list": _meta(argv=5),
+    "command with escapes and a newline": _meta(argv=["\x1b[2Jpython", "a\nb"]),
+    "spawn pid of the wrong type": _events(lambda ev: {**ev, "pid": "abc"}),
+    "sample times of the wrong type": _samples(lambda s: {**s, "t": "x"}),
+    "sample numbers out of range": _samples(lambda s: {**s, "mem": 1e400, "rss": True}),
+    "output sequence numbers of mixed types": _output_seq,
+    "stack header sequence of the wrong type": _py_header(seq="x"),
+    "stack header command not a list": _py_header(argv=5),
+    "escapes in code names": _py_names,
+}
+
+
+@pytest.mark.parametrize("damage", list(DAMAGE))
+@pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+def test_a_damaged_record_gives_a_report_or_one_line_and_never_escapes(
+    good_record, tmp_path, base, damage, as_json
+):
+    run = tmp_path / good_record.name
+    shutil.copytree(good_record, run)
+    DAMAGE[damage](run)
+    done = run_cli("why", str(run), *(["--json"] if as_json else []), base=base)
+    assert "Traceback" not in done.stderr
+    assert done.returncode in (0, 1), done.stderr
+    if done.returncode == 1:
+        assert len(done.stderr.splitlines()) == 1 and done.stderr.startswith("whykilled: ")
+    for text in (done.stdout, done.stderr):
+        assert not any(c in text for c in "\x1b\x07\x9b"), text[-2000:]
+    if as_json and done.returncode == 0:
+        json.loads(done.stdout)
+
+
+def test_a_record_that_cannot_be_read_is_one_line_in_why_and_a_row_in_list(good_record, base):
+    if ROOT:
+        pytest.skip("root reads files whatever their permission bits")
+    runs = base / RUNS
+    runs.mkdir()
+    run = runs / good_record.name
+    shutil.copytree(good_record, run)
+    os.chmod(run / "events.jsonl", 0)
+    try:
+        done = run_cli("why", base=base)
+        assert done.returncode == 1 and "Traceback" not in done.stderr
+        assert done.stderr.startswith(f"whykilled: cannot read the record in {run}: ")
+        assert len(done.stderr.splitlines()) == 1
+        listing = run_cli("list", base=base)
+        assert listing.returncode == 0
+        assert listing.stdout.splitlines()[1].split()[:4] == [run.name, "?", "?", "unreadable"]
+    finally:
+        os.chmod(run / "events.jsonl", 0o600)
+
+
+# ------------------------------------------------------- folders that cannot be written
+
+
+@pytest.mark.skipif(ROOT, reason="root writes whatever the permission bits")
+def test_an_unwritable_record_folder_falls_back_to_the_temp_folder(base, tmp_path):
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    os.chmod(base, 0o500)
+    try:
+        done = run_cli(
+            "run", "--", "sh", "-c", "echo hi; exit 3", base=base, env={"TMPDIR": str(temp)}
+        )
+        assert done.returncode == 3 and done.stdout == "hi\n"
+        fallback = temp / f"whykilled-{os.getuid()}"
+        assert f"whykilled: cannot write a record under {base} (" in done.stderr
+        assert f"Writing it under {fallback}." in done.stderr
+        assert stat.S_IMODE(fallback.stat().st_mode) == 0o700
+        runs = list_runs(fallback)
+        assert len(runs) == 1 and load_record(runs[0]).exit["code"] == 3
+        # `why` and `list` find it from the usual folder too.
+        env = {"TMPDIR": str(temp)}
+        report = run_cli("why", "--json", base=base, env=env)
+        assert json.loads(report.stdout)["run"] == runs[0].name
+        listing = run_cli("list", base=base, env=env).stdout
+        assert runs[0].name in listing
+    finally:
+        os.chmod(base, 0o700)
+
+
+@pytest.mark.skipif(ROOT, reason="root writes whatever the permission bits")
+def test_with_nowhere_to_write_the_command_runs_without_a_record(base, tmp_path):
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    os.chmod(base, 0o500)
+    os.chmod(temp, 0o500)
+    try:
+        done = run_cli(
+            "run", "--", "sh", "-c", "echo hi; exit 3", base=base, env={"TMPDIR": str(temp)}
+        )
+        assert done.returncode == 3 and done.stdout == "hi\n"
+        assert "Running the command without a record." in done.stderr
+        assert len(done.stderr.splitlines()) == 1
+        missing = run_cli(
+            "run", "--", "no-such-command-anywhere", base=base, env={"TMPDIR": str(temp)}
+        )
+        assert missing.returncode == 127
+    finally:
+        os.chmod(temp, 0o700)
+        os.chmod(base, 0o700)
+
+
+@pytest.mark.skipif(ROOT, reason="root owns every folder it makes")
+def test_a_fallback_folder_that_others_can_write_is_not_used(base, tmp_path):
+    temp = tmp_path / "temp"
+    (temp / f"whykilled-{os.getuid()}").mkdir(parents=True)
+    os.chmod(temp / f"whykilled-{os.getuid()}", 0o777)
+    os.chmod(base, 0o500)
+    try:
+        done = run_cli("run", "--", "true", base=base, env={"TMPDIR": str(temp)})
+        assert done.returncode == 0
+        assert "Running the command without a record." in done.stderr
+        assert list_runs(temp / f"whykilled-{os.getuid()}") == []
+    finally:
+        os.chmod(base, 0o700)
+
+
+# ----------------------------------------------------------------------- option values
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--interval", "nan"),
+        ("--interval", "inf"),
+        ("--interval", "0"),
+        ("--interval", "-1"),
+        ("--interval", "0.01"),
+        ("--interval", "4000"),
+        ("--stack-interval", "nan"),
+        ("--stack-interval", "-1"),
+        ("--stack-interval", "0.0001"),
+        ("--stack-interval", "inf"),
+        ("--keep", "0"),
+        ("--keep", "-3"),
+    ],
+)
+def test_option_values_out_of_range_are_refused_before_anything_runs(base, args):
+    started = time.monotonic()
+    done = run_cli("run", *args, "--", "true", base=base, timeout=30)
+    assert done.returncode == 2, done.stderr
+    assert args[0] in done.stderr and "Traceback" not in done.stderr
+    assert list_runs(base) == []
+    assert time.monotonic() - started < 25
+
+
+def test_lines_option(base):
+    run_cli("run", "--", "sh", "-c", "echo one; echo two; exit 1", base=base)
+    assert run_cli("why", "--lines", "-1", base=base).returncode == 2
+    none = run_cli("why", "--lines", "0", base=base)
+    assert none.returncode == 0 and "| one" not in none.stdout and "| two" not in none.stdout
+    assert why_json(base)["output"]["stdout"] == ["one", "two"]
+    assert why_json(base, "--lines", "0")["output"]["stdout"] == []
+    one = run_cli("why", "--lines", "1", base=base).stdout
+    assert "| two" in one and "| one" not in one
+
+
+# ------------------------------------------------------------------------------ GPU
+
+
+def test_an_nvidia_smi_that_fails_is_named_in_the_report(base, tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "nvidia-smi"
+    fake.write_text(
+        "#!/bin/sh\n"
+        'echo "NVIDIA-SMI has failed because it couldn\'t communicate with the driver." >&2\n'
+        "exit 9\n"
+    )
+    fake.chmod(0o755)
+    path = os.pathsep.join([str(bin_dir), os.environ.get("PATH", "")])
+    done = run_cli("run", "--", "sh", "-c", "sleep 1; kill -9 $$", base=base, env={"PATH": path})
+    assert done.returncode == 137
+    report = why_json(base)
+    gpu = [item for item in report["not_observable"] if item.startswith("GPU memory")]
+    assert gpu == [
+        "GPU memory: nvidia-smi exited with code 9: NVIDIA-SMI has failed because it "
+        "couldn't communicate with the driver."
+    ]
+    off = run_cli("run", "--no-gpu", "--", "sh", "-c", "kill -9 $$", base=base, env={"PATH": path})
+    assert off.returncode == 137
+    assert "GPU memory: turned off with --no-gpu" in why_json(base)["not_observable"]
+
+
+# ------------------------------------------------------------------ end-of-run report
+
+
+def test_the_report_at_the_end_shows_the_last_lines_of_output(base):
+    command = "for i in 1 2 3 4 5 6 7; do echo line $i; done; kill -9 $$"
+    done = run_cli("run", "--", "sh", "-c", command, base=base)
+    assert done.returncode == 137
+    report = done.stderr
+    assert "  | line 7" in report and "  | line 3" in report and "  | line 2" not in report
+    assert report.rstrip().endswith("add `--lines N` for more output.")
+
+
+# ------------------------------------------------------------------------- hook copy
+
+
+def test_bytecode_of_the_hook_goes_into_the_record_and_not_the_install(base):
+    before = {p.name: p.stat().st_mtime_ns for p in Path(HOOK_DIR).glob("__pycache__/*")}
+    # The job may write bytecode, whykilled itself may not (-B): from a checkout, it would
+    # write its own next to the sources.
+    env = dict(os.environ, WHYKILLED_DIR=str(base), PYTHONDONTWRITEBYTECODE="")
+    env.pop("PYTHONPATH", None)
+    command = [sys.executable, "-B", "-m", "whykilled", "run", "--", PY, "-c", "print('hi')"]
+    done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0
+    copy = list_runs(base)[-1] / "whykilled-hook"
+    assert list(copy.glob("__pycache__/sitecustomize.*.pyc"))  # the job wrote it here
+    after = {p.name: p.stat().st_mtime_ns for p in Path(HOOK_DIR).glob("__pycache__/*")}
+    assert after == before
+
+
+def test_the_job_loads_the_bytecode_compiled_at_install_time(base):
+    tag = sys.implementation.cache_tag
+    if not (Path(HOOK_DIR) / "__pycache__" / f"sitecustomize.{tag}.pyc").exists():
+        pytest.skip("this install has no bytecode of the hook")
+    done = run_cli("run", "--", PY, "-v", "-c", "pass", base=base)
+    assert done.returncode == 0
+    copy = list_runs(base)[-1] / "whykilled-hook"
+    assert f"# {copy}/__pycache__/sitecustomize.{tag}.pyc matches {copy}" in done.stderr

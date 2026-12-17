@@ -1,0 +1,182 @@
+"""Runs in real Linux containers. Skipped when no Docker daemon answers.
+
+pytest -m docker         only these
+pytest -m "not docker"   everything else
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import time
+import uuid
+from pathlib import Path
+
+import pytest
+
+from conftest import external_kill
+
+pytestmark = pytest.mark.docker
+
+ROOT = Path(__file__).resolve().parent.parent
+IMAGE = "whykilled-dev"
+MARK = "___REPORT___"
+# Run the job under whykilled, then print the JSON report, and keep the job's exit code.
+THEN_REPORT = f'; code=$?; echo {MARK}; whykilled why --json; exit "$code"'
+
+
+def docker(*args: str, timeout: float = 900) -> subprocess.CompletedProcess:
+    return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout)
+
+
+@pytest.fixture(scope="session")
+def image() -> str:
+    if shutil.which("docker") is None:
+        pytest.skip("the docker command is not installed")
+    try:
+        info = docker("info", "--format", "{{.ServerVersion}}", timeout=120)
+    except subprocess.TimeoutExpired:
+        pytest.skip("the Docker daemon did not answer")
+    if info.returncode != 0:
+        pytest.skip("the Docker daemon is not running")
+    built = docker("build", "-q", "-t", IMAGE, "--target", "runtime", str(ROOT), timeout=1800)
+    if built.returncode != 0:
+        pytest.fail("docker build failed:\n" + built.stderr[-2000:])
+    return IMAGE
+
+
+@pytest.fixture
+def name():
+    container = f"whykilled-test-{uuid.uuid4().hex[:10]}"
+    yield container
+    docker("rm", "-f", container, timeout=120)
+
+
+def report_of(output: str) -> dict:
+    assert MARK in output, output[-2000:]
+    return json.loads(output.split(MARK, 1)[1])
+
+
+def test_oom_kill_in_a_container_limited_to_256_mib(image):
+    done = docker(
+        "run",
+        "--rm",
+        "--memory=256m",
+        "--memory-swap=256m",
+        image,
+        "sh",
+        "-c",
+        "whykilled run -- python leak.py 16 0.1 2048" + THEN_REPORT,
+    )
+    assert done.returncode == 137, done.stderr[-2000:]
+    assert "Likely cause: cgroup out-of-memory kill  [confidence: high]" in done.stderr
+    assert "holding 16 MiB" in done.stdout
+    report = report_of(done.stdout)
+    assert report["cause"] == "oom-cgroup" and report["confidence"] == "high"
+    assert report["facts"]["limit"] == 256 << 20 and report["facts"]["signal"] == "SIGKILL"
+    evidence = "\n".join(report["evidence"])
+    assert "oom_kill rose from 0 to 1" in evidence
+    assert "is 256.0 MiB" in evidence
+    frames = [frame["func"] for frame in report["stack"]["frames"]]
+    assert frames[:2] == ["<module>", "train"] and report["stack"]["frames"][0]["file"].endswith(
+        "leak.py"
+    )
+    assert report["output"]["stdout"][-1].startswith("holding ")
+
+
+def test_sigkill_sent_from_outside_the_job(image, name):
+    started = docker(
+        "run",
+        "-d",
+        "--name",
+        name,
+        image,
+        "sh",
+        "-c",
+        "whykilled run -- python busy.py /tmp/job.pid" + THEN_REPORT,
+    )
+    assert started.returncode == 0, started.stderr
+    kill = "import os, signal; os.kill(int(open('/tmp/job.pid').read()), signal.SIGKILL)"
+    deadline = time.monotonic() + 600
+    while "step 20" not in docker("logs", name).stdout:  # running, and sampled for a while
+        assert time.monotonic() < deadline, docker("logs", name).stderr
+        time.sleep(0.5)
+    assert docker("exec", name, "python", "-c", kill).returncode == 0
+    assert docker("wait", name).stdout.strip() == "137"
+    logs = docker("logs", name)
+    report = report_of(logs.stdout)
+    external_kill(report)  # however short of memory the Docker host was
+    assert "Likely cause: SIGKILL sent from outside" in logs.stderr
+    assert any("oom_kill stayed at" in item for item in report["evidence"])
+    # A host short of memory, or with its swap nearly full, gets a more careful title and
+    # a lower confidence, although this job holds almost none of that memory.
+    aside = "job_memory" in report["facts"] or "host swap was" in "\n".join(report["evidence"])
+    assert report["confidence"] == ("medium" if aside else "high")
+    assert ("with no memory pressure" in report["title"]) is not aside
+    assert [frame["func"] for frame in report["stack"]["frames"]][-1] == "crunch"
+
+
+def start_with_a_volume(image: str, name: str, volume: str, script: str, shown: str) -> None:
+    """Start `script` under whykilled with its records on `volume`; wait for `shown`."""
+    mount = ("-v", f"{volume}:/records", "-e", "WHYKILLED_DIR=/records")
+    started = docker(
+        "run", "-d", "--name", name, *mount, image, "whykilled", "run", "--", "python", script
+    )
+    assert started.returncode == 0, started.stderr
+    deadline = time.monotonic() + 600
+    while shown not in docker("logs", name).stdout:
+        assert time.monotonic() < deadline
+        time.sleep(0.5)
+
+
+def report_from_the_volume(image: str, volume: str) -> dict:
+    """The report that a second container prints from the record the first one left."""
+    mount = ("-v", f"{volume}:/records", "-e", "WHYKILLED_DIR=/records")
+    again = docker("run", "--rm", *mount, image, "whykilled", "why", "--json")
+    assert again.returncode == 0, again.stderr
+    return json.loads(again.stdout)
+
+
+def test_docker_stop_is_read_from_the_record_that_outlives_the_container(image, name):
+    volume = f"{name}-records"
+    try:
+        start_with_a_volume(image, name, volume, "ignores_sigterm.py", "step 10")
+        # SIGTERM to whykilled, the container's first process, and SIGKILL to everything
+        # three seconds later.
+        assert docker("stop", "-t", "3", name).returncode == 0
+        state = docker("inspect", "-f", "{{.State.ExitCode}} {{.State.OOMKilled}}", name)
+        assert state.stdout.split() == ["137", "false"]
+        assert "got SIGTERM" in docker("logs", name).stdout
+        report = report_from_the_volume(image, volume)
+        assert report["cause"] == "term-then-kill" and report["confidence"] == "medium"
+        assert report["facts"]["exit_recorded"] is False
+        assert report["facts"]["stop_signal"] == "SIGTERM"
+        assert 2.0 <= report["facts"]["grace"] <= 60.0  # three seconds, on an idle daemon
+        assert "train" in [frame["func"] for frame in report["stack"]["frames"]]
+    finally:
+        docker("rm", "-f", name, timeout=120)
+        docker("volume", "rm", "-f", volume, timeout=120)
+
+
+def test_docker_kill_is_read_from_the_record_that_outlives_the_container(image, name):
+    volume = f"{name}-records"
+    try:
+        start_with_a_volume(image, name, volume, "busy.py", "step 20")
+        # SIGKILL to whykilled, the container's first process. The kernel then kills every
+        # other process of the container, so nothing is left to write an exit entry.
+        assert docker("kill", name).returncode == 0
+        state = docker("inspect", "-f", "{{.State.ExitCode}} {{.State.OOMKilled}}", name)
+        assert state.stdout.split() == ["137", "false"]
+        report = report_from_the_volume(image, volume)
+        # With memory short, a kill of the whole container for memory fits the record too.
+        short = any(item.startswith("at the last sample") for item in report["evidence"])
+        assert report["cause"] == "vanished"
+        assert report["confidence"] == ("low" if short else "medium")
+        assert report["facts"]["exit_recorded"] is False
+        assert "the record stops" in report["headline"]
+        assert any("oom_kill stayed at" in item for item in report["evidence"])
+        assert "work" in [frame["func"] for frame in report["stack"]["frames"]]
+    finally:
+        docker("rm", "-f", name, timeout=120)
+        docker("volume", "rm", "-f", volume, timeout=120)

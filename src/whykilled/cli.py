@@ -1,0 +1,242 @@
+"""Command line: `whykilled run`, `whykilled why`, `whykilled list`."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+from pathlib import Path
+
+from . import __version__
+from .classify import classify
+from .record import base_dir, find_run, list_runs, load_record
+from .report import render, to_json
+from .text import fmt_command, fmt_day, fmt_secs, visible
+
+MIN_INTERVAL, MAX_INTERVAL = 0.05, 3600.0  # memory samples: never a busy loop, never none
+MIN_STACK_INTERVAL = 0.001
+
+EPILOG = """\
+examples:
+  whykilled run -- python train.py     run a job and explain its death if it is killed
+  whykilled why                        print the report for the most recent run again
+  whykilled list                       list the recorded runs
+
+Records are kept under ~/.local/state/whykilled. Set WHYKILLED_DIR or pass --dir to move
+them, for example onto a volume that outlives the container.
+"""
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="whykilled",
+        description="Explain why a job died with `Killed` or exit code 137.",
+        epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--version", action="version", version=f"whykilled {__version__}")
+    sub = parser.add_subparsers(dest="action", metavar="{run,why,list}")
+
+    run = sub.add_parser(
+        "run",
+        help="run a command and record what explains its end",
+        description="Run a command under the supervisor. The exit code is the command's own, "
+        "or 128 plus the signal number when a signal ended it.",
+    )
+    run.add_argument("--dir", help="where records are kept (default: $WHYKILLED_DIR)")
+    run.add_argument(
+        "--interval",
+        type=float,
+        default=0.5,
+        metavar="SEC",
+        help="seconds between memory samples, 0.05 to 3600 (default: 0.5)",
+    )
+    run.add_argument(
+        "--stack-interval",
+        type=float,
+        default=0.1,
+        metavar="SEC",
+        help="seconds between Python stack samples inside the job, 0.001 to 3600; "
+        "0 turns them off (default: 0.1)",
+    )
+    run.add_argument(
+        "--no-capture",
+        action="store_true",
+        help="leave stdout and stderr alone; the report then has no output lines",
+    )
+    run.add_argument(
+        "--keep-buffering",
+        action="store_true",
+        help="do not make a piped Python stdout line-buffered",
+    )
+    run.add_argument(
+        "--no-faulthandler",
+        action="store_true",
+        help="do not point faulthandler at the record",
+    )
+    run.add_argument("--no-gpu", action="store_true", help="do not start nvidia-smi")
+    run.add_argument(
+        "--cgroup-dir",
+        metavar="PATH",
+        help="read memory files from this cgroup directory in place of the detected one",
+    )
+    run.add_argument(
+        "--keep", type=int, default=20, metavar="N", help="recorded runs to keep (default: 20)"
+    )
+    run.add_argument("-q", "--quiet", action="store_true", help="print no report at the end")
+    run.add_argument("cmd", nargs=argparse.REMAINDER, metavar="-- command [args...]")
+
+    why = sub.add_parser("why", help="explain how a recorded run ended (default: the most recent)")
+    why.add_argument("run", nargs="?", help="run id, a unique prefix of one, or a record directory")
+    why.add_argument("--dir", help="where records are kept (default: $WHYKILLED_DIR)")
+    why.add_argument("--json", action="store_true", help="print the report as JSON")
+    why.add_argument(
+        "--all", action="store_true", help="print every thread and every Python process"
+    )
+    why.add_argument(
+        "--lines", type=int, default=15, metavar="N", help="output lines to show (default: 15)"
+    )
+
+    ls = sub.add_parser("list", help="list recorded runs")
+    ls.add_argument("--dir", help="where records are kept (default: $WHYKILLED_DIR)")
+    return parser
+
+
+def _run(args: argparse.Namespace) -> int:
+    from .supervisor import Options, Supervisor
+
+    command = list(args.cmd)
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command:
+        print("whykilled run: give the command to run after `--`", file=sys.stderr)
+        return 2
+    if not math.isfinite(args.interval) or not MIN_INTERVAL <= args.interval <= MAX_INTERVAL:
+        print(
+            f"whykilled run: --interval must be between {MIN_INTERVAL} and {MAX_INTERVAL:.0f} "
+            "seconds",
+            file=sys.stderr,
+        )
+        return 2
+    stack = args.stack_interval
+    if not math.isfinite(stack) or stack < 0 or 0 < stack < MIN_STACK_INTERVAL or stack > 3600:
+        print(
+            f"whykilled run: --stack-interval must be 0 (off), or between {MIN_STACK_INTERVAL} "
+            "and 3600 seconds",
+            file=sys.stderr,
+        )
+        return 2
+    if args.keep < 1:
+        print("whykilled run: --keep must be at least 1", file=sys.stderr)
+        return 2
+    options = Options(
+        argv=command,
+        dir=args.dir,
+        interval=args.interval,
+        stack_interval=stack,
+        capture=not args.no_capture,
+        line_buffer=not args.keep_buffering,
+        faulthandler=not args.no_faulthandler,
+        gpu=not args.no_gpu,
+        cgroup_dir=args.cgroup_dir,
+        quiet=args.quiet,
+        keep=args.keep,
+    )
+    return Supervisor(options).run()
+
+
+def _unreadable(path: object, exc: BaseException) -> str:
+    detail = f"{type(exc).__name__}: {visible(str(exc))[:200]}"
+    return f"whykilled: cannot read the record in {visible(str(path))}: {detail}"
+
+
+def _why(args: argparse.Namespace) -> int:
+    if args.lines < 0:
+        print("whykilled why: --lines cannot be negative", file=sys.stderr)
+        return 2
+    base = base_dir(args.dir)
+    path = find_run(base, args.run)
+    if path is None:
+        if args.run and Path(args.run).expanduser().is_dir():
+            print(
+                f"whykilled: {visible(args.run)} is not a record that whykilled wrote "
+                "(it has no meta.json from whykilled)",
+                file=sys.stderr,
+            )
+        elif args.run:
+            print(f"whykilled: no run matches {args.run!r} under {base}", file=sys.stderr)
+        else:
+            print(
+                f"whykilled: no recorded run under {base}. "
+                "Start one with `whykilled run -- <command>`.",
+                file=sys.stderr,
+            )
+        return 1
+    try:
+        record = load_record(path)
+        diagnosis = classify(record)
+        if args.json:
+            text = json.dumps(to_json(record, diagnosis, lines=args.lines), indent=2) + "\n"
+        else:
+            text = render(record, diagnosis, all_stacks=args.all, lines=args.lines)
+    except Exception as exc:  # a record damaged in a way that the checks on load did not catch
+        print(_unreadable(path, exc), file=sys.stderr)
+        return 1
+    sys.stdout.write(text)
+    return 0
+
+
+def _list(args: argparse.Namespace) -> int:
+    base = base_dir(args.dir)
+    runs = list_runs(base)
+    if not runs:
+        print(f"whykilled: no recorded run under {base}", file=sys.stderr)
+        return 1
+    rows = [("RUN", "STARTED", "LENGTH", "ENDED AS", "COMMAND")]
+    for path in runs:
+        try:
+            record = load_record(path)
+            diagnosis = classify(record)
+            rows.append(
+                (
+                    path.name,
+                    fmt_day(record.started),
+                    fmt_secs(diagnosis.facts.get("duration")),
+                    diagnosis.cause,
+                    fmt_command(record.meta.get("argv") or [], 60),
+                )
+            )
+        except Exception:
+            rows.append((path.name, "?", "?", "unreadable", ""))
+    widths = [max(len(row[i]) for row in rows) for i in range(4)]
+    for row in rows:
+        cells = [cell.ljust(width) for cell, width in zip(row[:4], widths, strict=True)]
+        print("  ".join([*cells, row[4]]))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if os.name != "posix":
+        print("whykilled runs on Linux and macOS only.", file=sys.stderr)
+        return 2
+    if args.action == "run":
+        return _run(args)
+    try:
+        if args.action == "why":
+            return _why(args)
+        if args.action == "list":
+            return _list(args)
+    except BrokenPipeError:
+        # The reader of our output went away (`whykilled why | head`).
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 0
+    parser.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

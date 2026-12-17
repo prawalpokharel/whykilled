@@ -1,0 +1,44 @@
+macOS-26.6.2-arm64-arm-64bit, Python 3.12.16, 8 CPUs
+load average at the start: 3.4
+
+one stack sample, built and written to the record (best of 5 runs of 10000 samples)
+  main thread  22 frames deep:    9.1 microseconds, 0.009% of one core at 10 samples per second
+  main thread 100 frames deep:   28.4 microseconds, 0.028% of one core at 10 samples per second
+
+CPU-bound loop with the sampler switched on and off in turn, inside one job
+  400 pairs of 0.25 s slices, a stack every 0.001 s while it is on
+  medians over the pairs, with a 95% interval for each median
+  CPU time per unit of work with the sampler on: +1.69% [+0.91%, +3.30%] at 72 samples per CPU second
+  per sample, with everything included: 267 microseconds [131, 503]
+  at the default 10 samples per second: 0.267% of one core [0.131%, 0.503%]
+
+CPU-bound loop as whole runs (5106 calls, each 22 frames deep)
+  30 runs of each configuration, each next to a run of `python alone`,
+  which took 0.395 s of CPU (median)
+  change in the CPU time of the job against its partner: median, 95% interval
+  python alone, a second time       -0.72% [-1.59%, +0.62%]
+  sampler, a stack every 0.1 s      +2.55% [+1.90%, +3.11%]   3 samples per run
+  sampler, a stack every 0.01 s     +3.01% [+2.54%, +3.94%]   16 samples per run
+  sampler, a stack every 0.001 s    +2.75% [+1.57%, +3.18%]   29 samples per run
+  whykilled run (defaults)          +2.39% [+1.52%, +3.84%]   3 samples per run
+  the first row is the same job twice: its interval is what this comparison
+  cannot resolve
+
+printing lines to a pipe: CPU per extra line, from the best of 10 runs
+at 100000 and at 300000 lines
+  configuration                           in the job  all processes
+  python alone                               1.10 us        1.10 us
+  line-buffered stdout, no supervisor        1.85 us        1.85 us
+  whykilled run (defaults)                   1.76 us        3.55 us
+  whykilled run --keep-buffering             1.12 us        1.35 us
+
+start-up of `python -c pass`, wall clock, best of 25
+  python alone            14.2 ms
+  with the sampler        19.9 ms
+  under whykilled run     70.1 ms
+
+supervisor
+  one memory sample: 40 microseconds of CPU, 0.008% of one core at the default 2 samples per second
+  its own physical footprint: 11.5 MiB
+
+load average at the end: 4.2

@@ -1,0 +1,363 @@
+"""The on-disk record: bounded size, survival of torn writes, reading back."""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+
+import pytest
+
+from conftest import wait_for
+from whykilled.record import (
+    RUNS,
+    OutputRing,
+    RunWriter,
+    SampleLog,
+    base_dir,
+    clean_line,
+    find_run,
+    is_record_dir,
+    is_run_dir,
+    list_runs,
+    load_record,
+    new_run_dir,
+    pid_alive,
+    prune_runs,
+)
+
+
+def test_base_dir_order_of_precedence(tmp_path, monkeypatch):
+    monkeypatch.delenv("WHYKILLED_DIR", raising=False)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    assert base_dir() == tmp_path / "state" / "whykilled"
+    monkeypatch.setenv("WHYKILLED_DIR", str(tmp_path / "env"))
+    assert base_dir() == tmp_path / "env"
+    assert base_dir(str(tmp_path / "flag")) == tmp_path / "flag"
+
+
+def mark(run, **meta):
+    """Give a run directory the meta.json that makes it one of whykilled's own."""
+    meta = {"format": 1, "whykilled": "0", "id": run.name, **meta}
+    (run / "meta.json").write_text(json.dumps(meta))
+    return run
+
+
+def test_new_run_dirs_are_unique_private_and_sorted_by_time(tmp_path):
+    first = mark(new_run_dir(tmp_path, now=1_700_000_000.123))
+    again = mark(new_run_dir(tmp_path, now=1_700_000_000.123))
+    later = mark(new_run_dir(tmp_path, now=1_700_000_100.0))
+    assert first != again and first.name.startswith("20231114-221320-123-")
+    assert oct(first.stat().st_mode & 0o777) == "0o700"
+    assert list_runs(tmp_path) == [first, again, later]
+    assert find_run(tmp_path, None) == later
+    assert find_run(tmp_path, "20231114-221320") == again  # newest match of a prefix
+    assert find_run(tmp_path, str(first)) == first  # a path works too
+    assert find_run(tmp_path, "nope") is None
+    assert find_run(tmp_path / "empty", None) is None
+
+
+def test_events_and_meta_round_trip(tmp_path):
+    writer = RunWriter(tmp_path)
+    writer.write_meta({"argv": ["python", "x.py"], "started": 10.0})
+    writer.event("spawn", t=10.5, pid=77)
+    writer.event("exit", t=12.25, pid=77, signal=9, code=None)
+    writer.close()
+    rec = load_record(tmp_path)
+    assert rec.meta["argv"] == ["python", "x.py"]
+    assert rec.child_pid == 77 and rec.started == 10.0
+    assert rec.exit == {"t": 12.25, "k": "exit", "pid": 77, "signal": 9, "code": None}
+    assert rec.final is None and rec.last_activity() == 12.25
+
+
+def test_a_line_cut_short_by_a_kill_is_skipped(tmp_path):
+    writer = RunWriter(tmp_path)
+    writer.event("spawn", t=1.0, pid=5)
+    writer.sample({"t": 2.0, "mem": 123})
+    writer.close()
+    with open(tmp_path / "events.jsonl", "ab") as fh:
+        fh.write(b'{"t":3.0,"k":"exi')  # the writer died in the middle of this line
+    with open(tmp_path / "samples.jsonl", "ab") as fh:
+        fh.write(b'{"t":4.0,"me')
+    rec = load_record(tmp_path)
+    assert [ev["k"] for ev in rec.events] == ["spawn"]
+    assert [s["t"] for s in rec.samples] == [2.0]
+
+
+def test_a_failed_write_is_counted_and_not_raised(tmp_path):
+    writer = RunWriter(tmp_path)
+    os.close(writer.events.fd)  # as if the disk went away
+    writer.event("spawn", pid=1)
+    assert writer.failed == 1
+    writer.events.fd = -1
+    writer.close()
+
+
+def test_sample_log_thins_old_samples_and_stays_bounded(tmp_path):
+    path = tmp_path / "samples.jsonl"
+    log = SampleLog(path, max_rows=100)
+    for i in range(5000):
+        log.append({"t": float(i), "mem": i})
+    log.close()
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert len(rows) <= 100
+    times = [row["t"] for row in rows]
+    assert times == sorted(times)
+    assert times[0] == 0.0  # the first sample is never dropped
+    assert times[-1] == 4999.0
+    assert times[-40:] == [float(i) for i in range(4960, 5000)]  # the recent part is complete
+    assert not (tmp_path / "samples.tmp").exists()
+
+
+def test_sample_log_file_matches_memory_after_compaction(tmp_path):
+    path = tmp_path / "samples.jsonl"
+    log = SampleLog(path, max_rows=8)
+    for i in range(9):  # the ninth sample triggers one compaction
+        log.append({"t": float(i)})
+    on_disk = [json.loads(line)["t"] for line in path.read_text().splitlines()]
+    assert on_disk == [0.0, 2.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    log.append({"t": 9.0})  # appends go to the rewritten file
+    log.close()
+    assert json.loads(path.read_text().splitlines()[-1])["t"] == 9.0
+
+
+def test_output_ring_keeps_the_recent_output_within_two_segments(tmp_path):
+    writer = RunWriter(tmp_path, output_bytes=2000)
+    for i in range(1000):
+        writer.out("o", f"line {i:04d}\n".encode(), 100.0 + i)
+    writer.close()
+    sizes = [os.path.getsize(tmp_path / f"output.{i}.jsonl") for i in (0, 1)]
+    assert max(sizes) < 2200 and sum(sizes) < 4400
+    lines = load_record(tmp_path).output["o"]
+    texts = [line.text for line in lines]
+    assert texts[-1] == "line 0999"
+    numbers = [int(text.split()[1]) for text in texts]
+    assert numbers == list(range(numbers[0], 1000))  # no gap inside what was kept
+    assert 20 < len(numbers) < 200
+    assert lines[-1].t == 1099.0
+
+
+def test_one_very_large_read_still_ends_each_segment_near_its_size(tmp_path):
+    writer = RunWriter(tmp_path, output_bytes=65536)
+    block = "".join(f"line {i:06d} " + "x" * 40 + "\n" for i in range(6000))
+    writer.out("o", block.encode(), 5.0)  # 318 KB in one call
+    writer.close()
+    sizes = [os.path.getsize(tmp_path / f"output.{i}.jsonl") for i in (0, 1)]
+    assert max(sizes) < 65536 + 2 * OutputRing.PIECE
+    numbers = [int(line.text.split()[1]) for line in load_record(tmp_path).output["o"]]
+    assert numbers == list(range(numbers[0], 6000)) and len(numbers) > 500
+
+
+def test_output_lines_split_across_writes_and_streams(tmp_path):
+    writer = RunWriter(tmp_path)
+    writer.out("o", b"first li", 1.0)
+    writer.out("e", b"warning: x\n", 1.5)
+    writer.out("o", b"ne\nsecond line\nunfinished", 2.0)
+    writer.close()
+    out = load_record(tmp_path).output
+    assert [line.text for line in out["o"]] == ["first line", "second line", "unfinished"]
+    assert [line.text for line in out["e"]] == ["warning: x"]
+    assert out["o"][0].t == 2.0  # a line is stamped when it was completed
+
+
+def test_output_decoding_survives_split_and_invalid_bytes(tmp_path):
+    writer = RunWriter(tmp_path)
+    data = "naïve café\n".encode()
+    writer.out("o", data[:3], 1.0)  # cuts the two-byte character in half
+    writer.out("o", data[3:], 1.0)
+    writer.out("o", b"bad \xff byte\n", 2.0)
+    writer.close()
+    texts = [line.text for line in load_record(tmp_path).output["o"]]
+    assert texts == ["naïve café", "bad � byte"]
+
+
+def test_first_partial_line_after_rotation_is_dropped(tmp_path):
+    ring = OutputRing(tmp_path, seg_bytes=200)
+    for i in range(40):
+        ring.write("o", f"chunk{i:02d} " + ("\n" if i % 4 == 3 else ""), float(i))
+    ring.close()
+    texts = [line.text for line in load_record(tmp_path).output["o"]]
+    # Every kept line is a whole line: four chunks, in order.
+    for text in texts[:-1] if not texts[-1].endswith("39") else texts:
+        parts = text.split()
+        assert len(parts) == 4
+        first = int(parts[0][5:])
+        assert first % 4 == 0 and parts == [f"chunk{first + k:02d}" for k in range(4)]
+
+
+def test_clean_line_strips_escape_codes_and_keeps_the_last_overwrite():
+    assert clean_line("\x1b[32mgreen\x1b[0m text\r") == "green text"
+    assert clean_line("  5%|#   |\r 50%|##  |\r100%|####|") == "100%|####|"
+    assert clean_line("\x1b]0;window title\x07plain") == "plain"
+    assert clean_line("tab\tkept, bell\x07 gone") == "tab\tkept, bell gone"
+
+
+def test_prune_keeps_the_newest_and_spares_live_runs(tmp_path):
+    runs = [mark(new_run_dir(tmp_path, now=1_700_000_000.0 + i)) for i in range(6)]
+    # The oldest run belongs to a supervisor that is alive on this host and has not ended.
+    mark(runs[0], supervisor_pid=os.getpid(), host=socket.gethostname())
+    # The second oldest has ended, although its (reused) pid is alive.
+    mark(runs[1], supervisor_pid=os.getpid(), host=socket.gethostname())
+    (runs[1] / "events.jsonl").write_text('{"t":1.0,"k":"end"}\n')
+    removed = prune_runs(tmp_path, keep=2)
+    assert removed == 3
+    assert list_runs(tmp_path) == [runs[0], runs[4], runs[5]]
+
+
+def _state(pid: int) -> str:
+    with open(f"/proc/{pid}/stat") as fh:
+        return fh.read().rsplit(")", 1)[1].split()[0]
+
+
+def test_a_zombie_is_not_alive(tmp_path):
+    proc = subprocess.Popen(["true"])
+    if not os.path.exists(f"/proc/{proc.pid}/stat"):
+        proc.wait()
+        pytest.skip("no /proc here")
+    wait_for(lambda: _state(proc.pid) == "Z")
+    try:
+        assert not pid_alive(proc.pid)  # exited, and not reaped yet
+    finally:
+        proc.wait()
+    assert pid_alive(os.getpid())
+
+
+def test_only_directories_that_whykilled_made_are_runs(tmp_path):
+    ours = mark(new_run_dir(tmp_path, now=1_700_000_000.0))
+    assert is_run_dir(ours) and is_record_dir(ours)
+    runs = tmp_path / RUNS
+    bare = runs / "20231114-221321-000-1"  # a run's name and nothing else
+    bare.mkdir()
+    other = runs / "20231114-221321-000-2"  # another tool's meta.json
+    other.mkdir()
+    (other / "meta.json").write_text(json.dumps({"id": other.name, "version": 3}))
+    moved = runs / "20231114-221321-000-3"  # a record of ours under another run's name
+    moved.mkdir()
+    (moved / "meta.json").write_text(json.dumps({"format": 1, "whykilled": "0", "id": "x"}))
+    (runs / "20231114-221321-000-4").symlink_to(ours)  # a link to a real run
+    (runs / "notes").mkdir()
+    assert not any(is_run_dir(p) for p in (bare, other, moved, runs / "20231114-221321-000-4"))
+    assert is_record_dir(moved) and not is_record_dir(other) and not is_record_dir(bare)
+    assert list_runs(tmp_path) == [ours]
+    assert find_run(tmp_path, str(bare)) is None  # a path must lead to a record of ours
+    assert prune_runs(tmp_path, keep=0) == 1
+    assert sorted(p.name for p in runs.iterdir()) == [
+        "20231114-221321-000-1",
+        "20231114-221321-000-2",
+        "20231114-221321-000-3",
+        "20231114-221321-000-4",
+        "notes",
+    ]
+
+
+def test_the_meta_flags_of_this_version_survive_loading(tmp_path):
+    writer = RunWriter(tmp_path)
+    writer.write_meta(
+        {"format": 1, "whykilled": "0", "pdeathsig": True, "no_gpu": True, "job_group": "own"}
+    )
+    writer.write_meta(
+        {
+            "format": 1,
+            "whykilled": "0",
+            "pdeathsig": True,
+            "no_gpu": False,
+            "job_group": "own",
+            "pid1": "yes",  # of the wrong type: dropped
+        }
+    )
+    writer.close()
+    meta = load_record(tmp_path).meta
+    assert meta["pdeathsig"] is True and meta["no_gpu"] is False and meta["job_group"] == "own"
+    assert "pid1" not in meta
+
+
+def test_a_null_stays_and_a_value_of_the_wrong_type_goes(tmp_path):
+    writer = RunWriter(tmp_path)
+    writer.event("exit", t=5.0, pid=7, signal=None, code=3)
+    writer.event("exit", t=6.0, pid="7", signal="9x", code=None)
+    writer.close()
+    first, second = load_record(tmp_path).events
+    assert first == {"t": 5.0, "k": "exit", "pid": 7, "signal": None, "code": 3}
+    assert second == {"t": 6.0, "k": "exit", "code": None}
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads files whatever their mode")
+def test_a_record_file_that_cannot_be_read_is_an_error_and_not_an_empty_file(tmp_path):
+    writer = RunWriter(tmp_path)
+    writer.event("spawn", t=1.0, pid=7)
+    writer.close()
+    os.chmod(tmp_path / "events.jsonl", 0)
+    try:
+        with pytest.raises(PermissionError):
+            load_record(tmp_path)
+    finally:
+        os.chmod(tmp_path / "events.jsonl", 0o600)
+    assert load_record(tmp_path / "missing").events == []  # missing files are no error
+
+
+# ------------------------------------------------------------------------ stack records
+
+
+def _segment(path, seq, lines):
+    header = {"v": 1, "pid": 4242, "ppid": 1, "seq": seq, "t": 50.0 + seq, "interval": 0.1}
+    header["argv"] = ["python", "train.py"]
+    path.write_text("H " + json.dumps(header) + "\n" + "".join(line + "\n" for line in lines))
+
+
+def test_stack_segments_are_joined_in_order(tmp_path):
+    # Segment 1 is the older one here: the ring has wrapped once more since.
+    _segment(
+        tmp_path / "py-4242.1",
+        1,
+        ['C [0, "/app/train.py", "<module>", 1]', 'T [7, "MainThread"]', "S 60.000 7=0:10"],
+    )
+    _segment(
+        tmp_path / "py-4242.0",
+        2,
+        [
+            'C [0, "/app/train.py", "step", 20]',
+            'C [1, "/app/train.py", "<module>", 1]',
+            'T [7, "MainThread"]',
+            'T [9, "loader"]',
+            "S 61.000 7=0:22,1:40 9=0:25,+",
+            "L 0.480",
+            "= 61.100",
+            "S 61.2",  # torn: the process was killed in the middle of this write
+        ],
+    )
+    (tmp_path / "py-4242.0").write_text((tmp_path / "py-4242.0").read_text()[:-1])
+    rec = load_record(tmp_path).py[4242]
+    assert rec.argv == ["python", "train.py"] and rec.started == 51.0
+    assert [s.t for s in rec.samples] == [60.0, 61.0, 61.1]
+    assert [s.lag for s in rec.samples] == [0.0, 0.0, 0.48]
+    assert rec.names == {7: "MainThread", 9: "loader"}
+    last = rec.last
+    assert [(f.func, f.line) for f in last.threads[7]] == [("step", 22), ("<module>", 40)]
+    assert [(f.func, f.line) for f in last.threads[9]] == [("step", 25)]
+    assert last.cut == frozenset({9})
+    # Code ids are per segment: id 0 means "<module>" in the older one.
+    assert rec.samples[0].threads[7][0].func == "<module>"
+    assert rec.exit_t is None
+
+
+def test_stack_record_exit_marker_and_garbage(tmp_path):
+    _segment(
+        tmp_path / "py-4242.0",
+        0,
+        ['C [0, "/app/a.py", "f", 1]', "S 10.000 1=0:3", "?? what", "S nonsense", "X 10.500"],
+    )
+    (tmp_path / "py-77.0").write_text("not a header\n")
+    (tmp_path / "fault-4242.txt").write_text("Fatal Python error: Segmentation fault\n\nStack\n")
+    (tmp_path / "fault-5.txt").write_text("")
+    rec = load_record(tmp_path)
+    assert set(rec.py) == {4242}
+    assert rec.py[4242].exit_t == 10.5 and len(rec.py[4242].samples) == 1
+    assert rec.faults == {4242: "Fatal Python error: Segmentation fault\n\nStack"}
+    assert rec.last_activity() == 10.5
+
+
+def test_loading_an_empty_directory(tmp_path):
+    rec = load_record(tmp_path)
+    assert rec.meta == {} and rec.events == [] and rec.py == {}
+    assert rec.started is None and rec.child_pid is None and rec.last_activity() is None
