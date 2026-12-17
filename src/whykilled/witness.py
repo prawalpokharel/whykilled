@@ -28,6 +28,7 @@ import contextlib
 import os
 import signal
 import socket
+import struct
 import time
 from collections.abc import Iterable
 
@@ -35,11 +36,18 @@ from .probes import process_start
 from .process import end_process, retitle
 
 ANSWER = 2.0  # seconds to wait for an answer: the witness may have been swapped out
-GUARD = 0  # asks a witness to guard the pid that follows; any other number is a signal
+GUARD = 0  # asks a witness to guard a process; any other number is a signal
+GUARDED = struct.Struct("=id")  # its pid, and when it started: a later one can get that pid
 
 
 def _stand_by(sock: socket.socket, signals: Iterable[int], apart: bool, title: str) -> None:
     """The life of a witness: answer, for a signal number, whether that signal has come."""
+
+    def answer(what: bool) -> None:
+        # whykilled may have gone by now. The witness still reads what it was told last.
+        with contextlib.suppress(OSError):
+            sock.sendall(bytes([what]))
+
     if apart:
         os.setpgid(0, 0)
     for sig in signals:
@@ -47,27 +55,23 @@ def _stand_by(sock: socket.socket, signals: Iterable[int], apart: bool, title: s
     null = os.open(os.devnull, os.O_RDWR)
     for fd in (0, 1, 2):
         os.dup2(null, fd)
-    sock.sendall(bytes([retitle([title], name="signal-witness")]))
-    guarded: tuple[int, float] | None = None
-    while True:
-        asked = sock.recv(1)
-        if not asked:  # whykilled has gone
-            if guarded is not None and process_start(guarded[0]) == guarded[1]:
-                os.kill(guarded[0], signal.SIGKILL)
-            return
-        if asked[0] == GUARD:
-            pid = int.from_bytes(sock.recv(4), "big")
-            started = process_start(pid)  # another process can get the pid later
-            guarded = (pid, started) if started is not None else None
-            continue
-        came = asked[0] in signal.sigpending()
-        if came:
-            signal.sigwait({asked[0]})  # takes it, so that the next one can be told from it
-        sock.sendall(bytes([came]))
+    answer(retitle([title], name="signal-witness"))
+    guarded = None
+    with contextlib.suppress(OSError):  # the end of whykilled can show as an error
+        while asked := sock.recv(1):
+            if asked[0] == GUARD:
+                guarded = GUARDED.unpack(sock.recv(GUARDED.size, socket.MSG_WAITALL))
+                continue
+            came = asked[0] in signal.sigpending()
+            if came:
+                signal.sigwait({asked[0]})  # takes it: the next one can be told from it
+            answer(came)
+    if guarded is not None and process_start(guarded[0]) == guarded[1]:
+        os.kill(guarded[0], signal.SIGKILL)
 
 
 class Witness:
-    def __init__(self, signals: Iterable[int], apart: bool) -> None:
+    def __init__(self, signals: Iterable[int], apart: bool, earlier: Witness | None = None) -> None:
         """Start a witness, with `apart` in a process group of its own. May raise OSError."""
         self.pid: int | None = None
         self.silent = False  # it gave no answer in time
@@ -80,6 +84,8 @@ class Witness:
             if pid == 0:
                 try:
                     self.sock.close()
+                    if earlier is not None:
+                        earlier.sock.close()  # else that one would not see whykilled go
                     _stand_by(theirs, signals, apart, title)
                 finally:
                     os._exit(0)
@@ -116,10 +122,10 @@ class Witness:
             self.close()
             return None
 
-    def guard(self, pid: int) -> None:
+    def guard(self, pid: int, started: float) -> None:
         """Have this process killed with SIGKILL if whykilled ends without close()."""
         with contextlib.suppress(OSError):
-            self.sock.sendall(bytes([GUARD]) + pid.to_bytes(4, "big"))
+            self.sock.sendall(bytes([GUARD]) + GUARDED.pack(pid, started))
 
     def close(self) -> None:
         if self.pid is not None:  # before its socket, or it would take that for our end
@@ -137,7 +143,7 @@ class Witnesses:
         self.far: Witness | None = None
         if apart:
             try:
-                self.far = Witness(wanted, apart=True)
+                self.far = Witness(wanted, apart=True, earlier=self.near)
             except OSError:
                 self.near.close()
                 raise
@@ -159,9 +165,12 @@ class Witnesses:
 
     def guard(self, pid: int) -> None:
         """Both do it: a SIGKILL to whykilled's process group takes the near one along."""
+        started = process_start(pid)
+        if started is None:
+            return  # it has ended already
         for witness in (self.near, self.far):
             if witness is not None:
-                witness.guard(pid)
+                witness.guard(pid, started)
 
     def collected(self, pid: int) -> None:
         """The caller has collected this child process, which may have been a witness."""

@@ -7,6 +7,7 @@ on whether the test run itself has a terminal.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import fcntl
 import os
@@ -372,7 +373,8 @@ sys.exit(cli.main(["run", "--no-gpu", "--", "sh", "-c", "trap 'echo asked' TERM;
 """
 
 
-def test_a_witness_that_gave_no_answer_still_guards_the_command(base, tmp_path):
+@pytest.mark.parametrize("alone", ["", "near", "far"])
+def test_a_witness_that_gave_no_answer_still_guards_the_command(base, tmp_path, alone):
     proc = subprocess.Popen(
         [PY, script(tmp_path, SLOW_WITNESS, "slow.py")],
         env=dict(os.environ, WHYKILLED_DIR=str(base)),
@@ -381,15 +383,23 @@ def test_a_witness_that_gave_no_answer_still_guards_the_command(base, tmp_path):
         start_new_session=True,
     )
     try:
-        witnesses = [int(pid) for pid in read_line(proc, "witnesses ").split()]
+        near, far = (int(pid) for pid in read_line(proc, "witnesses ").split())
         read_line(proc, "ready")
         proc.send_signal(signal.SIGTERM)  # nobody says who this was sent to
         read_line(proc, "asked")
         command = load_record(list_runs(base)[-1]).child_pid
-        for pid in witnesses:
-            os.kill(pid, signal.SIGCONT)
         assert pid_alive(command)
+        if alone:
+            os.kill(near if alone == "far" else far, signal.SIGKILL)
+        else:
+            for pid in near, far:
+                os.kill(pid, signal.SIGCONT)
+            time.sleep(0.3)
         proc.kill()
+        proc.wait(timeout=60)
+        for pid in near, far:  # nobody is there any more to take a late answer
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGCONT)
         wait_for(lambda: not pid_alive(command), timeout=10)
     finally:
         proc.kill()
