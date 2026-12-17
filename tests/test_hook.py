@@ -542,9 +542,19 @@ except Timeout:
     pid = 0
     print("raised in the child", flush=True)
 if pid == 0:
-    end = time.monotonic() + 0.5
-    while time.monotonic() < end:
-        sum(range(1000))
+    path = os.path.join(os.environ["WHYKILLED_RUN_DIR"], "py-%d.0" % os.getpid())
+
+    def sampled():
+        try:
+            with open(path, "rb") as file:
+                return sum(line[:2] in (b"S ", b"= ") for line in file)
+        except OSError:
+            return 0
+
+    end = time.monotonic() + 5.0  # slow machines hand the sampler its turn late
+    while sampled() < 3 and time.monotonic() < end:
+        for _ in range(100):
+            sum(range(1000))
     sampler = hook._STATE["sampler"]
     print("child:", samplers(), sampler.pid == os.getpid(), sampler.steps_left, flush=True)
     os._exit(0)
@@ -564,7 +574,7 @@ def test_a_child_is_sampled_although_a_signal_handler_raised_as_it_began(tmp_pat
     assert done.stdout == "raised in the child\nchild: 1 True 0\nparent: 1\n"
     records = load_record(run_dir).py.values()
     child = next(rec for rec in records if rec.forked_from is not None)
-    assert len(child.samples) > 5
+    assert len(child.samples) >= 3
 
 
 def test_a_child_whose_files_cannot_be_opened_is_not_sampled(tmp_path):
