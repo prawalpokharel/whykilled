@@ -12,7 +12,16 @@ from pathlib import Path
 
 from . import __version__
 from .classify import Diagnosis, classify
-from .record import Record, base_dir, find_run, list_runs, load_record
+from .record import (
+    RUNS,
+    Record,
+    base_dir,
+    find_run,
+    list_runs,
+    load_record,
+    locked_runs,
+    may_read,
+)
 from .report import render, to_json
 from .text import fmt_command, fmt_day, fmt_secs, visible
 
@@ -154,6 +163,25 @@ def _unreadable(path: object, exc: BaseException) -> str:
     return f"whykilled: cannot read the record in {visible(str(path))}: {detail}"
 
 
+def _locked(runs: list[Path], base: Path) -> str:
+    what = str(runs[-1]) if len(runs) == 1 else f"{len(runs)} runs under {base}"
+    return f"no permission to read {visible(what)} (only root and the user who started a run can)"
+
+
+def _answer(text: str) -> int:
+    """Print what was asked for. Nobody may be reading it, and the disk may be full."""
+    try:
+        print(text, end="", flush=True)
+    except OSError as exc:
+        # What is left in the buffer would fail once more when Python ends.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        if isinstance(exc, BrokenPipeError):  # the reader went away: `whykilled why | head`
+            return 0
+        print(f"whykilled: cannot write the answer: {exc.strerror}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _read_run(path: Path) -> tuple[Record, Diagnosis]:
     """A record and its diagnosis, settled where a moment of patience can settle it.
 
@@ -186,8 +214,16 @@ def _why(args: argparse.Namespace) -> int:
         return 2
     base = base_dir(args.dir)
     path = find_run(base, args.run)
+    locked = locked_runs(base)
     if path is None:
-        if args.run and Path(args.run).expanduser().is_dir():
+        named = Path(args.run).expanduser() if args.run else None
+        if named is not None and named.is_dir():
+            locked = [] if may_read(named) else [named]
+        elif args.run:
+            locked = [run for run in locked if run.name.startswith((args.run, RUNS))]
+        if locked:
+            print(f"whykilled: {_locked(locked, base)}", file=sys.stderr)
+        elif named is not None and named.is_dir():
             print(
                 f"whykilled: {visible(args.run)} is not a record that whykilled wrote "
                 "(it has no meta.json from whykilled)",
@@ -211,15 +247,21 @@ def _why(args: argparse.Namespace) -> int:
     except Exception as exc:  # a record damaged in a way that the checks on load did not catch
         print(_unreadable(path, exc), file=sys.stderr)
         return 1
-    sys.stdout.write(text)
-    return 0
+    newer = [run for run in locked if run.name > path.name]
+    if newer and not args.run:
+        print(f"whykilled: not the latest run: {_locked(newer, base)}", file=sys.stderr)
+    return _answer(text)
 
 
 def _list(args: argparse.Namespace) -> int:
     base = base_dir(args.dir)
     runs = list_runs(base)
-    if not runs:
+    locked = locked_runs(base)
+    if locked:
+        print(f"whykilled: {_locked(locked, base)}", file=sys.stderr)
+    elif not runs:
         print(f"whykilled: no recorded run under {base}", file=sys.stderr)
+    if not runs:
         return 1
     rows = [("RUN", "STARTED", "LENGTH", "ENDED AS", "COMMAND")]
     for path in runs:
@@ -239,10 +281,11 @@ def _list(args: argparse.Namespace) -> int:
         except Exception:
             rows.append((path.name, "?", "?", "unreadable", ""))
     widths = [max(len(row[i]) for row in rows) for i in range(4)]
+    lines = []
     for row in rows:
         cells = [cell.ljust(width) for cell, width in zip(row[:4], widths, strict=True)]
-        print("  ".join([*cells, row[4]]))
-    return 0
+        lines.append("  ".join([*cells, row[4]]) + "\n")
+    return _answer("".join(lines))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -258,13 +301,9 @@ def main(argv: list[str] | None = None) -> int:
             return _why(args)
         if args.action == "list":
             return _list(args)
-    except FileNotFoundError as exc:  # a relative --dir in a directory that was deleted
+    except OSError as exc:  # a relative --dir in a directory that was deleted, for one
         print(f"whykilled: cannot look for records: {exc.strerror}", file=sys.stderr)
         return 1
-    except BrokenPipeError:
-        # The reader of our output went away (`whykilled why | head`).
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        return 0
     parser.print_help()
     return 2
 

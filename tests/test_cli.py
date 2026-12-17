@@ -398,6 +398,32 @@ def test_a_lot_of_output_passes_through_and_the_record_stays_small(base):
     assert why_json(base)["output"]["stdout"][-1].startswith("line 029999")
 
 
+@pytest.mark.parametrize("ask", [("why",), ("why", "--json"), ("list",)])
+def test_an_answer_that_cannot_be_written_ends_without_a_traceback(base, ask):
+    run_cli("run", "--", "sh", "-c", "exit 3", base=base)
+    env = dict(os.environ, WHYKILLED_DIR=str(base))
+
+    def answer(stdout, **kwargs):
+        return subprocess.run(
+            cli(*ask), env=env, stdout=stdout, stderr=subprocess.PIPE, text=True, **kwargs
+        )
+
+    done = answer(None, preexec_fn=lambda: os.close(1))  # `>&-`
+    assert (done.returncode, done.stderr) == (0, "")
+
+    reader, writer = os.pipe()
+    os.close(reader)  # nobody reads any more: `| true`
+    done = answer(writer)
+    os.close(writer)
+    assert (done.returncode, done.stderr) == (0, "")
+
+    if os.path.exists("/dev/full"):
+        with open("/dev/full", "w") as full:
+            done = answer(full)
+        assert done.returncode == 1
+        assert done.stderr == "whykilled: cannot write the answer: No space left on device\n"
+
+
 def test_a_reader_that_goes_away_does_not_hang_the_run(base):
     code = "import time\nwhile True:\n    print('x' * 1000, flush=True)\n    time.sleep(0.001)\n"
     proc = start_cli("run", "-q", "--", PY, "-c", code, base=base)

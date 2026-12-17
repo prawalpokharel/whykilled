@@ -409,6 +409,47 @@ def test_a_script_without_an_interpreter_line_runs_as_it_does_from_a_shell(base,
     assert done.returncode == 126 and "cannot run" in done.stderr
 
 
+@pytest.mark.skipif(ROOT, reason="root may read everything")
+def test_records_that_belong_to_another_user_are_named(base):
+    # A container that runs as root leaves such records in a folder that the host shares.
+    # Permission bits stand in for the other user here.
+    for _ in range(3):
+        assert run_cli("run", "-q", "--", "true", base=base).returncode == 0
+        time.sleep(0.01)  # run ids are told apart by the millisecond and the pid
+    old, new, newest = list_runs(base)
+    hint = "(only root and the user who started a run can)"
+    try:
+        newest.chmod(0)
+        done = run_cli("why", base=base)
+        assert done.returncode == 0 and new.name in done.stdout
+        said = f"whykilled: not the latest run: no permission to read {newest} {hint}\n"
+        assert done.stderr == said
+        assert run_cli("why", new.name, base=base).stderr == ""  # asked for this very run
+        for ref in (newest.name, str(newest)):
+            done = run_cli("why", ref, base=base)
+            assert (done.returncode, done.stdout) == (1, "")
+            assert done.stderr == f"whykilled: no permission to read {newest} {hint}\n"
+        done = run_cli("list", base=base)
+        assert done.returncode == 0 and old.name in done.stdout and new.name in done.stdout
+        assert done.stderr == f"whykilled: no permission to read {newest} {hint}\n"
+
+        old.chmod(0)
+        new.chmod(0)
+        for command in ("why", "list"):
+            done = run_cli(command, base=base)
+            assert (done.returncode, done.stdout) == (1, "")
+            assert done.stderr == f"whykilled: no permission to read 3 runs under {base} {hint}\n"
+
+        (base / RUNS).chmod(0)
+        for command in ("why", "list"):
+            done = run_cli(command, base=base)
+            assert (done.returncode, done.stdout) == (1, "")
+            assert done.stderr == f"whykilled: no permission to read {base / RUNS} {hint}\n"
+    finally:
+        for path in (base / RUNS, old, new, newest):
+            path.chmod(0o700)
+
+
 WRITES_TO_CLOSED_STREAMS = """
 import os, sys
 
@@ -428,8 +469,19 @@ sys.exit(5)
 """
 
 
-@pytest.mark.parametrize("closed", [(1,), (2,), (1, 2), (0, 1, 2)])
-def test_standard_streams_that_are_closed_stay_out_of_the_record(base, tmp_path, closed):
+# libffi keeps its own library file open on some systems (Ubuntu 26.04), from the moment that
+# ctypes is imported. Here something does the same everywhere.
+BESIDE_A_LIBRARY_THAT_KEEPS_A_FILE = """
+import os, sys
+os.open(sys.executable, os.O_RDONLY)
+from whykilled.cli import main
+sys.exit(main(sys.argv[1:]))
+"""
+
+
+@pytest.mark.parametrize("library", [False, True])
+@pytest.mark.parametrize("closed", [(0,), (1,), (2,), (1, 2), (0, 1, 2)])
+def test_standard_streams_that_are_closed_stay_out_of_the_record(base, tmp_path, closed, library):
     # As with `>&-`. A file that whykilled or its hook opened would get the number that is
     # free, and what is meant for stdout would end up in the record.
     result = tmp_path / "result"
@@ -454,7 +506,8 @@ def test_standard_streams_that_are_closed_stay_out_of_the_record(base, tmp_path,
 
     expected = " ".join("no" if fd in closed else "yes" for fd in (0, 1, 2))
     assert outcome() == expected
-    assert outcome(*cli("run", "--")) == expected
+    whykilled = [PY, "-c", BESIDE_A_LIBRARY_THAT_KEEPS_A_FILE] if library else cli()
+    assert outcome(*whykilled, "run", "--") == expected
     run = list_runs(base)[-1]
     for path in run.iterdir():
         if path.is_file() and not path.name.startswith("output."):

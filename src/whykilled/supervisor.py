@@ -246,10 +246,15 @@ class Supervisor:
         The next file that whykilled opened would get the free number otherwise, and what is
         meant for stdout would end up in that file. The command still starts without them,
         because these descriptors are not passed on to it.
+
+        A library of this process may have been first. libffi, for one, can keep a file open
+        from the moment that ctypes is imported. Such a file closes when a program is
+        started, which nothing that was passed on to whykilled can do.
         """
         for fd in (0, 1, 2):
             try:
-                os.fstat(fd)
+                if not os.get_inheritable(fd):
+                    self.closed.add(fd)
             except OSError:
                 null = os.open(os.devnull, os.O_RDWR)
                 if null != fd:

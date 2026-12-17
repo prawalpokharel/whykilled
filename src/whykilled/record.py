@@ -158,6 +158,34 @@ def list_runs(base: Path) -> list[Path]:
     return sorted(runs, key=lambda p: p.name)
 
 
+def may_read(run: Path) -> bool:
+    """False when this user is not allowed to read the record in `run`."""
+    try:
+        with open(run / "meta.json", "rb"):
+            return True
+    except OSError as exc:
+        return not isinstance(exc, PermissionError)
+
+
+def locked_runs(base: Path) -> list[Path]:
+    """What `list_runs` left out because this user is not allowed to read it, oldest first.
+
+    A run that another user recorded, as with a container that ran as root. The folder of
+    all runs stands for itself when it cannot even be listed.
+    """
+    locked = []
+    for root in record_bases(base):
+        try:
+            entries = [p for p in (root / RUNS).iterdir() if RUN_ID.fullmatch(p.name)]
+        except PermissionError:
+            locked.append(root / RUNS)
+        except OSError:
+            continue
+        else:
+            locked += [p for p in entries if not may_read(p)]
+    return sorted(locked, key=lambda p: p.name)
+
+
 def find_run(base: Path, ref: str | None) -> Path | None:
     """Resolve a run reference: nothing (latest), a path, a run id or a unique prefix.
 
