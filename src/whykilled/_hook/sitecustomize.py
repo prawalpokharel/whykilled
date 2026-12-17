@@ -20,8 +20,9 @@ The job has to behave as it does without this module. So the thread
     block it, so a program that blocks SIGTERM, to collect it with sigwait(), would be
     killed by it through this thread;
   - is stopped around every os.fork(), so a program that forks while it has one thread
-    still forks with one thread. On Python 3.13, os.fork and os.forkpty are wrapped so that
-    the thread starts again after the fork call has returned;
+    still forks with one thread. os.fork and os.forkpty are wrapped for that. At-fork hooks
+    would not do: what a signal handler of the program raises while such a hook runs, like
+    the KeyboardInterrupt of a Ctrl-C, is printed and dropped by the interpreter;
   - has ended before the interpreter finalizes at a normal exit;
   - takes no stacks where sys._current_frames() is not safe: without the GIL and, before
     Python 3.15, while the process has more than one interpreter.
@@ -50,6 +51,7 @@ import _thread
 import os
 import sys
 import time
+from _functools import partial
 
 _STATE = {}
 
@@ -167,45 +169,52 @@ def _crowded():
 
 
 class _Thread(object):
-    """A thread that can be joined although the threading module does not know it."""
+    """A thread that takes no signals, and that can be joined although the threading module
+    does not know it."""
 
     def __init__(self, target):
         self.target = target
         self.handle = None  # Python 3.13 and later
         self.native_id = None
-        self.begun = _allocate_lock()  # before: held until _main() has set the next one
-        self.alive = None  # held until the interpreter has dropped the thread
+        self.begun = _allocate_lock()  # held until the thread runs
+        self.begun.acquire()
+        self.alive = None  # before 3.13: held until the interpreter has dropped the thread
 
     def start(self):
         if _start_joinable_thread is not None:
-            self.handle = _start_joinable_thread(self.target)
-            return
-        self.begun.acquire()
-        try:
+            self.handle = _start_joinable_thread(self._main)
+        else:
             _start_new_thread(self._main, ())
-        except BaseException:
-            self.begun.release()
-            raise
 
     def _main(self):
+        _signal.pthread_sigmask(_signal.SIG_BLOCK, _every_signal())
         self.native_id = _get_native_id()
-        self.alive = _set_sentinel()
-        self.alive.acquire()
+        if _start_joinable_thread is None:
+            self.alive = _set_sentinel()
+            self.alive.acquire()
         self.begun.release()
         self.target()
+
+    def wait_begun(self, timeout):
+        """Wait until the thread runs. False if it does not after `timeout` seconds."""
+        if not self.begun.acquire(True, timeout):
+            return False
+        self.begun.release()
+        return True
 
     def join(self, timeout):
         """Wait until the thread has ended. False if it has not after `timeout` seconds."""
         if self.handle is not None:
             self.handle.join(timeout)
-            return self.handle.is_done()
-        if not self.begun.acquire(True, timeout):
-            return False
-        self.begun.release()
-        if self.alive is not None:
-            if not self.alive.acquire(True, timeout):
+            if not self.handle.is_done():
                 return False
-            self.alive.release()
+        else:
+            if not self.wait_begun(timeout):
+                return False
+            if self.alive is not None:
+                if not self.alive.acquire(True, timeout):
+                    return False
+                self.alive.release()
         _wait_gone(self.native_id)
         return True
 
@@ -231,6 +240,8 @@ class _Sampler(object):
         self.errors = 0
         self.thread = None
         self.stop = None
+        self.asked = False  # has the thread been asked to stop?
+        self.forking = {}  # the threads of the program that are in a fork right now
         self.begun = None
         self.due = None  # when to take the next sample: one thread hands it on to the next
         self.ident = None
@@ -374,12 +385,16 @@ class _Sampler(object):
         interval = self.interval
         clock = time.monotonic
         due = max(self.due, self.begun)  # not late before this thread was started
+        wait = due - clock()
         while True:
-            wait = due - clock()
             if (wait > 0 and stopped(True, wait)) or self.finished:
                 return
+            now = clock()
+            lag = now - due
+            # Set before the sample: while that writes, native code may take the lock.
+            due = self.due = now + interval
             try:
-                self.sample(clock() - due)
+                self.sample(lag)
                 self.errors = 0
             except Exception as exc:  # the sampler must never disturb the program
                 self.errors += 1
@@ -387,7 +402,7 @@ class _Sampler(object):
                     _debug("sample failed: %r" % (exc,))
                 if self.errors >= 50:
                     return
-            due = self.due = clock() + interval
+            wait = interval
 
     def start(self):
         if self.blind:
@@ -395,39 +410,50 @@ class _Sampler(object):
             return
         self.stop = _allocate_lock()
         self.stop.acquire()
+        self.asked = False
         self.begun = time.monotonic()  # the thread itself may have to wait for the lock
         if self.due is None:
             self.due = self.begun + self.interval
-        thread = _Thread(self.run)
-        mask = _signal.pthread_sigmask(_signal.SIG_BLOCK, _every_signal())
+        self.thread = thread = _Thread(self.run)
         try:
-            thread.start()  # a thread starts with the signal mask of the one that made it
-            self.thread = thread
-        finally:
-            _signal.pthread_sigmask(_signal.SIG_SETMASK, mask)
+            thread.start()
+        except Exception as exc:
+            if not _from_program(exc):
+                self.thread = None  # there is none: the system allows no more threads
+            raise
+        # It blocks its signals first of all. From then on none meant for the program can
+        # go to it. And faulthandler shows no stack of any thread (Python 3.14) if the
+        # program crashes while there is one that does not run yet.
+        thread.wait_begun(1.0)
 
     def ask_stop(self):
+        self.asked = True
         try:
             self.stop.release()
         except RuntimeError:
             pass  # it was asked before
 
     def pause(self):
+        self.forking[_get_ident()] = True
         thread = self.thread
         if thread is not None:
             self.ask_stop()
-            if thread.join(1.0):
+            if thread.join(1.0) and self.thread is thread:
                 self.thread = None
             # else it is stuck, and resume() must not start a second one beside it
 
     def resume(self):
+        self.forking.pop(_get_ident(), None)
         thread = self.thread
         if thread is not None:
+            if not self.asked:
+                return  # another thread of the program forked too, and has started it again
+            self.ask_stop()
             if not thread.join(0.5):
                 _debug("sampler did not stop for a fork; stack samples end here")
                 return
             self.thread = None
-        if not self.finished:
+        if not self.finished and not self.forking:
             self.start()
 
     def mark_exit(self):
@@ -454,80 +480,46 @@ class _Sampler(object):
 
 
 def _wait_gone(tid):
-    """Wait until the OS thread `tid` has really ended, when the interpreter is done with it.
+    """Wait until the kernel has dropped the OS thread `tid`, which the interpreter is done with.
 
-    Before Python 3.13 the interpreter drops a thread a moment before the OS thread ends.
-    Python 3.12 counts OS threads when it forks and warns when there is more than one, so a
-    fork right after join() could still count this thread.
+    Since Python 3.12 a fork warns when the kernel counts more than one thread, and it
+    counts one that has been joined for a moment longer: for microseconds as a rule, and for
+    0.2 s on a machine with far more to run than processors.
     """
-    if sys.version_info[:2] != (3, 12):
+    if sys.version_info < (3, 12):
         return
-    task = "/proc/self/task/%s" % (tid,)
-    if tid and os.path.isdir("/proc/self/task"):
+    if os.path.isdir("/proc/self/task"):
+        task = "/proc/self/task/%s" % (tid,)
         deadline = time.monotonic() + 1.0  # it only has to be scheduled once more
-        while os.path.exists(task) and time.monotonic() < deadline:
+        while tid and os.path.exists(task) and time.monotonic() < deadline:
             _sleep(0.0001)
-    else:
-        _sleep(0.002)  # no /proc to look at: a thread ends within microseconds
+    elif sys.version_info < (3, 13):
+        _sleep(0.002)  # no /proc to look at, and join() does not wait for the OS thread
 
 
-def _before_fork():
-    sampler = _STATE.get("sampler")
-    if sampler is not None:
-        # A fork from a single-threaded process is the safe kind, and Python 3.12+ warns
-        # about the other kind. Stop the thread so this module does not change which
-        # kind the program's fork is.
-        sampler.pause()
+def _from_program(exc):
+    """Was it raised by a signal handler of the program that ran in the midst of this
+    module's code? Such an exception is the program's, and must get there."""
+    trace = exc.__traceback__
+    while trace.tb_next is not None:
+        trace = trace.tb_next
+    return trace.tb_frame.f_globals is not globals()
 
 
-def _after_fork_parent():
-    if _IN_FORK:
-        return  # _wrap_fork restarts the sampler once the fork call has returned
-    sampler = _STATE.get("sampler")
-    if sampler is not None:
-        try:
-            sampler.resume()
-        except Exception as exc:
-            _debug("could not restart after fork: %r" % (exc,))
-
-
-_IN_FORK = []  # one entry for each fork running through _wrap_fork
-
-
-def _wrap_fork(real):
-    """os.fork or os.forkpty, with the sampler restarted after the call returns.
-
-    Python 3.13 counts threads for its fork warning after the at-fork hooks have run,
-    so a sampler restarted in the after_in_parent hook would make every fork warn.
-    """
-
-    def fork(*args, **kwargs):
-        _IN_FORK.append(True)
-        try:
-            result = real(*args, **kwargs)
-        except BaseException:
-            _IN_FORK.pop()
-            _after_fork_parent()
+def _resume(sampler):
+    try:
+        sampler.resume()
+    except Exception as exc:
+        if _from_program(exc):
             raise
-        _IN_FORK.pop()
-        pid = result[0] if isinstance(result, tuple) else result
-        if pid != 0:
-            _after_fork_parent()
-        return result
-
-    for name in ("__module__", "__name__", "__qualname__", "__doc__"):
-        try:
-            setattr(fork, name, getattr(real, name))
-        except (AttributeError, TypeError):
-            pass
-    fork.__wrapped__ = real
-    return fork
+        _debug("could not restart after fork: %r" % (exc,))
 
 
-def _after_fork_child():
+def _start_in_child():
     old = _STATE.get("sampler")
     if old is None:
         return
+    _STATE["sampler"] = None  # the old one writes to the record of the parent
     try:
         if _owned(old.fd, old.dev, old.ino):
             os.close(old.fd)
@@ -539,13 +531,97 @@ def _after_fork_child():
             old.max_threads,
             forked_from=old.pid,
         )
-        _STATE["sampler"] = new
         new.open_segment()
+        _STATE["sampler"] = new
         new.start()
         _fault_setup(old.run_dir, forked=True)
     except Exception as exc:
-        _STATE["sampler"] = None
+        if _from_program(exc):
+            raise
         _debug("could not start in forked child: %r" % (exc,))
+
+
+_CALL = (lambda real, args, kwargs: real(*args, **kwargs)).__code__
+
+
+def _call_from(caller, real, args, kwargs):
+    """Call `real` as if the line that `caller` is at did so itself.
+
+    Python 3.12 and later warn about a fork in a process with several threads, and say
+    where it was called. Whether the warning is shown depends on that place as well.
+    """
+    if caller is None or sys.version_info < (3, 12):
+        return real(*args, **kwargs)
+    place = caller.f_code
+    code = _CALL.replace(
+        co_filename=place.co_filename, co_name=place.co_name, co_firstlineno=caller.f_lineno
+    )
+    return type(_call_from)(code, caller.f_globals)(real, args, kwargs)
+
+
+def _wrap_fork(real):
+    """os.fork or os.forkpty, with the sampler stopped before and started after.
+
+    A fork from a process with one thread is the safe kind, and Python 3.12 and later warn
+    about the other kind. The sampler must not change which kind the program's fork is.
+
+    A signal handler of the program can raise in here at any time. That comes out of the
+    fork call, as it does without this module when the signal arrives during the call.
+    """
+
+    def fork(*args, **kwargs):
+        try:
+            caller = sys._getframe(1)
+        except ValueError:
+            caller = None  # called by C code, with no Python function below
+        sampler = _STATE.get("sampler")
+        if sampler is None:
+            return _call_from(caller, real, args, kwargs)
+        try:
+            sampler.pause()
+        except BaseException:
+            _resume(sampler)
+            raise
+        del _C_FORK[:]
+        try:
+            return _call_from(caller, real, args, kwargs)
+        finally:
+            _C_FORK[:] = [None]
+            if os.getpid() == sampler.pid:
+                _resume(sampler)
+            else:
+                _start_in_child()
+
+    for name in ("__module__", "__name__", "__qualname__", "__doc__"):
+        try:
+            setattr(fork, name, getattr(real, name))
+        except (AttributeError, TypeError):
+            pass
+    fork.__wrapped__ = real
+    return fork
+
+
+# At-fork hooks are for the forks that C code makes, as subprocess does for a preexec_fn.
+# While os.fork runs, not even the first instruction of one may run: a signal that arrived
+# during the fork would be handled there, and what its handler raises would be dropped. So
+# each hook is a min() over this list, which calls a function for every item that is in it.
+_C_FORK = [None]
+
+
+def _before_c_fork(_):
+    sampler = _STATE.get("sampler")
+    if sampler is not None and sys.version_info >= (3, 12):  # others do not warn
+        sampler.pause()
+
+
+def _after_c_fork_parent(_):
+    sampler = _STATE.get("sampler")
+    if sampler is not None and sys.version_info >= (3, 12):
+        _resume(sampler)
+
+
+def _after_c_fork_child(_):
+    _start_in_child()
 
 
 def _at_exit():
@@ -576,6 +652,8 @@ def _fault_setup(run_dir, forked=False):
         faulthandler.enable(file=fd, all_threads=True)
         _STATE["fault"] = (fd, st.st_dev, st.st_ino)
     except Exception as exc:
+        if _from_program(exc):
+            raise
         _debug("faulthandler not set up: %r" % (exc,))
 
 
@@ -640,14 +718,13 @@ def _start(run_dir):
     atexit.register(_at_exit)
     if hasattr(os, "register_at_fork"):
         os.register_at_fork(
-            before=_before_fork,
-            after_in_parent=_after_fork_parent,
-            after_in_child=_after_fork_child,
+            before=partial(min, _C_FORK, key=_before_c_fork, default=None),
+            after_in_parent=partial(min, _C_FORK, key=_after_c_fork_parent, default=None),
+            after_in_child=partial(min, _C_FORK, key=_after_c_fork_child, default=None),
         )
-        if sys.version_info[:2] == (3, 13):
-            for name in ("fork", "forkpty"):
-                if hasattr(os, name):
-                    setattr(os, name, _wrap_fork(getattr(os, name)))
+        for name in ("fork", "forkpty"):
+            if hasattr(os, name):
+                setattr(os, name, _wrap_fork(getattr(os, name)))
 
 
 def _boot():

@@ -266,6 +266,233 @@ def test_many_forks_in_a_row_stay_quiet(tmp_path):
     assert list(run_dir.glob("py-*"))  # the sampler did run
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the kernel of Linux")
+def test_many_forks_stay_quiet_on_a_busy_machine_too(tmp_path):
+    # The kernel counts a thread for a moment after join() has returned. With more to run
+    # than processors, a third of the forks of Python 3.15 came in that moment.
+    spin = [sys.executable, "-S", "-c", "while True: pass"]
+    others = [subprocess.Popen(spin) for _ in range(3 * (os.cpu_count() or 1))]
+    try:
+        flags = ("-W", "always")
+        done, _ = run_script(tmp_path, MANY_FORKS, "300", flags=flags, timeout=600)
+    finally:
+        for process in others:
+            process.kill()
+        for process in others:
+            process.wait()
+    assert done.returncode == 0 and done.stdout == "forked\n", done.stderr
+    assert done.stderr.count("is multi-threaded") == 0, done.stderr
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux") or sys.version_info < (3, 12),
+    reason="Python 3.12 and later count the threads that the kernel knows",
+)
+def test_the_hook_waits_until_the_kernel_has_dropped_a_thread(tmp_path):
+    source = """
+import threading, time
+import _whykilled_hook as hook
+
+thread = threading.Thread(target=time.sleep, args=(0.3,))
+thread.start()
+started = time.monotonic()
+hook._wait_gone(thread.native_id)
+print(thread.is_alive(), time.monotonic() - started >= 0.2)
+"""
+    done, _ = run_script(tmp_path, source)
+    assert done.returncode == 0 and done.stdout == "False True\n", (done.stdout, done.stderr)
+
+
+INTERRUPTED_FORK = """
+import os, signal, sys, time
+import _whykilled_hook as hook
+
+parent = os.getpid()
+where = sys.argv[1]
+owner, name = {
+    "before": (hook._Thread, "join"),  # while the sampler's thread ends
+    "after": (hook._Thread, "wait_begun"),  # while the next one starts
+    "child": (hook._Sampler, "open_segment"),
+}[where]
+real = getattr(owner, name)
+
+def interrupted(self, *args):
+    if (os.getpid() == parent) == (where != "child"):
+        setattr(owner, name, real)
+        os.kill(os.getpid(), signal.SIGALRM)  # the signal comes in the midst of the hook
+    return real(self, *args)
+
+class Timeout(Exception):
+    pass
+
+def handler(signum, frame):
+    raise Timeout
+
+signal.signal(signal.SIGALRM, handler)
+setattr(owner, name, interrupted)
+try:
+    pid = os.fork()
+except Timeout:
+    print("raised in the", "parent" if os.getpid() == parent else "child", flush=True)
+    pid = None if os.getpid() == parent else 0
+if pid == 0:
+    os._exit(0)
+setattr(owner, name, real)
+try:
+    while True:
+        os.wait()
+except ChildProcessError:
+    pass
+pid = os.fork()  # everything works as before afterwards
+if pid == 0:
+    os._exit(0)
+os.waitpid(pid, 0)
+end = time.monotonic() + 0.5
+while time.monotonic() < end:
+    sum(range(1000))
+print("the sampler goes on:", hook._STATE["sampler"].thread is not None)
+"""
+
+
+@pytest.mark.parametrize("where", ["before", "after", "child"])
+def test_what_a_signal_handler_raises_during_a_fork_reaches_the_program(tmp_path, where):
+    done, run_dir = run_script(tmp_path, INTERRUPTED_FORK, where)
+    assert done.returncode == 0 and done.stderr == "", done.stderr
+    process = "child" if where == "child" else "parent"
+    assert done.stdout == f"raised in the {process}\nthe sampler goes on: True\n"
+    parent = min(load_record(run_dir).py.values(), key=lambda rec: rec.started)
+    assert parent.exit_t - parent.samples[-1].t < 0.4
+
+
+FORKS_UNTIL_INTERRUPTED = """
+import os
+
+print("ready", flush=True)
+try:
+    while True:
+        pid = os.fork()
+        if pid == 0:
+            os._exit(0)
+        os.waitpid(pid, 0)
+except KeyboardInterrupt:
+    print("interrupted", flush=True)
+    os._exit(0)
+"""
+
+
+def test_an_interrupt_is_never_lost_beside_forks(tmp_path):
+    # At-fork hooks stopped the sampler once. The interpreter drops what is raised in one,
+    # and a process that forks all the time lost every second Ctrl-C.
+    script = tmp_path / "job.py"
+    script.write_text(FORKS_UNTIL_INTERRUPTED)
+    (tmp_path / "run").mkdir()
+    for attempt in range(15):
+        process = subprocess.Popen(
+            [sys.executable, "-W", "ignore", str(script)],
+            env=hook_env(tmp_path / "run", WHYKILLED_STACK_INTERVAL="0.1"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert process.stdout.readline() == "ready\n"
+            time.sleep(0.02 + attempt * 0.004)
+            process.send_signal(signal.SIGINT)
+            out, err = process.communicate(timeout=20)
+        finally:
+            process.kill()
+        assert (process.returncode, out, err) == (0, "interrupted\n", "")
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="older versions do not warn")
+def test_a_fork_warning_that_the_program_causes_itself_names_its_own_line(tmp_path):
+    source = """
+import os, threading
+
+done = threading.Event()
+threading.Thread(target=done.wait).start()
+pid = os.fork()
+if pid == 0:
+    os._exit(0)
+os.waitpid(pid, 0)
+done.set()
+"""
+    done, _ = run_script(tmp_path, source)  # shown by default: it is the main module's
+    job = tmp_path / "job.py"
+    plain = subprocess.run([sys.executable, str(job)], capture_output=True, text=True, timeout=60)
+    assert f"{job}:6: DeprecationWarning: This process (pid=" in plain.stderr
+    assert [line.split("(pid=")[0] for line in done.stderr.splitlines()] == [
+        line.split("(pid=")[0] for line in plain.stderr.splitlines()
+    ]
+
+
+TWO_THREADS_FORK = """
+import os, threading, time
+
+def forks():
+    for _ in range(60):
+        pid = os.fork()
+        if pid == 0:
+            os._exit(0)
+        os.waitpid(pid, 0)
+
+threads = [threading.Thread(target=forks) for _ in range(2)]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+
+def alone_again():
+    end = time.monotonic() + 0.5
+    while time.monotonic() < end:
+        sum(range(1000))
+
+alone_again()
+if os.path.isdir("/proc/self/task"):
+    assert len(os.listdir("/proc/self/task")) == 2  # this one and the sampler's
+"""
+
+
+def test_two_threads_that_fork_at_the_same_time(tmp_path):
+    flags = ("-W", "ignore")
+    done, run_dir = run_script(
+        tmp_path, TWO_THREADS_FORK, flags=flags, timeout=300, WHYKILLED_DEBUG="1"
+    )
+    assert done.returncode == 0 and done.stderr == "", done.stderr  # no thread was waited for
+    parent = min(load_record(run_dir).py.values(), key=lambda rec: rec.started)
+    assert "alone_again" in funcs(parent.last)
+
+
+def test_a_fork_with_no_python_function_below_it(tmp_path):
+    done, run_dir = run_script(tmp_path, "import atexit, os\natexit.register(os.fork)\n")
+    assert done.returncode == 0 and done.stdout == done.stderr == "", done.stderr
+    assert wait_for(lambda: len(load_record(run_dir).py) == 2)
+
+
+def test_a_fork_that_c_code_makes_stays_quiet(tmp_path):
+    source = """
+import os, subprocess, sys, time
+
+def child_setup():
+    os.write(1, b"set up\\n")
+
+end = time.monotonic() + 0.1
+while time.monotonic() < end:
+    pass
+for _ in range(20):
+    subprocess.run([sys.executable, "-S", "-c", "pass"], preexec_fn=child_setup, check=True)
+end = time.monotonic() + 0.3
+while time.monotonic() < end:
+    pass
+"""
+    done, run_dir = run_script(tmp_path, source, flags=("-W", "always"), timeout=300)
+    assert done.returncode == 0 and done.stdout == "set up\n" * 20, done.stderr
+    stray = 1 if sys.platform == "darwin" else 0  # see test_many_forks_in_a_row_stay_quiet
+    assert done.stderr.count("is multi-threaded") <= stray, done.stderr
+    parent = min(load_record(run_dir).py.values(), key=lambda rec: rec.started)
+    assert parent.exit_t - parent.samples[-1].t < 0.2
+
+
 FORKS_ALL_THE_TIME = """
 import os, signal, sys, time
 
@@ -522,7 +749,8 @@ import _whykilled_hook as hook
 sampler = hook._STATE["sampler"]
 sampler.pause()
 now = [100.0]
-delays = [0.0, 0.02, 0.0, 0.75, 0.0]  # how much later than asked for each wait returns
+delays = [0.0, 0.02, 0.0, 0.75, 0.0, 0.0, 0.0]  # how much later than asked each wait returns
+inside = [0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0]  # how long native code keeps the lock in a sample
 
 def wait(blocking, interval):
     if not delays:
@@ -538,6 +766,7 @@ take, lags = sampler.sample, []
 def sample(lag):
     lags.append(round(lag, 6))
     take(lag)
+    now[0] += inside.pop(0)
 
 sampler.sample = sample
 sampler.open_segment()
@@ -550,9 +779,10 @@ print(lags)
 def test_only_a_late_sample_is_marked_as_late(tmp_path):
     done, run_dir = run_script(tmp_path, FAKE_CLOCK)
     assert done.returncode == 0, done.stderr
-    assert done.stdout == "[0.0, 0.02, 0.0, 0.75, 0.0]\n"
+    assert done.stdout == "[0.0, 0.02, 0.0, 0.75, 0.0, 0.5, 0.0]\n"
     rec = next(iter(load_record(run_dir).py.values()))
-    assert [s.lag for s in rec.samples[-5:]] == [0.0, 0.0, 0.0, 0.75, 0.0]  # 0.02 s is nothing
+    lags = [s.lag for s in rec.samples[-7:]]
+    assert lags == [0.0, 0.0, 0.0, 0.75, 0.0, 0.5, 0.0]  # 0.02 s is nothing
 
 
 # ------------------------------------------- the job behaves as it does without the hook
