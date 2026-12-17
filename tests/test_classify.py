@@ -1630,7 +1630,7 @@ def test_a_stop_request_long_before_the_kill_is_not_its_first_step():
     assert "no stop request reached whykilled in the 15 min 0 s before the kill" in text_of(d)
 
 
-def ends_long_after(request, how, end=1810.0):
+def ends_long_after(requests, how, end=1810.0):
     """One record for each way in which a report says that nothing asked the job to stop."""
     killed = how.startswith("killed")
     mac, last, meta = None, ROOMY, {}
@@ -1647,7 +1647,7 @@ def ends_long_after(request, how, end=1810.0):
     for t in (end - 1.0, end - 0.5, end):
         usage = None if mac else cg(15 * MIB, None, swap=0)
         b.sample(t, mem=10 * MIB, cg=usage, host=last)
-    if request is not None:
+    for request in requests:
         b.signal(*request[:2], to=request[2])
     if killed:
         b.exit(end, signal=9).final(cg=None if mac else cg(15 * MIB, None, swap=0), host=last)
@@ -1674,18 +1674,25 @@ DENIALS = re.compile(
 )
 def test_no_report_denies_a_stop_request_that_the_record_holds(which, where):
     how = f"{which} {where}".strip()
-    told = {}
-    for request in (None, (10.0, "SIGTERM", "command"), (1800.0, "SIGTERM", "failed")):
-        d = ends_long_after(request, how)
+    for requests in (
+        [],
+        [(10.0, "SIGTERM", "command")],
+        [(1800.0, "SIGTERM", "failed")],
+        [(890.0, "SIGTERM", "command"), (930.0, "SIGTERM", "command")],
+    ):
+        d = ends_long_after(requests, how)
         text = " ".join([d.title, text_of(d)])
-        told[request] = DENIALS.findall(text)
-        if request is None:
-            assert told[None], text  # this is one of the reports that say so
-        elif request[0] == 10.0:  # half an hour before the end: not the first step of the kill
-            assert d.cause != "term-then-kill" and not told[request], text
+        told = DENIALS.findall(text)
+        if not requests:
+            assert told, text  # this is one of the reports that say so
+        elif requests[0][0] == 10.0:  # half an hour before the end: not the first step of the kill
+            assert d.cause != "term-then-kill" and not told, text
             assert "in the 15 min 0 s before" in text and "SIGTERM 30 min 0 s before" in text
+        elif requests[0][0] == 890.0:  # it began 15 min 20 s before the end, and went on later
+            assert d.cause == "term-then-kill" and not told, text
+            assert "in the 15 min 0 s before" not in text and d.facts["grace"] == 920.0
         else:  # whykilled could not pass it on, but somebody has asked for a stop
-            assert d.cause == "term-then-kill" and not told[request], text
+            assert d.cause == "term-then-kill" and not told, text
             assert "and could not forward it" in text and d.facts["grace"] == 10.0
 
 
@@ -1756,15 +1763,27 @@ def test_stack_samples_after_whykilled_stopped_show_that_the_job_ran_on():
 
 
 def test_stack_samples_that_end_with_whykilled_are_no_sign_of_it():
-    for last, line in (
-        (5.1, "the last stack sample of the job's Python processes came 0.10 s after whykilled's"),
-        (4.95, "no Python process of the job wrote a stack sample after whykilled's last entry"),
+    for last, exit_t, line in (
+        (5.1, None, "the last stack sample of the job's Python processes came 0.10 s after whyk"),
+        (4.95, None, "no Python process of the job wrote a stack sample after whykilled's last en"),
+        (4.9, 5.5, "a Python process of the job exited 0.50 s after whykilled's last entry"),
     ):
         b = mac_run()
-        b.py[b.child_pid] = stack_samples(b.child_pid, [1.0, 4.9, last])
+        b.py[b.child_pid] = stack_samples(b.child_pid, [1.0, 4.9, last], exit_t=exit_t)
         d = classify(b.build())
         assert d.cause == "vanished" and d.confidence == "medium"
         assert line in text_of(d)
+
+
+def test_a_python_process_that_exited_long_after_whykilled_stopped():
+    b = mac_run()
+    b.py[b.child_pid] = stack_samples(b.child_pid, [1.0, 4.9], exit_t=20.0)
+    d = classify(b.build())
+    assert (
+        d.cause == "supervisor-gone" and "a Python process of it exited 15.0 s later" in d.summary
+    )
+    assert f"pid {b.child_pid}, a Python process of the job, exited at" in text_of(d)
+    assert "stack samples" not in text_of(d)
 
 
 def test_without_stacks_or_pdeathsig_it_is_not_known_whether_the_job_stopped():

@@ -638,6 +638,9 @@ class PyRecord:
     exit_t: float | None = None
     blind: tuple[float, str] | None = None  # since when the hook took no stacks, and why
     cut: bool = False  # the disk had no room for what came after the end of its files
+    # A write found no room between the whole lines with these times. The first is None
+    # when no line with a time came before.
+    no_room: list[tuple[float | None, float]] = field(default_factory=list)
 
     @property
     def last(self) -> StackSample | None:
@@ -721,13 +724,15 @@ class Record:
             times += [line.t for line in lines[-1:] if line.t]
         return max(times) if times else None
 
-    def python_last(self) -> tuple[float, int] | None:
-        """Latest stack sample or exit mark of a Python process of the job: (time, pid)."""
-        best: tuple[float, int] | None = None
+    def python_last(self) -> tuple[float, int, bool] | None:
+        """Latest stack sample or exit mark of a Python process of the job: (time, pid, and
+        whether it is the exit mark)."""
+        best: tuple[float, int, bool] | None = None
         for pid, rec in self.py.items():
-            for t in (rec.samples[-1].t if rec.samples else None, rec.exit_t):
+            last = rec.samples[-1].t if rec.samples else None
+            for t, exited in ((last, False), (rec.exit_t, True)):
                 if t is not None and (best is None or t > best[0]):
-                    best = (t, pid)
+                    best = (t, pid, exited)
         return best
 
 
@@ -1004,11 +1009,17 @@ def _parse_py_segment(data: bytes) -> tuple[dict, PyRecord] | None:
     part = PyRecord(0)
     last: StackSample | None = None
     lag = 0.0
+    seen: float | None = None  # the time on the last whole line that has one
+    failed = False  # a write after that line found no room
+    after: float | None = None
     for line in lines:
         tag, rest = line[:2], line[2:]
         if "\0" in line:  # a full disk cut it short, and all that the same write had to say
             lag = 0.0
+            if not failed:
+                failed, after = True, seen
             continue
+        t: float | None = None
         try:
             if tag == "L ":
                 lag = max(0.0, _finite_float(rest))
@@ -1036,15 +1047,18 @@ def _parse_py_segment(data: bytes) -> tuple[dict, PyRecord] | None:
                 part.samples.append(last)
                 part.blind = None
                 lag = 0.0
+                t = last.t
             elif tag == "= ":
+                t = _finite_float(rest)
                 if last is not None:
-                    last = StackSample(_finite_float(rest), last.threads, last.cut, lag)
+                    last = StackSample(t, last.threads, last.cut, lag)
                     part.samples.append(last)
                     part.blind = None
                 lag = 0.0
             elif tag == "N ":
                 stamp, _, reason = rest.partition(" ")
-                part.blind = (_finite_float(stamp), clean_text(reason))
+                t = _finite_float(stamp)
+                part.blind = (t, clean_text(reason))
             elif tag == "C ":
                 cid, file, func, _first = json.loads(rest)
                 if isinstance(file, str) and isinstance(func, str):
@@ -1057,10 +1071,16 @@ def _parse_py_segment(data: bytes) -> tuple[dict, PyRecord] | None:
                 parsed = json.loads(rest)
                 if isinstance(parsed, dict):
                     header = parsed
+                    t = _time(parsed.get("t"))
             elif tag == "X ":
-                part.exit_t = _finite_float(rest)
+                part.exit_t = t = _finite_float(rest)
         except (ValueError, TypeError, RecursionError):
             continue
+        if t is not None:
+            if failed:
+                part.no_room.append((after, t))
+                failed = False
+            seen = t
     return None if header is None else (header, part)
 
 
@@ -1112,6 +1132,7 @@ def _read_py(run_dir: Path) -> dict[int, PyRecord]:
         for _born, _seq, _header, part in parts:
             rec.samples.extend(part.samples)
             rec.names.update(part.names)
+            rec.no_room.extend(part.no_room)
             if part.exit_t is not None:
                 rec.exit_t = part.exit_t
             if part.samples or part.blind is not None:

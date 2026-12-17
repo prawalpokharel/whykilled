@@ -1188,12 +1188,13 @@ def _quiet(v: _View, what: str, stale: bool) -> list[str]:
 
 
 def _recent_stop(v: _View) -> tuple[dict | None, list[str]]:
-    """The stop request before the end, unless it came too long before to be its first step.
+    """The stop request before the end, unless its whole stop attempt came too long before
+    to be the first step of the end.
 
     Returns the request, or None, and an evidence line about one that was left out.
     """
     stop = v.stop_signal()
-    if stop is None or v.end is None or v.end - stop["t"] <= GRACE_MAX:
+    if stop is None or v.end is None or v.end - v.stop_attempt()[-1]["t"] <= GRACE_MAX:
         return stop, []
     line = (
         f"whykilled received {stop.get('name')} {fmt_secs(v.end - stop['t'])} before the end, "
@@ -1693,27 +1694,28 @@ def _still_running(v: _View) -> tuple[int, str] | None:
     return None
 
 
-def _outlived(v: _View) -> tuple[float, float, int] | None:
-    """(whykilled's last entry, a later stack sample, its pid) when the job wrote stack
-    samples well after whykilled had stopped."""
+def _outlived(v: _View) -> tuple[float, float, int, bool] | None:
+    """(whykilled's last entry, a later entry in the stack record, its pid, and whether that
+    entry is the exit mark) when the job ran on well after whykilled had stopped."""
     last, python = v.rec.supervisor_last(), v.rec.python_last()
     if last is None or python is None or v.rec.cut:  # cut: it may only have had no room to write
         return None
     slack = max(OUTLIVED, 4.0 * float(v.meta.get("interval") or 0.5))
-    return (last, python[0], python[1]) if python[0] - last > slack else None
+    return (last, *python) if python[0] - last > slack else None
 
 
 def _supervisor_gone(
-    v: _View, alive: tuple[int, str] | None, outlived: tuple[float, float, int] | None
+    v: _View, alive: tuple[int, str] | None, outlived: tuple[float, float, int, bool] | None
 ) -> Diagnosis:
     last = v.rec.supervisor_last()
     evidence = [f"whykilled's last entry in the record is at {fmt_clock(last)}, with no exit"]
     evidence += _signal_lines(v)
     if outlived is not None:
-        stopped, later, pid = outlived
+        stopped, later, pid, exited = outlived
+        did = "exited at" if exited else "wrote stack samples until"
         evidence.append(
-            f"pid {pid}, a Python process of the job, wrote stack samples until "
-            f"{fmt_clock(later)}, {fmt_secs(later - stopped)} after that"
+            f"pid {pid}, a Python process of the job, {did} {fmt_clock(later)}, "
+            f"{fmt_secs(later - stopped)} after that"
         )
     if alive is not None:
         pid, what = alive
@@ -1725,10 +1727,13 @@ def _supervisor_gone(
         )
     else:
         assert outlived is not None
+        more = fmt_secs(outlived[1] - outlived[0])
+        ran = (
+            f"exited {more} later" if outlived[3] else f"kept writing stack samples for {more} more"
+        )
         summary = (
             f"whykilled was stopped at {fmt_clock(last)}, but the job ran on: a Python "
-            f"process of it kept writing stack samples for {fmt_secs(outlived[1] - outlived[0])} "
-            "more. How the job ended is not recorded."
+            f"process of it {ran}. How the job ended is not recorded."
         )
     checks = [
         "Find out what stopped whykilled: a kill of its own pid, a memory watchdog that "
@@ -1781,12 +1786,18 @@ def _together(v: _View) -> tuple[str, bool]:
     last, python = v.rec.supervisor_last(), v.rec.python_last()
     if last is not None and python is not None:
         after = max(0.0, python[0] - last)
-        return (
-            "the last stack sample of the job's Python processes came "
-            f"{fmt_secs(after)} after whykilled's last entry"
-            if after
-            else "no Python process of the job wrote a stack sample after whykilled's last entry"
-        ), True
+        if not after:
+            line = "no Python process of the job wrote a stack sample after whykilled's last entry"
+        elif python[2]:
+            line = (
+                f"a Python process of the job exited {fmt_secs(after)} after whykilled's last entry"
+            )
+        else:
+            line = (
+                "the last stack sample of the job's Python processes came "
+                f"{fmt_secs(after)} after whykilled's last entry"
+            )
+        return line, True
     return (
         "whether the command stopped at the same moment is not recorded: here the command "
         "is not killed with whykilled, and it left no stack samples to show when it stopped"

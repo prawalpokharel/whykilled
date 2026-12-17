@@ -510,6 +510,160 @@ print("samplers:", samplers())
     assert (done.returncode, done.stdout, done.stderr) == (0, "raised\nsamplers: 1\n", "")
 
 
+CHILD_INTERRUPTED = (
+    COUNTS_SAMPLERS
+    + """
+parent = os.getpid()
+owner, name = {
+    "making": (hook._Sampler, "__init__"),  # the sampler of the parent is gone already
+    "opening": (hook._Sampler, "open_files"),
+    "starting": (hook._Thread, "start"),  # the sampler is there, its thread is not
+    "crashes": (hook, "_fault_setup"),  # it samples, and faulthandler writes elsewhere
+}[sys.argv[1]]
+real = getattr(owner, name)
+
+def interrupted(*args, **kwargs):
+    if os.getpid() != parent:
+        setattr(owner, name, real)
+        os.kill(os.getpid(), signal.SIGALRM)  # the signal comes in the midst of the hook
+    return real(*args, **kwargs)
+
+class Timeout(Exception):
+    pass
+
+def handler(signum, frame):
+    raise Timeout
+
+signal.signal(signal.SIGALRM, handler)
+setattr(owner, name, interrupted)
+try:
+    pid = os.fork()
+except Timeout:
+    pid = 0
+    print("raised in the child", flush=True)
+if pid == 0:
+    end = time.monotonic() + 0.5
+    while time.monotonic() < end:
+        sum(range(1000))
+    sampler = hook._STATE["sampler"]
+    print("child:", samplers(), sampler.pid == os.getpid(), sampler.steps_left, flush=True)
+    os._exit(0)
+setattr(owner, name, real)
+os.waitpid(pid, 0)
+print("parent:", samplers())
+"""
+)
+
+
+@pytest.mark.parametrize("where", ["making", "opening", "starting", "crashes"])
+def test_a_child_is_sampled_although_a_signal_handler_raised_as_it_began(tmp_path, where):
+    # The hook did its work after the fork once more, but went on only when it had stopped
+    # before the sampler of the parent was dropped.
+    done, run_dir = run_script(tmp_path, CHILD_INTERRUPTED, where, flags=("-W", "ignore"))
+    assert (done.returncode, done.stderr) == (0, ""), done.stderr
+    assert done.stdout == "raised in the child\nchild: 1 True 0\nparent: 1\n"
+    records = load_record(run_dir).py.values()
+    child = next(rec for rec in records if rec.forked_from is not None)
+    assert len(child.samples) > 5
+
+
+def test_a_child_whose_files_cannot_be_opened_is_not_sampled(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root writes whatever the permission bits")
+    source = """
+import os, sys, time
+import _whykilled_hook as hook
+
+run_dir = os.environ["WHYKILLED_RUN_DIR"]
+os.chmod(run_dir, 0o500)
+pid = os.fork()
+if pid == 0:
+    grandchild = os.fork()  # the sampler of the child would start here
+    if grandchild == 0:
+        os._exit(0)
+    os.waitpid(grandchild, 0)
+    print("child:", hook._STATE["sampler"], len(sys._current_frames()), flush=True)
+    os._exit(0)
+os.waitpid(pid, 0)
+os.chmod(run_dir, 0o700)
+print("parent:", hook._STATE["sampler"].pid == os.getpid())
+"""
+    done, _ = run_script(tmp_path, source, flags=("-W", "ignore"))
+    assert (done.returncode, done.stdout, done.stderr) == (0, "child: None 1\nparent: True\n", "")
+
+
+def test_no_thread_of_the_parent_stays_in_a_fork_in_the_child_of_c_code(tmp_path):
+    # Another thread was in a wrapped fork when C code forked. In the child, a new thread with
+    # its id, as Linux hands out, would have looked as if it were in a fork as well.
+    source = """
+import os, threading
+import _whykilled_hook as hook
+
+real = os.fork.__wrapped__
+inside, go_on = threading.Event(), threading.Event()
+
+def slow():
+    inside.set()
+    go_on.wait()
+    return real()
+
+def slow_fork():
+    pid = hook._wrap_fork(slow)()
+    if pid == 0:
+        os._exit(0)
+    os.waitpid(pid, 0)
+
+thread = threading.Thread(target=slow_fork)
+thread.start()
+inside.wait()
+pid = real()  # past the wrapper, as C code forks
+if pid == 0:
+    print("child:", len(hook._WRAPPED), flush=True)
+    os._exit(0)
+os.waitpid(pid, 0)
+print("parent:", len(hook._WRAPPED), flush=True)
+go_on.set()
+thread.join()
+print("then:", len(hook._WRAPPED))
+"""
+    done, _ = run_script(tmp_path, source, flags=("-W", "ignore"))
+    assert (done.returncode, done.stdout, done.stderr) == (0, "child: 0\nparent: 1\nthen: 0\n", "")
+
+
+SEGMENT_WITHOUT_ROOM = """
+import errno, os, time
+
+write, failed = os.write, []
+
+def on_a_full_disk(fd, data):
+    if not failed and bytes(data[:3]) == b"H {":  # the start of the next segment
+        failed.append(time.time())
+        raise OSError(errno.ENOSPC, "No space left on device")
+    return write(fd, data)
+
+def deep(n):
+    return deep(n - 1) if n else sum(range(1000))
+
+os.write = on_a_full_disk
+end = time.monotonic() + 10.0
+while not failed and time.monotonic() < end:
+    deep(30)
+time.sleep(0.2)  # one stack all the time: short lines, so no further segment begins
+print(failed[0])
+"""
+
+
+def test_a_segment_whose_start_found_no_room_keeps_the_mark_of_it(tmp_path):
+    # The hook begins the segment anew in the same file, and that dropped the mark.
+    done, run_dir = run_script(tmp_path, SEGMENT_WITHOUT_ROOM, WHYKILLED_STACK_BYTES="4096")
+    assert (done.returncode, done.stderr) == (0, ""), done.stderr
+    failed = float(done.stdout)
+    (rec,) = load_record(run_dir).py.values()
+    before = max(sample.t for sample in rec.samples if sample.t <= failed)
+    after = min(sample.t for sample in rec.samples if sample.t > failed)
+    assert any((a is None or a < after) and b > before for a, b in rec.no_room), rec.no_room
+
+
 def test_forks_stay_quick_after_timeouts_that_came_in_the_midst_of_some(tmp_path):
     # One that came between two steps of the hook left a lock locked, and every later fork
     # waited 1.5 s for it.

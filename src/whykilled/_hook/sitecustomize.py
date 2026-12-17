@@ -289,6 +289,8 @@ class _Sampler(object):
         self.max_depth = max_depth
         self.max_threads = max_threads
         self.forked_from = forked_from
+        # Made in a child: what is left to do before it samples there (see _start_in_child).
+        self.steps_left = 3 if forked_from is not None else 0
         self.pid = os.getpid()
         self.born = round(time.time(), 3)  # tells it from one before an os.execv()
         self.files = ()  # both files of the ring, as _open() returns them
@@ -339,10 +341,12 @@ class _Sampler(object):
 
     def next_segment(self):
         """Go on in the other file."""
+        again = self.file is self.files[self.seq & 1]  # the disk had no room for its start
         self.file = self.files[self.seq & 1]
         if not _owned(*self.file):
             self.lost = time.monotonic()
             return
+        failed = self.torn or again  # a write after the last whole line found no room
         os.ftruncate(self.file[0], 0)
         self.forget()
         self.torn = False
@@ -365,6 +369,7 @@ class _Sampler(object):
         self.append(data)
         self.nbytes = len(data)
         self.seq += 1
+        self.torn = failed  # so the next line begins with the mark of that
 
     def append(self, data):
         """Write whole lines. The disk may have room for a part of them only, or for none."""
@@ -653,32 +658,53 @@ def _resume(sampler):
         _debug("could not restart after fork: %r" % (exc,))
 
 
-def _start_in_child():
-    old = _STATE.get("sampler")
-    if old is None or old.pid == os.getpid():  # done: two threads of the parent were forking
-        return
-    _STATE["sampler"] = None  # the old one writes to the record of the parent
+def _start_in_child(old):
+    """Sample the child that `old`, the sampler of the parent, was copied into.
+
+    A signal handler of the program can raise in here, and then this runs once more. Each
+    step is marked as done in one go, so the second run goes on where the first one stopped.
+    """
     try:
-        _close(old.files)
-        if _run_over():
-            _fault_end()
-            return
-        new = _Sampler(
-            old.run_dir,
-            old.interval,
-            old.seg_bytes,
-            old.max_depth,
-            old.max_threads,
-            forked_from=old.pid,
-        )
-        new.open_files()
-        _STATE["sampler"] = new
-        new.start()
-        _fault_setup(old.run_dir, forked=True)
+        new = _STATE.get("sampler")
+        if new is None or new.pid != os.getpid():
+            if old is None:
+                return
+            _STATE["sampler"] = None  # the old one writes to the record of the parent
+            _close(old.files)
+            if _run_over():
+                _fault_end()
+                return
+            new = _Sampler(
+                old.run_dir,
+                old.interval,
+                old.seg_bytes,
+                old.max_depth,
+                old.max_threads,
+                forked_from=old.pid,
+            )
+            _STATE["sampler"] = new
+        if new.steps_left == 3:
+            _close(new.files)  # those that a first run had opened
+            new.open_files()
+            new.steps_left = 2
+        if new.steps_left == 2:
+            if not new.threads:
+                new.start()
+            new.steps_left = 1
+        if new.steps_left == 1:
+            _fault_setup(new.run_dir, forked=True)
+            new.steps_left = 0
     except Exception as exc:
         if _from_program(exc):
             raise
         _debug("could not start in forked child: %r" % (exc,))
+        new = _STATE.get("sampler")
+        if new is not None and new.pid == os.getpid() and new.steps_left == 3:
+            _STATE["sampler"] = None  # it has no files to write to: as if there were none
+            try:
+                _close(new.files)
+            except OSError:
+                pass
 
 
 _CALL = (lambda real, args, kwargs: real(*args, **kwargs)).__code__
@@ -707,7 +733,7 @@ def _forked(sampler):
         _resume(sampler)
     else:
         _WRAPPED.clear()  # the other threads are not in this process
-        _start_in_child()
+        _start_in_child(sampler)
 
 
 def _wrap_fork(real, only_with_callable=False, patience=1.0):
@@ -823,7 +849,8 @@ def _after_c_fork_parent(_):
 
 
 def _after_c_fork_child(_):
-    _start_in_child()
+    _WRAPPED.clear()  # threads that were in a wrapped fork are not in this process
+    _start_in_child(_STATE.get("sampler"))
 
 
 def _at_exit():

@@ -648,11 +648,36 @@ def test_a_stack_that_a_full_disk_cut_short_is_not_taken_for_a_whole_one(tmp_pat
         rec = load_record(tmp_path).py[4242]
         assert [(sample.t, sample.lag) for sample in rec.samples] == [(61.0, 0.0), (63.0, 0.0)]
         assert [frame.line for frame in rec.last.threads[7]] == [10] and not rec.cut
+        assert rec.no_room == [(61.0, 63.0)]  # where that write was
     # An exit, and that no samples are taken from then on, count only when they are whole.
     for torn in ("X 6", "X 62.000", "N 62.000 clo"):
         _segment(tmp_path / "py-4242.0", 0, [*whole, torn + "\0"])
         rec = load_record(tmp_path).py[4242]
         assert rec.exit_t is None and rec.blind is None
+
+
+def test_the_stack_record_marks_where_a_write_found_no_room(tmp_path):
+    # Each write that comes after one that failed begins with "\0\n". The mark is between the
+    # last whole line with a time before the failure and the first one after it.
+    path = tmp_path / "py-4242.0"
+    stacks = ['C [0, "/app/a.py", "f", 1]', "S 61.000 7=0:3"]
+    for lines, marks in (
+        ([*stacks, "= 62.000", "X 63.000"], []),
+        ([*stacks, "\0", "\0", "X 70.000"], [(61.0, 70.0)]),  # two failed, then the exit mark
+        (["\0", *stacks, "\0", "N 66.000 closed"], [(50.0, 61.0), (61.0, 66.0)]),
+        ([*stacks, "L 1.000", "\0", 'T [7, "MainThread"]', "= 64.000"], [(61.0, 64.0)]),
+    ):
+        _segment(path, 0, lines)
+        rec = load_record(tmp_path).py[4242]
+        assert rec.no_room == marks, lines
+        assert not rec.cut
+    # One that the reader cannot place: the header has no time.
+    path.write_text('H {"v": 1, "pid": 4242, "seq": 0}\n\0\nX 63.000\n')
+    assert load_record(tmp_path).py[4242].no_room == [(None, 63.0)]
+    # The ring: each segment holds its own marks.
+    _segment(tmp_path / "py-4242.1", 1, [*stacks[:1], "\0", "S 65.000 7=0:4"])
+    _segment(path, 0, [*stacks, "\0", "S 62.000 7=0:5"])
+    assert load_record(tmp_path).py[4242].no_room == [(61.0, 62.0), (51.0, 65.0)]
 
 
 def test_a_stack_record_that_a_full_disk_has_ended_is_noticed(tmp_path):

@@ -107,6 +107,13 @@ def _no_room(rec: Record, since: float | None, until: float | None) -> bool:
     return rec.full[0] <= since + slack and rec.full[1] >= until - slack
 
 
+def _failed(py: PyRecord, since: float | None, until: float | None) -> bool:
+    """Does the stack record mark a write that found no room between these times?"""
+    if since is None or until is None:
+        return False
+    return any((after is None or after < until) and then > since for after, then in py.no_room)
+
+
 def _silence(
     rec: Record,
     py: PyRecord,
@@ -114,14 +121,18 @@ def _silence(
     when: str,
     torn: bool = False,
     alive: bool | None = None,
+    last: bool = False,
 ) -> str:
     """That there is no sample in this span, and what can have kept the sampler from one.
 
     `torn`: the stack record ends where the disk had no room. `alive`: the process ran to the
     end of the span. Only the command is known to, unless something came from it later.
+    `last`: nothing of the stack record comes after the span. A write that found no room
+    leaves its mark at the start of the next one, so only then do whykilled's own writes
+    have to tell.
     """
     alive = py.pid == rec.child_pid if alive is None else alive
-    if torn or _no_room(rec, *span):
+    if torn or _failed(py, *span) or (last and _no_room(rec, *span)):
         if alive:
             return f"the disk had no room for a sample {when}."
         return (
@@ -154,9 +165,8 @@ def _why_no_sample(rec: Record, py: PyRecord, end: float | None) -> str:
     lived = ended - py.started
     if lived <= max(1.0, 10 * interval):
         return f"it ended before the first sample (one every {interval} s)"
-    return _silence(
-        rec, py, (py.started, ended), f"in the {fmt_secs(lived)} that it ran", alive=True
-    )
+    when = f"in the {fmt_secs(lived)} that it ran"
+    return _silence(rec, py, (py.started, ended), when, alive=True, last=py.exit_t is None)
 
 
 def _process_block(
@@ -213,8 +223,8 @@ def _process_block(
         lines.extend(
             _wrap(
                 "    note: ",
-                f"{_silence(rec, py, (sample.t, end), when, torn=py.cut)} The stack shows where "
-                "the program was just before that.",
+                f"{_silence(rec, py, (sample.t, end), when, torn=py.cut, last=True)} The stack "
+                "shows where the program was just before that.",
             )
         )
     elif sample.lag >= max(0.2, 2 * interval):

@@ -135,7 +135,11 @@ def test_a_sample_without_a_stack_does_not_hide_the_stack_before_it():
     assert "pid 100, thread MainThread, sampled 3.20 s before the end" in text
     assert "note: no sample was taken in the 3.10 s after that one. The sampler needs the" in text
     assert "The samples after that show no thread running Python code." in text
-    b.events[-2]["full"] = [START + 6.0, START + 9.9]  # whykilled had no room either
+    # That whykilled had no room then is no reason: a write of the sampler that failed would
+    # have left its mark before the sample at 10.1 s.
+    b.events[-2]["full"] = [START + 6.0, START + 9.9]
+    assert "note: no sample was taken in the 3.10 s after that one." in flat(text_of(b))
+    b.py[100].no_room = [(START + 7.0, START + 10.1)]
     text = flat(text_of(b))
     assert (
         "note: the disk had no room for a sample in the 3.10 s after that one. The samples" in text
@@ -196,13 +200,40 @@ def test_an_old_stack_of_a_process_that_exited_is_explained():
     b.py[100].exit_t = START + 5.5
     assert "note:" not in text_of(b)  # it was sampled until shortly before
     b.py[100].exit_t = START + 9.0
-    text = flat(text_of(b))
-    assert "note: no sample was taken in the 4.00 s before it exited. The sampler needs" in text
+    lock = "note: no sample was taken in the 4.00 s before it exited. The sampler needs"
+    assert lock in flat(text_of(b))
+    disk = "note: the disk had no room for a sample in the 4.00 s before it exited. The stack"
+    # The stack record has no mark of a write that failed, so the sampler did not try: that
+    # whykilled itself had no room in that time is no reason.
     b.events[-2]["full"] = [START + 4.0, START + 8.5]
+    assert lock in flat(text_of(b))
+    # With such a mark there, it is one: whykilled may have had no room only later, or never.
+    for full in ([START + 9.5, START + 10.1], None):
+        b.events[-2]["full"] = full
+        b.py[100].no_room = [(START + 5.0, START + 9.0)]
+        text = flat(text_of(b))
+        assert disk in text and "interpreter lock" not in text, full
+    b.py[100].no_room = [(START + 2.0, START + 5.0)]  # one before that stack is no reason
+    assert lock in flat(text_of(b))
+
+
+def test_a_mark_of_no_room_explains_the_samples_that_are_not_there():
+    # After the last stack, only samples of no thread in Python code: one write failed first.
+    b = killed()
+    empty = [StackSample(START + t, {}) for t in (9.0, 9.1)]
+    b.py[100] = python(100, [StackSample(START + 5.0, {1: stack("step")}), *empty])
+    b.py[100].no_room = [(START + 5.0, START + 9.0)]
     text = flat(text_of(b))
     assert (
-        "note: the disk had no room for a sample in the 4.00 s before it exited. The stack" in text
+        "note: the disk had no room for a sample in the 4.00 s after that one. The samples" in text
     )
+    # Not one whole sample, and an exit mark after a mark of no room.
+    b = killed()
+    b.py[100] = python(100, [], exit_t=START + 9.0, no_room=[(START, START + 9.0)])
+    text = flat(text_of(b))
+    assert "none: the disk had no room for a sample in the 9.00 s that it ran." in text
+    b.py[100].no_room = []
+    assert "none: no sample was taken in the 9.00 s that it ran. The sampler" in flat(text_of(b))
 
 
 def test_a_late_sample_is_explained():
