@@ -26,8 +26,10 @@ MARK = "___REPORT___"
 THEN_REPORT = f'; code=$?; echo {MARK}; whykilled why --json; exit "$code"'
 
 
-def docker(*args: str, timeout: float = 900) -> subprocess.CompletedProcess:
-    return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout)
+def docker(*args: str, timeout: float = 900, **kwargs) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["docker", *args], capture_output=True, text=True, timeout=timeout, **kwargs
+    )
 
 
 @pytest.fixture(scope="session")
@@ -114,6 +116,57 @@ def test_shared_memory_that_runs_out(image):
     assert report["confidence"] == "medium"  # this job does not say it, as PyTorch does
     assert "/dev/shm held 15.0 MiB of the 16.0 MiB that fit" in "\n".join(report["evidence"])
     assert report["crash_tracebacks"], report
+
+
+ON_PYTHON_37 = """
+import multiprocessing, os, signal, sys, threading, time
+
+def load(n):
+    time.sleep(0.3)
+    return n * n
+
+def crunch(seconds):
+    end = time.time() + seconds
+    while time.time() < end:
+        pass
+
+def train():
+    with multiprocessing.Pool(2) as pool:
+        print("%d.%d" % sys.version_info[:2], pool.map(load, range(4)), flush=True)
+    threading.Thread(target=crunch, args=(0.3,)).start()
+    for thread in threading.enumerate():
+        if thread is not threading.current_thread():
+            thread.join()
+    crunch(1.0)
+    os.kill(os.getpid(), signal.SIGKILL)
+
+train()
+"""
+
+
+def test_a_job_on_a_python_that_is_too_old_for_whykilled(image):
+    # The hook runs inside the job, on whatever Python the job uses.
+    recipe = f"FROM {image}\nCOPY --from=python:3.7-slim /usr/local /opt/old\n"
+    tag = "whykilled-python37"
+    built = docker("build", "-q", "-t", tag, "-", input=recipe, timeout=1800)
+    assert built.returncode == 0, built.stderr[-2000:]
+    done = docker(
+        "run",
+        "--rm",
+        "-e",
+        "LD_LIBRARY_PATH=/opt/old/lib",
+        tag,
+        "sh",
+        "-c",
+        f"whykilled run -- /opt/old/bin/python3.7 -c '{ON_PYTHON_37}'; code=$?; "
+        f'whykilled why --all; echo {MARK}; whykilled why --json; exit "$code"',
+    )
+    assert done.returncode == 137, done.stderr[-2000:]
+    assert done.stdout.startswith("3.7 [0, 1, 4, 9]\n"), done.stdout[:2000]
+    report = report_of(done.stdout)
+    external_kill(report)
+    assert [f["func"] for f in report["stack"]["frames"]] == ["<module>", "train", "crunch"]
+    assert ", in load" in done.stdout  # a child of the pool
 
 
 def test_sigkill_sent_from_outside_the_job(image, name):
