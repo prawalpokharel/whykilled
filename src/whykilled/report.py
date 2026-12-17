@@ -94,6 +94,32 @@ def _age(end: float | None, t: float) -> str:
     return f"sampled {fmt_secs(max(0.0, end - t))} before the end"
 
 
+def _why_silent(rec: Record, py: PyRecord) -> str:
+    """What can keep the sampler from its work for a while."""
+    others = "or several Python threads kept it busy, or the process was stalled."
+    if py.pid == rec.child_pid:
+        why = "The sampler needs the interpreter lock, so one native call probably held it"
+    else:  # whykilled waits for the command only, and does not see when another process ends
+        why = (
+            "Either this process had ended, or one native call held the interpreter lock, "
+            "which the sampler needs"
+        )
+    return f"{why}, {others}"
+
+
+def _why_no_sample(rec: Record, py: PyRecord, end: float | None) -> str:
+    if py.samples:
+        return "no thread was running Python code when the samples were taken"
+    interval = float(py.interval or rec.meta.get("stack_interval") or 0.1)
+    ended = end if py.exit_t is None and py.pid == rec.child_pid else py.exit_t
+    if ended is None or py.started is None:
+        return f"no sample was taken (the first one is due {interval} s after the start)"
+    lived = ended - py.started
+    if lived <= max(1.0, 10 * interval):
+        return f"it ended before the first sample (one every {interval} s)"
+    return f"no sample was taken in the {fmt_secs(lived)} that it ran. {_why_silent(rec, py)}"
+
+
 def _process_block(
     rec: Record, py: PyRecord, end: float | None, all_threads: bool, limit: int
 ) -> list[str]:
@@ -104,11 +130,7 @@ def _process_block(
         title += f" `{fmt_command(argv, 60)}`"
     blind = _why_blind(py)
     if sample is None:
-        interval = py.interval or rec.meta.get("stack_interval") or 0
-        reason = blind or f"it ended before the first sample (one every {interval} s)"
-        if py.samples and not blind:
-            reason = "no thread was running Python code when the samples were taken"
-        return [f"  {title}", *_wrap("    none: ", reason)]
+        return [f"  {title}", *_wrap("    none: ", blind or _why_no_sample(rec, py, end))]
     tids = list(sample.threads)
     main = tids[0]
     lines = []
@@ -130,10 +152,8 @@ def _process_block(
         lines.extend(
             _wrap(
                 "    note: ",
-                f"no sample was taken in the last {fmt_secs(end - sample.t)}. The sampler needs "
-                "the interpreter lock, so one native call probably held it, or several Python "
-                "threads kept it busy, or the process was stalled. The stack shows where the "
-                "program was just before that.",
+                f"no sample was taken in the last {fmt_secs(end - sample.t)}. "
+                f"{_why_silent(rec, py)} The stack shows where the program was just before that.",
             )
         )
     elif sample.lag >= max(0.2, 2 * interval):

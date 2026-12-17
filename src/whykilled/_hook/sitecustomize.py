@@ -232,6 +232,7 @@ class _Sampler(object):
         self.thread = None
         self.stop = None
         self.begun = None
+        self.due = None  # when to take the next sample: one thread hands it on to the next
         self.ident = None
         self.main = _get_ident()  # made in the main thread, or in the only one after a fork
         self.noted = None
@@ -317,8 +318,13 @@ class _Sampler(object):
         max_depth = self.max_depth
         out = []
         parts = []
+        mine = globals()
         for tid in order:
             frame = frames[tid]
+            while frame is not None and frame.f_globals is mine:
+                frame = frame.f_back  # it waits in this module, for a fork or at the exit
+            if frame is None:
+                continue
             thread = active.get(tid)
             name = "MainThread" if tid == main else "?"
             if thread is not None:
@@ -358,17 +364,22 @@ class _Sampler(object):
             self.write("".join(out))
 
     def run(self):
+        """Take a sample whenever one is due, until asked to stop.
+
+        A program that forks more often than samples are due stops this thread before each
+        of them. So a sample that is due is taken first, and then the thread stops.
+        """
         self.ident = _get_ident()
         stopped = self.stop.acquire
         interval = self.interval
         clock = time.monotonic
-        due = self.begun + interval
-        while not stopped(True, interval):
-            now = clock()
-            lag = now - due
-            due = now + interval
+        due = max(self.due, self.begun)  # not late before this thread was started
+        while True:
+            wait = due - clock()
+            if (wait > 0 and stopped(True, wait)) or self.finished:
+                return
             try:
-                self.sample(lag)
+                self.sample(clock() - due)
                 self.errors = 0
             except Exception as exc:  # the sampler must never disturb the program
                 self.errors += 1
@@ -376,6 +387,7 @@ class _Sampler(object):
                     _debug("sample failed: %r" % (exc,))
                 if self.errors >= 50:
                     return
+            due = self.due = clock() + interval
 
     def start(self):
         if self.blind:
@@ -384,6 +396,8 @@ class _Sampler(object):
         self.stop = _allocate_lock()
         self.stop.acquire()
         self.begun = time.monotonic()  # the thread itself may have to wait for the lock
+        if self.due is None:
+            self.due = self.begun + self.interval
         thread = _Thread(self.run)
         mask = _signal.pthread_sigmask(_signal.SIG_BLOCK, _every_signal())
         try:

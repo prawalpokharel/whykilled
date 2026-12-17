@@ -145,6 +145,10 @@ def test_an_old_last_sample_is_explained():
     # A process that had already exited by itself needs no such note.
     b.py[100].exit_t = START + 4.05
     assert "note:" not in text_of(b)
+    # whykilled waits for the command only, and does not see when another process ends.
+    b.py[200] = python(200, [StackSample(START + 4.0, {1: stack("solve", "<module>")})])
+    text = flat(text_of(b, all_stacks=True))
+    assert "no sample was taken in the last 6.20 s. Either this process had ended, or" in text
 
 
 def test_a_late_sample_is_explained():
@@ -160,9 +164,26 @@ def test_a_late_sample_is_explained():
 def test_a_process_that_ended_before_its_first_sample():
     b = killed()
     b.py[100] = python(100, [])
+    b.py[100].started = START + 10.15  # it replaced the program that was started first
     text = text_of(b)
     assert "  pid 100\n    none: it ended before the first sample (one every 0.1 s)\n" in text
     assert to_json(b.build(), classify(b.build()))["stack"] is None
+
+
+def test_a_process_without_a_sample_is_explained_by_how_long_it_ran():
+    b = killed()
+    b.py[100] = python(100, [])
+    text = flat(text_of(b))
+    assert "none: no sample was taken in the 10.2 s that it ran." in text
+    assert "so one native call probably held it, or several Python threads" in text
+    # Of another process only an exit that the interpreter itself noted is known.
+    b.py[200] = python(200, [])
+    b.py[300] = python(300, [], exit_t=START + 0.05)
+    b.py[400] = python(400, [], exit_t=START + 5.0)
+    text = flat(text_of(b, all_stacks=True))
+    assert "pid 200 none: no sample was taken (the first one is due 0.1 s after the start)" in text
+    assert "pid 300 none: it ended before the first sample (one every 0.1 s)" in text
+    assert "pid 400 none: no sample was taken in the 5.00 s that it ran." in text
 
 
 def test_no_python_process_in_the_record():

@@ -266,6 +266,50 @@ def test_many_forks_in_a_row_stay_quiet(tmp_path):
     assert list(run_dir.glob("py-*"))  # the sampler did run
 
 
+FORKS_ALL_THE_TIME = """
+import os, signal, sys, time
+
+def one_process_for_each_item():
+    pid = os.fork()
+    if pid == 0:
+        time.sleep(0.02)
+        os._exit(0)
+    os.waitpid(pid, 0)
+
+def forks_without_waiting():
+    if os.fork() == 0:
+        os._exit(0)
+    sum(range(20_000))  # less than a thread that wants the interpreter lock waits for it
+
+def main(step, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        step()
+
+if sys.argv[1] == "forks_without_waiting":
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)  # nobody collects them
+main(globals()[sys.argv[1]], 3.0)
+"""
+
+
+@pytest.mark.parametrize("step", ["one_process_for_each_item", "forks_without_waiting"])
+def test_a_process_that_forks_all_the_time_is_sampled_too(tmp_path, step):
+    # The sampler stops for each fork. When it then waited for a whole interval again, a
+    # process that forks more often than that had no stack at all.
+    done, run_dir = run_script(
+        tmp_path, FORKS_ALL_THE_TIME, step, WHYKILLED_STACK_INTERVAL="0.1", timeout=300
+    )
+    assert done.returncode == 0, done.stderr
+    parent = min(load_record(run_dir).py.values(), key=lambda rec: rec.started)
+    assert len(parent.samples) >= 5, len(parent.samples)  # 30 were due
+    for sample in parent.samples:
+        assert funcs(sample)[-2:] == ["main", "<module>"], funcs(sample)
+        assert {frame.file for frame in next(iter(sample.threads.values()))} == {
+            str(tmp_path / "job.py")
+        }, funcs(sample)  # none of the hook's own
+        assert sample.lag < 0.2  # no native code held the interpreter lock
+
+
 EXIT_DURING_A_SAMPLE = """
 import sys, threading, time
 import _whykilled_hook as hook
@@ -486,7 +530,7 @@ def wait(blocking, interval):
     now[0] += interval + delays.pop(0)
     return False
 
-sampler.begun = now[0]
+sampler.begun, sampler.due = now[0], now[0] + sampler.interval
 sampler.stop = SimpleNamespace(acquire=wait)
 hook.time = SimpleNamespace(monotonic=lambda: now[0], time=time.time)
 take, lags = sampler.sample, []
