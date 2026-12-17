@@ -984,17 +984,26 @@ after_the_restart()
 def test_sampling_goes_on_when_the_program_has_closed_every_descriptor(tmp_path):
     source = """
 import os, sys, time
+sampler = sys.modules["_whykilled_hook"]._STATE["sampler"]
+real, written = sampler.sample, []
 
-def wait(seconds):
-    deadline = time.time() + seconds
-    while time.time() < deadline:
-        pass
+def sample(lag):
+    real(lag)
+    if sampler.lost is None:
+        written.append(time.time())
 
-wait(0.3)
+def work_until(there_is_one_after):
+    latest = time.time() + 60
+    while time.time() < latest and not (written and written[-1] > there_is_one_after):
+        sum(range(1000))
+
+sampler.sample = sample
+work_until(0)
 os.closerange(3, 1024)         # what daemonising code does
+closed = time.time()
 mine = [os.open(f"{sys.argv[1]}/{n}", os.O_WRONLY | os.O_CREAT) for n in range(5)]
-print(time.time())
-wait(2.5)
+print(closed)
+work_until(closed + 1.0)
 for fd in mine:
     os.write(fd, b"mine\\n")
 """
@@ -1071,46 +1080,92 @@ def test_nothing_goes_into_a_file_that_takes_the_place_of_the_samplers(tmp_path,
 def test_a_program_that_closes_every_descriptor_again_and_again_is_left_alone(tmp_path):
     source = """
 import os, sys, time
+sampler = sys.modules["_whykilled_hook"]._STATE["sampler"]
 
 def wait(seconds):
     deadline = time.time() + seconds
     while time.time() < deadline:
         pass
 
-for n in range(150):
+n, latest = 0, time.time() + 60
+while not sampler.finished and time.time() < latest:
     os.closerange(3, 1024)
     mine = [os.open(f"{sys.argv[1]}/{n}-{m}", os.O_WRONLY | os.O_CREAT) for m in range(3)]
     wait(0.02)
     for fd in mine:
         os.write(fd, b"mine\\n")
-os.closerange(3, 1024)
-wait(0.2)
+    n += 1
+for thread in tuple(sampler.threads):
+    thread.join(30.0)
+for fd in mine:
+    os.close(fd)
+print(n, sampler.finished)
 print(os.listdir("/dev/fd") if sys.platform == "darwin" else os.listdir("/proc/self/fd"))
 """
     files = tmp_path / "files"
     files.mkdir()
     done, _ = run_script(tmp_path, source, str(files))
     assert done.returncode == 0, done.stderr
+    told, left_open = done.stdout.splitlines()
+    times, finished = told.split()
+    assert finished == "True"
     texts = [path.read_text() for path in files.iterdir()]
-    assert len(texts) == 450 and set(texts) == {"mine\n"}
-    # Nothing was opened again after the second time. The 3 is the folder that was listed.
-    assert sorted(ast.literal_eval(done.stdout)) == ["0", "1", "2", "3"]
+    assert len(texts) == 3 * int(times) and set(texts) == {"mine\n"}
+    # The sampler has closed its files for good. The 3 is the folder that was listed.
+    assert sorted(ast.literal_eval(left_open)) == ["0", "1", "2", "3"]
+
+
+def test_the_last_look_into_the_files_leaves_none_open(tmp_path):
+    source = """
+import os, sys, time
+sampler = sys.modules["_whykilled_hook"]._STATE["sampler"]
+opened, real = [], os.dup2
+
+def dup2(low, fd, *more):
+    opened.append(fd)
+    if len(opened) == 2:
+        os.close(low)  # the program closes everything again, and has come as far as this one
+    return real(low, fd, *more)
+
+os.closerange(3, 1024)
+os.dup2 = dup2
+sampler.reopened, sampler.lost = True, time.monotonic() - 2.0
+try:
+    sampler.recover()
+except OSError:
+    pass
+print(sampler.finished, len(opened))
+print(os.listdir("/dev/fd") if sys.platform == "darwin" else os.listdir("/proc/self/fd"))
+"""
+    done, _ = run_script(tmp_path, source, WHYKILLED_STACK_INTERVAL="1000")
+    assert done.returncode == 0, done.stderr
+    told, left_open = done.stdout.splitlines()
+    assert told == "True 2"
+    assert sorted(ast.literal_eval(left_open)) == ["0", "1", "2", "3"]
 
 
 def test_the_record_says_that_the_program_closed_the_files_for_the_second_time(tmp_path):
     source = """
-import os, time
+import os, sys, time
+sampler = sys.modules["_whykilled_hook"]._STATE["sampler"]
+real, written = sampler.sample, []
 
-def work(seconds):
-    end = time.monotonic() + seconds
-    while time.monotonic() < end:
+def sample(lag):
+    real(lag)
+    if sampler.lost is None:
+        written.append(lag)
+
+def work_until(done):
+    latest = time.monotonic() + 60
+    while time.monotonic() < latest and not done():
         sum(range(1000))
 
-work(0.3)
-os.closerange(3, 1024)
-work(1.5)
-os.closerange(3, 1024)
-work(1.5)
+sampler.sample = sample
+for _ in range(2):
+    written.clear()
+    work_until(lambda: written)
+    os.closerange(3, 1024)
+work_until(lambda: sampler.finished)
 """
     done, run_dir = run_script(tmp_path, source)
     assert done.returncode == 0 and done.stderr == "", done.stderr

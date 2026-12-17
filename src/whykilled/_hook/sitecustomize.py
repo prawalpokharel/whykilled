@@ -394,17 +394,20 @@ class _Sampler(object):
         if time.monotonic() < self.lost + REOPEN:
             return False
         again = self.reopened
+        if again:
+            self.finished = True
         self.reopened = True
         self.lost = None
         _close(self.files)
-        self.open_files(more=0)  # the last segment stays: it has the latest stacks so far
-        if again:
-            self.finished = True
-            try:
+        try:
+            self.open_files(more=0)  # the last segment stays: it has the latest stacks so far
+            if again:
                 self.note("closed")
-            finally:
+        finally:
+            if again:
                 _close(self.files)
                 _fault_end()
+        if again:
             return False
         _fault_setup(self.run_dir)
         return self.lost is None
