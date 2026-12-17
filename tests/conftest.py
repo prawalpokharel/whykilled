@@ -85,6 +85,7 @@ class RecordBuilder:
         self.output: dict = {}
         self.py: dict = {}
         self.faults: dict = {}
+        self.cut = False
         self.child_pid = 100
 
     def _event(self, t, kind, **fields):
@@ -130,9 +131,9 @@ class RecordBuilder:
         self._exit_t = t
         return self._event(t, "exit", **fields)
 
-    def final(self, cg=None, host=None, static=None, t=None):
+    def final(self, cg=None, host=None, static=None, t=None, **more):
         t = self._exit_t + 0.002 if t is None else t
-        fields = {"static": static or {}}
+        fields = {"static": static or {}, **more}
         if cg is not None:
             fields["cg"] = cg
         if host is not None:
@@ -155,6 +156,7 @@ class RecordBuilder:
             output=dict(self.output),
             py=dict(self.py),
             faults=dict(self.faults),
+            cut=self.cut,
         )
 
 

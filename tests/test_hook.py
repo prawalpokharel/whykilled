@@ -58,8 +58,10 @@ def run_script(tmp_path, source, *args, flags=(), timeout=60, **extra):
 
 
 def funcs(sample, tid=None):
-    tid = next(iter(sample.threads)) if tid is None else tid
-    return [frame.func for frame in sample.threads[tid]]
+    """The functions of a thread, innermost first. There are none in a sample from before the
+    first line of the script or from the exit of the interpreter."""
+    tid = next(iter(sample.threads), None) if tid is None else tid
+    return [frame.func for frame in sample.threads.get(tid, ())]
 
 
 def test_hook_source_keeps_to_python_37_syntax():
@@ -165,23 +167,24 @@ while time.time() < end:
     stacks = [funcs(s) for s in rec.samples]
     tail = stacks[-10:]
     # Code ids are numbered per segment: every frame still has its name after the ring went
-    # round. The very last samples may show the interpreter shutting down.
-    assert all(names and "?" not in names for names in tail), tail
+    # round. Only the very last samples, from the exit of the interpreter, can be empty.
+    assert not any("?" in names for names in stacks), tail
     # The deep stacks are in the ring as well. The tail alone can fall inside the last file
     # read, which lets the sampler in at every interval on a busy machine.
     assert sum("dive" in names for names in stacks) >= 5, tail
 
 
 FULL_DISK = """
-import os, time
+import itertools, os, time
 
-write, full = os.write, False
+write, full, tries = os.write, False, itertools.count(1)
 
 def on_a_full_disk(fd, data):
     if fd < 3 or not full:
         return write(fd, data)
-    if len(data) > 60:
-        return write(fd, data[:9])  # there is room for a part of it
+    room = next(tries) * 7 % 400
+    if room < len(data):
+        return write(fd, data[:room])  # there is room for a part of it, with any end
     raise OSError(28, "No space left on device")
 
 os.write = on_a_full_disk
@@ -211,11 +214,17 @@ def test_sampling_goes_on_when_the_disk_has_room_again(tmp_path):
     done, run_dir = run_script(tmp_path, FULL_DISK)
     assert done.returncode == -signal.SIGKILL and done.stderr == ""
     ((_, rec),) = load_record(run_dir).py.items()
-    stacks = [tuple(funcs(sample)) for sample in rec.samples if sample.threads]
+    assert any(b"\0\n" in path.read_bytes() for path in run_dir.glob("py-*"))
+    samples = rec.samples
+    while not samples[0].threads:  # from before the first line of the program
+        samples.pop(0)
+    stacks = [tuple(funcs(sample)) for sample in samples]
     assert stacks[-1] == ("spend", "after", "<module>")
-    assert ("spend", "before", "<module>") in stacks
-    # Nothing that was written in part is taken for a stack, and no name is missing.
-    assert not any("?" in names for names in stacks), stacks
+    # Nothing that was written in part is taken for a stack, or for the time of one.
+    whole = {("spend", when, "<module>") for when in ("before", "after")}
+    assert set(stacks) - {("<module>",), ("before", "<module>"), ("after", "<module>")} == whole
+    times = [sample.t for sample in samples]
+    assert times == sorted(times) and rec.started - 0.001 <= times[0] and times[-1] < time.time()
 
 
 def test_an_existing_sitecustomize_still_runs(tmp_path):
@@ -467,6 +476,40 @@ print(min(seconds() for _ in range(3)))
 """
 
 
+def test_a_timeout_between_two_steps_after_a_fork_does_not_end_the_sampling(tmp_path):
+    # It came when the fork was done and the sampler not started yet, and there were no more
+    # stacks until the next fork.
+    source = (
+        COUNTS_SAMPLERS
+        + """
+class Timeout(Exception):
+    pass
+
+def handler(signum, frame):
+    raise Timeout
+
+def interrupted():
+    os.getpid = getpid
+    os.kill(getpid(), signal.SIGALRM)
+    return getpid()
+
+signal.signal(signal.SIGALRM, handler)
+getpid, parent = os.getpid, os.getpid()
+os.getpid = interrupted  # the hook asks for it after the fork
+try:
+    os.fork()
+except Timeout:
+    if getpid() != parent:
+        os._exit(0)
+    print("raised")
+os.wait()
+print("samplers:", samplers())
+"""
+    )
+    done, _ = run_script(tmp_path, source, flags=("-W", "ignore"))
+    assert (done.returncode, done.stdout, done.stderr) == (0, "raised\nsamplers: 1\n", "")
+
+
 def test_forks_stay_quick_after_timeouts_that_came_in_the_midst_of_some(tmp_path):
     # One that came between two steps of the hook left a lock locked, and every later fork
     # waited 1.5 s for it.
@@ -646,6 +689,78 @@ def test_threads_that_fork_at_the_same_time_leave_one_sampler(tmp_path):
     assert done.returncode == 0 and done.stdout == "1\n" and done.stderr == "", done
 
 
+IN_THE_MIDST_OF_A_FORK = """
+import os, sys, threading
+import _whykilled_hook as hook
+
+real = os.fork.__wrapped__
+inside, go_on = threading.Event(), threading.Event()
+
+def slow():
+    inside.set()
+    go_on.wait()
+    return real()
+
+def wait_for(pid):
+    if pid == 0:
+        os._exit(0)
+    os.waitpid(pid, 0)
+
+def slow_fork():
+    wait_for(hook._wrap_fork(slow)())
+"""
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="older versions have no hook before a fork")
+def test_no_hook_runs_in_a_fork_while_another_thread_comes_back_from_its_own(tmp_path):
+    # What a signal handler of the program raises in such a hook is lost.
+    source = (
+        IN_THE_MIDST_OF_A_FORK
+        + """
+def another():
+    inside.wait()
+    wait_for(os.fork())
+    go_on.set()
+
+sampler = hook._STATE["sampler"]
+pause, calls = sampler.pause, []
+
+def counted(*args):
+    calls.append(threading.current_thread() is threading.main_thread())
+    return pause(*args)
+
+sampler.pause = counted
+thread = threading.Thread(target=another)
+thread.start()
+slow_fork()
+thread.join()
+print(sorted(calls))
+"""
+    )
+    done, _ = run_script(tmp_path, source, flags=("-W", "ignore"))
+    assert (done.returncode, done.stdout, done.stderr) == (0, "[False, True]\n", "")
+
+
+def test_a_process_that_c_code_forks_beside_another_fork_is_sampled(tmp_path):
+    source = (
+        IN_THE_MIDST_OF_A_FORK
+        + """
+thread = threading.Thread(target=slow_fork)
+thread.start()
+inside.wait()
+pid = real()  # as C code does it, past the function that the hook has put in its place
+if pid == 0:
+    print(hook._STATE["sampler"].pid == os.getpid(), flush=True)
+    os._exit(0)
+os.waitpid(pid, 0)
+go_on.set()
+thread.join()
+"""
+    )
+    done, _ = run_script(tmp_path, source, flags=("-W", "ignore"))
+    assert (done.returncode, done.stdout, done.stderr) == (0, "True\n", "")
+
+
 def test_a_fork_with_no_python_function_below_it(tmp_path):
     done, run_dir = run_script(tmp_path, "import atexit, os\natexit.register(os.fork)\n")
     assert done.returncode == 0 and done.stdout == done.stderr == "", done.stderr
@@ -757,8 +872,9 @@ def test_a_process_that_forks_all_the_time_is_sampled_too(tmp_path, step):
     )
     assert done.returncode == 0, done.stderr
     parent = min(load_record(run_dir).py.values(), key=lambda rec: rec.started)
-    assert len(parent.samples) >= 5, len(parent.samples)  # 30 were due
-    for sample in parent.samples:
+    samples = [sample for sample in parent.samples if sample.threads]
+    assert len(samples) >= 5, len(parent.samples)  # 30 were due
+    for sample in samples:
         assert funcs(sample)[-2:] == ["main", "<module>"], funcs(sample)
         assert {frame.file for frame in next(iter(sample.threads.values()))} == {
             str(tmp_path / "job.py")
@@ -1012,9 +1128,9 @@ for fd in mine:
     done, run_dir = run_script(tmp_path, source, str(files))
     assert done.returncode == 0, done.stderr
     assert [path.read_text() for path in files.iterdir()] == ["mine\n"] * 5
-    closed_at = float(done.stdout)
+    closed_at = round(float(done.stdout), 3)  # the record has milliseconds
     rec = next(iter(load_record(run_dir).py.values()))
-    assert any(s.t < closed_at for s in rec.samples)
+    assert any(s.t <= closed_at for s in rec.samples)
     assert any(s.t > closed_at + 1.0 for s in rec.samples)
     assert rec.exit_t is not None
 

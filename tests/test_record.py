@@ -198,6 +198,84 @@ def test_a_disk_that_is_full_when_the_output_goes_on_in_the_other_file(tmp_path,
     assert numbers[0] == 0 and numbers[-200:] == list(range(2800, 3000))
 
 
+def test_a_row_that_lacks_only_the_end_of_its_line_is_not_written_twice(tmp_path, monkeypatch):
+    writer = RunWriter(tmp_path)
+    for text, room in (("first line\n", 1000), ("second line\n", -1), ("third line\n", 1000)):
+        row = len(json.dumps({"t": 1.0, "s": "o", "d": text}, separators=(",", ":")) + "\n")
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "write", FullDisk(row + room if room < 0 else room))
+            writer.out("o", text.encode(), 1.0)
+    writer.close()
+    lines = [line.text for line in load_record(tmp_path).output["o"]]
+    assert lines == ["first line", "second line", "third line"]
+
+
+def test_the_record_says_when_the_disk_had_no_room_for_samples(tmp_path, monkeypatch):
+    writer = RunWriter(tmp_path)
+    disk = FullDisk(1000)
+    monkeypatch.setattr(os, "write", disk)
+    for t, room in ((1.0, 0), (2.0, 0), (3.0, 1000), (4.0, 1000), (5.0, 0), (6.0, 0), (7.0, 0)):
+        disk.room = room
+        writer.sample({"t": t, "mem": 7})
+    assert writer.full == [5.0, 7.0]  # the last time, and not the one before that
+    assert load_record(tmp_path).full is None
+    disk.room = 1000
+    writer.use_reserve()
+    writer.event("final", t=7.1, full=writer.full)
+    writer.close()
+    rec = load_record(tmp_path)
+    assert rec.full == (5.0, 7.0) and not rec.cut
+    assert [sample["t"] for sample in rec.samples] == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+
+
+@pytest.mark.parametrize("value", [[1.0], [1.0, "x"], [1.0, 2.0, 3.0], {"a": 1}, 5.0, [-1.0, 2.0]])
+def test_a_full_disk_with_times_that_make_no_sense_is_dropped(tmp_path, value):
+    (tmp_path / "events.jsonl").write_text(json.dumps({"t": 1.0, "k": "final", "full": value}))
+    assert load_record(tmp_path).full is None
+
+
+def test_a_stop_request_gets_into_the_record_of_a_full_disk(tmp_path, monkeypatch):
+    writer = RunWriter(tmp_path)
+    writer.event("spawn", t=1.0, pid=5)
+    disk = FullDisk(0)
+    monkeypatch.setattr(os, "write", disk)
+    writer.sample({"t": 2.0})
+    writer.insist()  # everything that happened is in the record: the reserve stays for the end
+    reserve = (tmp_path / "reserve").stat
+    assert reserve().st_size == RunWriter.RESERVE
+    truncate = os.truncate
+
+    def room_again(path, size):
+        disk.room += reserve().st_size - size
+        truncate(path, size)
+
+    monkeypatch.setattr(os, "truncate", room_again)
+    for n in range(1, 7):
+        writer.event("signal", t=2.0 + n, n=n, name="SIGTERM")
+        writer.insist()
+        disk.room = 0  # the job has written what room was left
+        rec = load_record(tmp_path)  # a kill can come now
+        if n <= 4:
+            assert [ev["k"] for ev in rec.events] == ["spawn"] + ["signal"] * n
+            assert reserve().st_size == RunWriter.RESERVE - n * RunWriter.URGENT
+    assert len(rec.events) == 5 and reserve().st_size == RunWriter.RESERVE // 2  # for the end
+    disk.room = RunWriter.RESERVE // 2  # what is left of it
+    writer.use_reserve()
+    assert len(load_record(tmp_path).events) == 7
+    writer.close()
+
+
+def test_a_log_that_ends_in_the_midst_of_a_line_is_noticed(tmp_path):
+    writer = RunWriter(tmp_path)
+    writer.event("spawn", t=1.0, pid=5)
+    writer.sample({"t": 2.0, "mem": 123})
+    writer.close()
+    assert not load_record(tmp_path).cut
+    with open(tmp_path / "samples.jsonl", "ab") as fh:
+        fh.write(b'{"t":2.5,"me')
+    assert load_record(tmp_path).cut
+
+
 def test_a_failed_write_is_counted_and_not_raised(tmp_path):
     writer = RunWriter(tmp_path)
     os.close(writer.events.out.fd)  # as if the disk went away
@@ -553,6 +631,60 @@ def test_stack_segments_are_joined_in_order(tmp_path):
     assert rec.exit_t is None
 
 
+def test_a_stack_that_a_full_disk_cut_short_is_not_taken_for_a_whole_one(tmp_path):
+    # The sampler puts a zero byte at the end of what is left of such a line.
+    whole = ['C [0, "/app/a.py", "f", 1]', 'C [1, "/app/a.py", "g", 9]', "S 61.000 7=0:3,1:12"]
+    for torn in (
+        "S 62",
+        "S 62.000",
+        "S 62.000 ",
+        "S 62.000 7=0:3",
+        "S 62.000 7=0:3,1:12",
+        "= 62",
+        "",
+    ):
+        again = ["L 4.000", torn + "\0", *whole[:2], "S 63.000 7=1:10"]
+        _segment(tmp_path / "py-4242.0", 0, whole + again)
+        rec = load_record(tmp_path).py[4242]
+        assert [(sample.t, sample.lag) for sample in rec.samples] == [(61.0, 0.0), (63.0, 0.0)]
+        assert [frame.line for frame in rec.last.threads[7]] == [10] and not rec.cut
+    # An exit, and that no samples are taken from then on, count only when they are whole.
+    for torn in ("X 6", "X 62.000", "N 62.000 clo"):
+        _segment(tmp_path / "py-4242.0", 0, [*whole, torn + "\0"])
+        rec = load_record(tmp_path).py[4242]
+        assert rec.exit_t is None and rec.blind is None
+
+
+def test_a_stack_record_that_a_full_disk_has_ended_is_noticed(tmp_path):
+    path = tmp_path / "py-4242.0"
+    stacks = ['C [0, "/app/a.py", "f", 1]', "S 61.000 7=0:3"]
+    _segment(path, 0, stacks)
+    (tmp_path / "py-4242.1").write_text("")  # not used yet, as in most records
+    assert not load_record(tmp_path).py[4242].cut
+    path.write_text(path.read_text() + "S 61.100 7=0")
+    assert load_record(tmp_path).py[4242].cut
+    # A file that ends with a whole line is no sign of it, whatever its size.
+    _segment(path, 0, stacks, argv=[""])
+    missing = 4096 - path.stat().st_size
+    _segment(path, 0, stacks, argv=["x" * missing])
+    assert path.stat().st_size == 4096 and not load_record(tmp_path).py[4242].cut
+
+
+@pytest.mark.parametrize(
+    "start, cut",
+    [
+        ("", False),  # it was ended at once, or there was no room for a line
+        ('H {"v": 1, "pid": 42', True),
+        ('H {"v": 1, "pid": 42\0\nS 1.000 7=\n', True),  # the hook writes it anew next time
+    ],
+)
+def test_a_process_whose_stacks_found_no_room_at_all_is_in_the_record(tmp_path, start, cut):
+    (tmp_path / "py-4242.0").write_text(start)
+    (tmp_path / "py-4242.1").write_text("")
+    rec = load_record(tmp_path).py[4242]
+    assert rec.cut == cut and not rec.samples and rec.started is None
+
+
 def test_stacks_of_a_program_that_restarted_itself_are_those_of_the_last_start(tmp_path):
     # os.execv() keeps the pid: the new program writes segment 0, and segment 1 of the one
     # before it, with higher numbers, is still there.
@@ -582,6 +714,7 @@ def test_stack_record_exit_marker_and_garbage(tmp_path):
         ['C [0, "/app/a.py", "f", 1]', "S 10.000 1=0:3", "?? what", "S nonsense", "X 10.500"],
     )
     (tmp_path / "py-77.0").write_text("not a header\n")
+    (tmp_path / "py-78.0").write_text("not a header either")
     (tmp_path / "fault-4242.txt").write_text("Fatal Python error: Segmentation fault\n\nStack\n")
     (tmp_path / "fault-5.txt").write_text("")
     rec = load_record(tmp_path)

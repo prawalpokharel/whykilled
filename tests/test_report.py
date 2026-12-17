@@ -124,11 +124,22 @@ def test_a_sample_without_a_stack_does_not_hide_the_stack_before_it():
     # Taken while no thread ran Python code, as when the interpreter starts or ends.
     b = killed()
     empty = StackSample(START + 10.1, {})
-    b.py[100] = python(100, [StackSample(START + 7.0, {1: stack("solve", "<module>")}), empty])
+    b.py[100] = python(100, [StackSample(START + 9.5, {1: stack("solve", "<module>")}), empty])
     text = flat(text_of(b))
-    assert "pid 100, thread MainThread, sampled 3.20 s before the end" in text
+    assert "pid 100, thread MainThread, sampled 0.70 s before the end" in text
     assert "note: no thread was running Python code in the samples after that one." in text
     assert "no sample was taken" not in text
+    # Before the first of those, the sampler may have been kept from its work for a while.
+    b.py[100].samples[0] = StackSample(START + 7.0, {1: stack("solve", "<module>")})
+    text = flat(text_of(b))
+    assert "pid 100, thread MainThread, sampled 3.20 s before the end" in text
+    assert "note: no sample was taken in the 3.10 s after that one. The sampler needs the" in text
+    assert "The samples after that show no thread running Python code." in text
+    b.events[-2]["full"] = [START + 6.0, START + 9.9]  # whykilled had no room either
+    text = flat(text_of(b))
+    assert (
+        "note: the disk had no room for a sample in the 3.10 s after that one. The samples" in text
+    )
     rec = b.build()
     assert to_json(rec, classify(rec))["stack"]["frames"][-1]["func"] == "solve"
     b.py[100] = python(100, [empty])
@@ -151,6 +162,47 @@ def test_an_old_last_sample_is_explained():
     b.py[200] = python(200, [StackSample(START + 4.0, {1: stack("solve", "<module>")})])
     text = flat(text_of(b, all_stacks=True))
     assert "no sample was taken in the last 6.20 s. Either this process had ended, or" in text
+
+
+def test_stacks_that_are_missing_because_the_disk_was_full():
+    old = [StackSample(START + 4.0, {1: stack("step", "<module>")})]
+    b = killed()
+    b.py[100] = python(100, old, cut=True)
+    b.py[200] = python(200, old, cut=True)
+    b.py[300] = PyRecord(300, cut=True)  # it could not even write who it was
+    b.py[400] = PyRecord(400)  # nothing in its record
+    b.py[500] = python(500, [], cut=True)
+    text = flat(text_of(b, all_stacks=True))
+    assert "note: the disk had no room for a sample in the last 6.20 s. The stack shows" in text
+    other = "no sample in the last 6.20 s: this process had ended, or the disk had no room for one."
+    assert other in text
+    assert "pid 300 none: the disk had no room for its record" in text
+    assert "pid 400 none: its record is empty: it was ended as it started, or the disk" in text
+    assert "pid 500 none: the disk had no room for one" in text
+    assert "interpreter lock" not in text
+    # A file system that writes a whole line or nothing: whykilled had no room either.
+    for full, told in (((4.5, 10.0), True), ((9.0, 10.0), False), ((4.5, 5.0), False)):
+        b = killed()
+        b.events[-2]["full"] = [START + t for t in full]
+        b.py[100] = python(100, old)
+        text = flat(text_of(b))
+        assert ("the disk had no room for a sample in the last 6.20 s" in text) == told, full
+        assert ("needs the interpreter lock" in text) != told, full
+
+
+def test_an_old_stack_of_a_process_that_exited_is_explained():
+    b = killed()
+    b.py[100] = python(100, [StackSample(START + 5.0, {1: stack("step", "<module>")})])
+    b.py[100].exit_t = START + 5.5
+    assert "note:" not in text_of(b)  # it was sampled until shortly before
+    b.py[100].exit_t = START + 9.0
+    text = flat(text_of(b))
+    assert "note: no sample was taken in the 4.00 s before it exited. The sampler needs" in text
+    b.events[-2]["full"] = [START + 4.0, START + 8.5]
+    text = flat(text_of(b))
+    assert (
+        "note: the disk had no room for a sample in the 4.00 s before it exited. The stack" in text
+    )
 
 
 def test_a_late_sample_is_explained():

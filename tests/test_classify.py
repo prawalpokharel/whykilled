@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import time
 
@@ -12,7 +13,7 @@ from conftest import CG1, CG2, GIB, MIB, RecordBuilder, cg, cg_v1, host
 from whykilled.classify import TITLES, classify
 from whykilled.probes import pid_space, process_start
 from whykilled.record import Frame, PyRecord, Record, StackSample
-from whykilled.text import fmt_bytes, fmt_secs
+from whykilled.text import fmt_bytes, fmt_clock, fmt_secs
 
 LIMIT = 256 * MIB
 ROOMY = host(8 * GIB)  # a host with half of its 16 GiB available
@@ -980,6 +981,8 @@ def test_record_stops_at_the_limit_with_group_oom_kills_enabled():
     assert d.cause == "oom-cgroup" and d.confidence == "medium"
     assert "memory.oom.group is 1" in text_of(d)
     assert "inference from the last samples" in d.summary
+    b.cut = True  # by a full disk: whykilled may have run on
+    assert classify(b.build()).confidence == "low"
 
 
 def test_record_stops_at_the_limit_without_group_kills_is_a_weak_inference():
@@ -1053,6 +1056,28 @@ def test_sigterm_sent_straight_to_the_command():
     assert "no SIGTERM reached whykilled" in text_of(d)
     # A program that cleans up and then lets the signal end it looks the same from outside.
     assert "It had no handler for that signal, or one that let the signal end it" in d.summary
+
+
+@pytest.mark.parametrize(
+    "signals, line",
+    [
+        # Ctrl-C did not end it, and then came `kill`.
+        ([(8.5, "SIGINT"), (9.9, "SIGTERM")], "the command ended 0.10 s after that SIGTERM"),
+        ([(9.0, "SIGTERM"), (9.8, "SIGTERM")], "the command ended 0.20 s after the last SIGTERM"),
+        ([(8.5, "SIGINT")], "no SIGTERM reached whykilled before the end: whoever sent it sent it"),
+    ],
+)
+def test_the_sigterm_that_ended_the_command_is_looked_for_by_its_name(signals, line):
+    b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
+    steady(b)
+    for at, name in signals:
+        b.signal(at, name)
+    d = classify(b.exit(10.0, signal=15).final(cg=cg(30 * MIB), host=ROOMY).build())
+    assert d.cause == "sigterm" and line in text_of(d)
+    for _, name in signals:
+        assert f"whykilled received {name} at" in text_of(d)
+    if line.startswith("the command"):
+        assert "no SIGTERM reached" not in text_of(d)
 
 
 def exits_with(code, *, signals=(), length=10.0, argv=("sh", "run.sh")):
@@ -1186,6 +1211,63 @@ def test_an_end_that_names_the_signal_was_the_stop_however_long_it_took(name, co
     assert d.title == f"stopped on request ({name})" and d.facts["grace"] == 40.0
 
 
+def reports(b, at, *lines):
+    for line in lines:
+        b.out(at, line, "e")
+    return b
+
+
+def test_a_job_that_reported_the_signal_went_on_and_failed_later_by_itself():
+    # It logged the KeyboardInterrupt of a Ctrl-C and took the next item.
+    b = exits_with(1, signals=[(20.0, "SIGINT")], length=60.0)
+    reports(b, 20.1, "ERROR: item 7 was interrupted", *TRACEBACK, "KeyboardInterrupt")
+    reports(b, 59.9, *TRACEBACK, "ValueError: bad row in table 7")
+    d = classify(b.build())
+    assert d.cause == "exit-code" and d.confidence is None
+    assert d.title == "exited with an error 40.0 s after a stop request (SIGINT)"
+    assert 'the output shows an error after SIGINT: "ValueError: bad row' in text_of(d)
+    assert "names the signal" not in text_of(d)
+
+
+def test_an_error_that_names_the_signal_long_before_the_end_proves_little():
+    b = exits_with(1, signals=[(20.0, "SIGINT")], length=60.0)
+    reports(b, 20.1, *TRACEBACK, "KeyboardInterrupt")
+    d = classify(b.build())
+    assert d.cause == "stopped" and d.confidence == "medium"
+    assert "An error in its output names the signal, 39.9 s before the end" in d.summary
+    assert "one can also report it and go on" in d.summary
+    # A second Ctrl-C just before the end did it, whatever came of the first.
+    b = exits_with(1, signals=[(20.0, "SIGINT"), (59.5, "SIGINT")], length=60.0)
+    reports(b, 20.1, *TRACEBACK, "KeyboardInterrupt")
+    d = classify(b.build())
+    assert d.cause == "stopped" and d.confidence == "high"
+
+
+def test_an_error_that_is_not_recognised_after_a_signal_with_two_uses():
+    # A shell script that reads its settings again on SIGHUP. Much later `cp` fails and ends it.
+    b = exits_with(1, signals=[(53.3, "SIGHUP")], length=60.0)
+    b.out(53.4, "settings reloaded", "o").out(59.9, "cp: table7.csv: No such file or directory")
+    d = classify(b.build())
+    assert d.cause == "exit-code" and d.confidence is None
+    assert d.title == "exited with an error 6.70 s after a stop request (SIGHUP)"
+    assert "Whether the error has to do with it is not recorded" in d.summary
+    # With exit code 0, or at once, the request is the likely reason, and the doubt is told.
+    for name, use in (("SIGHUP", "reading their settings again"), ("SIGQUIT", "printing their")):
+        for asked, code in ((53.3, 0), (59.5, 1)):
+            d = classify(exits_with(code, signals=[(asked, name)], length=60.0).build())
+            assert d.cause == "stopped" and d.confidence == "medium"
+            assert f"Some programs take {name} for something else, such as {use}" in d.summary
+
+
+def test_a_request_that_did_not_reach_the_command_is_not_why_it_left():
+    # `sudo` runs as root: whykilled may not send it a signal.
+    b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
+    steady(b).signal(9.0, "SIGTERM", to="failed").exit(10.0, code=3)
+    d = classify(b.final(cg=cg(30 * MIB), host=ROOMY).build())
+    assert d.cause == "exit-code" and d.title == TITLES["exit-code"]
+    assert "whykilled received SIGTERM" in text_of(d) and "could not forward it" in text_of(d)
+
+
 def test_nothing_is_certain_about_a_later_exit_that_shows_no_reason():
     for name, asked, code in (
         ("SIGTERM", 52.0, 0),
@@ -1287,9 +1369,14 @@ def test_exit_code_129_is_an_ordinary_error_unless_there_was_a_hangup():
     # `git diff --no-such-option` exits with 129.
     d = classify(exits_with(129, argv=("git", "diff", "--oops")).build())
     assert d.cause == "exit-code" and d.confidence is None
-    assert "no SIGHUP reached whykilled, and some programs, such as git, use it" in text_of(d)
+    assert "no SIGHUP reached whykilled before the end, and some programs, such as" in text_of(d)
     d = classify(exits_with(129, signals=[(9.8, "SIGHUP")]).build())
     assert d.cause == "stopped" and d.facts["stop_signal"] == "SIGHUP"
+    # One that came long before is no stop request any more, but the record has it.
+    d = classify(exits_with(129, signals=[(10.0, "SIGHUP")], length=210.0).build())
+    assert d.cause == "signal" and d.title == "exit code 129, which stands for SIGHUP"
+    assert d.confidence == "medium" and "whykilled received SIGHUP at" in text_of(d)
+    assert "no SIGHUP" not in text_of(d)
 
 
 def test_segfault_is_a_crash_and_points_at_the_faulthandler_stack():
@@ -1543,6 +1630,106 @@ def test_a_stop_request_long_before_the_kill_is_not_its_first_step():
     assert "no stop request reached whykilled in the 15 min 0 s before the kill" in text_of(d)
 
 
+def ends_long_after(request, how, end=1810.0):
+    """One record for each way in which a report says that nothing asked the job to stop."""
+    killed = how.startswith("killed")
+    mac, last, meta = None, ROOMY, {}
+    if how.endswith("on macOS"):
+        mac = last = {"total": 16 * GIB, "pressure": 2 if "warning" in how else 1, "free_pct": 30}
+    elif how.endswith("with full swap"):
+        last = SWAP_FULL
+    elif how.endswith("short of memory"):
+        last = host(4 * GIB, psi=71.0)
+    if how.endswith("nobody knows about the command"):
+        meta = {"pdeathsig": False}
+    b = RecordBuilder(platform="darwin" if mac else "linux", **meta)
+    b.baseline(cg=None if mac else cg(20 * MIB, None, swap=0), host=last)
+    for t in (end - 1.0, end - 0.5, end):
+        usage = None if mac else cg(15 * MIB, None, swap=0)
+        b.sample(t, mem=10 * MIB, cg=usage, host=last)
+    if request is not None:
+        b.signal(*request[:2], to=request[2])
+    if killed:
+        b.exit(end, signal=9).final(cg=None if mac else cg(15 * MIB, None, swap=0), host=last)
+    return classify(b.build())
+
+
+DENIALS = re.compile(
+    r"no stop request (?:came |reached whykilled )?(?:before|first)|no signal reached|no warning"
+    r"|passed no stop request"
+)
+
+
+@pytest.mark.parametrize("which", ["killed", "everything was gone"])
+@pytest.mark.parametrize(
+    "where",
+    [
+        "",
+        "on macOS",
+        "at the warning level on macOS",
+        "with full swap",
+        "and the host was short of memory",
+        "and nobody knows about the command",
+    ],
+)
+def test_no_report_denies_a_stop_request_that_the_record_holds(which, where):
+    how = f"{which} {where}".strip()
+    told = {}
+    for request in (None, (10.0, "SIGTERM", "command"), (1800.0, "SIGTERM", "failed")):
+        d = ends_long_after(request, how)
+        text = " ".join([d.title, text_of(d)])
+        told[request] = DENIALS.findall(text)
+        if request is None:
+            assert told[None], text  # this is one of the reports that say so
+        elif request[0] == 10.0:  # half an hour before the end: not the first step of the kill
+            assert d.cause != "term-then-kill" and not told[request], text
+            assert "in the 15 min 0 s before" in text and "SIGTERM 30 min 0 s before" in text
+        else:  # whykilled could not pass it on, but somebody has asked for a stop
+            assert d.cause == "term-then-kill" and not told[request], text
+            assert "and could not forward it" in text and d.facts["grace"] == 10.0
+
+
+# ------------------------------------------------------------------------ a full disk
+
+
+def test_a_full_disk_is_evidence():
+    b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
+    steady(b, until=6.0).exit(10.0, code=1)
+    b.final(cg=cg(30 * MIB), host=ROOMY, full=[b.START + 6.5, b.START + 10.0])
+    d = classify(b.build())
+    start, end = fmt_clock(b.START + 6.5), fmt_clock(b.START + 10.0)
+    assert (
+        f"the disk with the record had no room for samples from {start} to {end}, the" in text_of(d)
+    )
+    assert d.cause == "exit-code"
+    b.events[-2]["full"] = [b.START + 6.5, b.START + 6.5]
+    assert f"had no room for samples at {start}, the last time that it" in text_of(
+        classify(b.build())
+    )
+
+
+def test_a_record_that_a_full_disk_cut_short_proves_less():
+    b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
+    steady(b)
+    assert classify(b.build()).confidence == "medium"
+    b.cut = True
+    d = classify(b.build())
+    assert d.cause == "vanished" and d.confidence == "low"
+    assert "the last line that whykilled wrote is cut short, which a full disk does" in text_of(d)
+    b.signal(9.0, "SIGTERM")
+    assert classify(b.build()).cause == "term-then-kill" and classify(b.build()).confidence == "low"
+
+
+def test_whykilled_may_have_been_alive_when_it_had_no_room_to_write():
+    # Short lines of the sampler still fitted into the last block of its file.
+    b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
+    steady(b)
+    b.py[b.child_pid] = stack_samples(b.child_pid, [1.0, 9.9, 18.0])
+    assert classify(b.build()).cause == "supervisor-gone"
+    b.cut = True
+    assert classify(b.build()).cause == "vanished"
+
+
 # ------------------------------------------------- whykilled stopped, the job went on
 
 CALM_MAC = {"total": 16 * GIB, "pressure": 1, "free_pct": 61}
@@ -1569,11 +1756,15 @@ def test_stack_samples_after_whykilled_stopped_show_that_the_job_ran_on():
 
 
 def test_stack_samples_that_end_with_whykilled_are_no_sign_of_it():
-    b = mac_run()
-    b.py[b.child_pid] = stack_samples(b.child_pid, [1.0, 4.9, 5.1])
-    d = classify(b.build())
-    assert d.cause == "vanished" and d.confidence == "medium"
-    assert "no Python process of the job wrote a stack sample after" in text_of(d)
+    for last, line in (
+        (5.1, "the last stack sample of the job's Python processes came 0.10 s after whykilled's"),
+        (4.95, "no Python process of the job wrote a stack sample after whykilled's last entry"),
+    ):
+        b = mac_run()
+        b.py[b.child_pid] = stack_samples(b.child_pid, [1.0, 4.9, last])
+        d = classify(b.build())
+        assert d.cause == "vanished" and d.confidence == "medium"
+        assert line in text_of(d)
 
 
 def test_without_stacks_or_pdeathsig_it_is_not_known_whether_the_job_stopped():
@@ -1608,6 +1799,8 @@ def test_whykilled_was_stopped_before_it_had_started_the_command():
     assert d.cause == "unknown" and d.confidence == "medium"
     assert d.title == "whykilled was stopped before the command was started"
     assert "Every process of the job" not in d.summary
+    b.cut = True  # a full disk may have had no room for that entry
+    assert classify(b.build()).confidence == "low"
 
 
 def dead_pid() -> int:

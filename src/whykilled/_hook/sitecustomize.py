@@ -50,6 +50,9 @@ Record format, one record per line:
   N <time> <reason>          no samples from here on: "no-gil" or "interpreters" (see
                              above), or "closed" (see _Sampler.recover)
   X <time>                   the interpreter reached its normal exit
+
+A full disk can cut a line short. It gets a zero byte at its end before anything else is
+written: a line with one is not a whole line. No other line has any.
 """
 
 import _signal
@@ -59,6 +62,7 @@ import os
 import sys
 import time
 from _functools import partial
+from itertools import filterfalse, starmap
 
 RUN_CHECK = 5.0  # seconds between looks whether the run has ended
 HIGH_FD = 250  # bash uses 255, and macOS allows no number above that by default
@@ -365,7 +369,7 @@ class _Sampler(object):
     def append(self, data):
         """Write whole lines. The disk may have room for a part of them only, or for none."""
         if self.torn:
-            data = b"\n" + data
+            data = b"\0\n" + data
         self.torn = True
         done = os.write(self.file[0], data)
         self.nbytes += done
@@ -639,18 +643,14 @@ def _from_program(exc):
     return trace.tb_frame.f_globals is not globals()
 
 
-def _resume(sampler, again=True):
-    """Start the sampler after a fork. When a signal handler of the program raises in the
-    midst of it, the sampler is started all the same, and the program gets the exception."""
+def _resume(sampler):
+    """Start the sampler after a fork."""
     try:
         sampler.resume()
-    except BaseException as exc:
-        if isinstance(exc, Exception) and not _from_program(exc):
-            _debug("could not restart after fork: %r" % (exc,))
-            return
-        if again:
-            _resume(sampler, False)
-        raise
+    except Exception as exc:
+        if _from_program(exc):
+            raise
+        _debug("could not restart after fork: %r" % (exc,))
 
 
 def _start_in_child():
@@ -699,6 +699,17 @@ def _call_from(caller, real, args, kwargs):
     return type(_call_from)(code, caller.f_globals)(real, args, kwargs)
 
 
+def _forked(sampler):
+    """A wrapped function has come back, in the parent or in the child. Doing this twice does
+    no harm."""
+    _WRAPPED.pop(_get_ident(), None)
+    if os.getpid() == sampler.pid:
+        _resume(sampler)
+    else:
+        _WRAPPED.clear()  # the other threads are not in this process
+        _start_in_child()
+
+
 def _wrap_fork(real, only_with_callable=False, patience=1.0):
     """A function that forks, with the sampler stopped before and started after.
 
@@ -708,7 +719,8 @@ def _wrap_fork(real, only_with_callable=False, patience=1.0):
     with several threads. `patience` is how many seconds the thread may take to be gone.
 
     A signal handler of the program can raise in here at any time. That comes out of the
-    fork call, as it does without this module when the signal arrives during the call.
+    fork call, as it does without this module when the signal arrives during the call. The
+    sampler is started all the same.
     """
 
     def fork(*args, **kwargs):
@@ -723,18 +735,14 @@ def _wrap_fork(real, only_with_callable=False, patience=1.0):
             return _call_from(caller, real, args, kwargs)
         try:
             sampler.pause(patience)
-        except BaseException:
-            _resume(sampler)
-            raise
-        del _C_FORK[:]
-        try:
+            _WRAPPED[_get_ident()] = None
             return _call_from(caller, real, args, kwargs)
         finally:
-            _C_FORK[:] = [None]
-            if os.getpid() == sampler.pid:
-                _resume(sampler)
-            else:
-                _start_in_child()
+            try:
+                _forked(sampler)
+            except BaseException:  # a handler raised before that was done
+                _forked(sampler)
+                raise
 
     for name in ("__module__", "__name__", "__qualname__", "__doc__"):
         try:
@@ -787,11 +795,18 @@ def _wrap_fork_exec_when_used():
     sys.modules[name] = stand_in
 
 
-# At-fork hooks are for the forks that other C code makes. While a wrapped function forks,
-# not even the first instruction of one may run: a signal that arrived during the fork would
-# be handled there, and what its handler raises would be dropped. So each hook is a min()
-# over this list, which calls a function for every item.
-_C_FORK = [None]
+def _anew(make, *args):
+    """An iterable whose every iterator is a new make(*args), with no Python code involved."""
+    return type("_Anew", (), {"__iter__": staticmethod(partial(make, *args))})()
+
+
+# At-fork hooks are for the forks that other C code makes. In a thread that is in a wrapped
+# function, not even the first instruction of one may run: a signal that arrived during the
+# fork would be handled there, and what its handler raises would be dropped. So each hook is
+# a min() over _C_FORK, which calls a function for every item. There is one item, the id of
+# the thread, or none when the thread is in a wrapped function.
+_WRAPPED = {}  # the threads that are in one, as keys
+_C_FORK = _anew(filterfalse, _WRAPPED.__contains__, _anew(starmap, _get_ident, ((),)))
 
 
 def _before_c_fork(_):

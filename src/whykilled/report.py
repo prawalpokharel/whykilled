@@ -98,30 +98,65 @@ def _from_end(end: float, t: float) -> str:
     return f"{fmt_secs(max(0.0, end - t))} before the end"
 
 
-def _why_silent(rec: Record, py: PyRecord) -> str:
-    """What can keep the sampler from its work for a while."""
+def _no_room(rec: Record, since: float | None, until: float | None) -> bool:
+    """Did whykilled find no room for its own samples from about `since` to about `until`?
+    Stacks go to the same disk."""
+    if rec.full is None or since is None or until is None:
+        return False
+    slack = 1.0 + 2.0 * float(rec.meta.get("interval") or 0.5)
+    return rec.full[0] <= since + slack and rec.full[1] >= until - slack
+
+
+def _silence(
+    rec: Record,
+    py: PyRecord,
+    span: tuple[float | None, float | None],
+    when: str,
+    torn: bool = False,
+    alive: bool | None = None,
+) -> str:
+    """That there is no sample in this span, and what can have kept the sampler from one.
+
+    `torn`: the stack record ends where the disk had no room. `alive`: the process ran to the
+    end of the span. Only the command is known to, unless something came from it later.
+    """
+    alive = py.pid == rec.child_pid if alive is None else alive
+    if torn or _no_room(rec, *span):
+        if alive:
+            return f"the disk had no room for a sample {when}."
+        return (
+            f"there is no sample {when}: this process had ended, or the disk had no room for one."
+        )
     others = "or several Python threads kept it busy, or the process was stalled."
-    if py.pid == rec.child_pid:
+    if alive:
         why = "The sampler needs the interpreter lock, so one native call probably held it"
     else:  # whykilled waits for the command only, and does not see when another process ends
         why = (
             "Either this process had ended, or one native call held the interpreter lock, "
             "which the sampler needs"
         )
-    return f"{why}, {others}"
+    return f"no sample was taken {when}. {why}, {others}"
 
 
 def _why_no_sample(rec: Record, py: PyRecord, end: float | None) -> str:
     if py.samples:
         return "no thread was running Python code when the samples were taken"
     interval = float(py.interval or rec.meta.get("stack_interval") or 0.1)
+    if py.started is None:  # not even the first line of its record is there
+        if py.cut:
+            return "the disk had no room for its record"
+        return "its record is empty: it was ended as it started, or the disk had no room for it"
+    if py.cut:
+        return "the disk had no room for one"
     ended = end if py.exit_t is None and py.pid == rec.child_pid else py.exit_t
     if ended is None or py.started is None:
         return f"no sample was taken (the first one is due {interval} s after the start)"
     lived = ended - py.started
     if lived <= max(1.0, 10 * interval):
         return f"it ended before the first sample (one every {interval} s)"
-    return f"no sample was taken in the {fmt_secs(lived)} that it ran. {_why_silent(rec, py)}"
+    return _silence(
+        rec, py, (py.started, ended), f"in the {fmt_secs(lived)} that it ran", alive=True
+    )
 
 
 def _process_block(
@@ -148,17 +183,38 @@ def _process_block(
         more = "" if len(tids) <= 6 else ", ..."
         lines.append(f"    + {len(tids) - 1} more threads ({names}{more}); --all prints them")
     interval = float(py.interval or 0.1)
+    quiet = max(1.0, 10 * interval)  # seconds without a sample that need a word
+    later = [s for s in py.samples[-1:] if s is not sample]  # with no thread in Python code
+    if later:
+        later = [s for s in py.samples if s.t > sample.t][:1] or later
     if blind:
         lines.extend(_wrap("    note: ", f"no stack was taken after that: {blind}."))
-    elif sample is not py.samples[-1]:
+    elif later:
         reason = "no thread was running Python code in the samples after that one."
+        gap = later[0].t - sample.t
+        if gap > quiet:
+            when = f"in the {fmt_secs(gap)} after that one"
+            reason = (
+                f"{_silence(rec, py, (sample.t, later[0].t), when, alive=True)} The samples "
+                "after that show no thread running Python code."
+            )
         lines.extend(_wrap("    note: ", reason))
-    elif end is not None and end - sample.t > max(1.0, 10 * interval) and py.exit_t is None:
+    elif py.exit_t is not None and py.exit_t - sample.t > quiet:
+        when = f"in the {fmt_secs(py.exit_t - sample.t)} before it exited"
         lines.extend(
             _wrap(
                 "    note: ",
-                f"no sample was taken in the last {fmt_secs(end - sample.t)}. "
-                f"{_why_silent(rec, py)} The stack shows where the program was just before that.",
+                f"{_silence(rec, py, (sample.t, py.exit_t), when, alive=True)} The stack shows "
+                "where the program was before that.",
+            )
+        )
+    elif py.exit_t is None and end is not None and end - sample.t > quiet:
+        when = f"in the last {fmt_secs(end - sample.t)}"
+        lines.extend(
+            _wrap(
+                "    note: ",
+                f"{_silence(rec, py, (sample.t, end), when, torn=py.cut)} The stack shows where "
+                "the program was just before that.",
             )
         )
     elif sample.lag >= max(0.2, 2 * interval):

@@ -43,6 +43,7 @@ FORMAT_VERSION = 1
 RUNS = "whykilled-runs"  # not `runs`, which TensorBoard and others use for their own folders
 RUN_ID = re.compile(r"\d{8}-\d{6}-\d{3}-\d+(?:-\d+)?")
 ELSEWHERE = 86400.0  # seconds: an unfinished run of another machine is kept this long
+NO_ROOM = (errno.ENOSPC, errno.EDQUOT)  # the disk is full, or the user's share of it
 
 
 def base_dir(override: str | os.PathLike[str] | None = None) -> Path:
@@ -345,9 +346,10 @@ class _Appender:
                 done = os.write(self.fd, data)
                 self.size += done
                 self.cut = done < len(data)
+                if done >= len(data) - 1:
+                    self.rows.popleft()  # all of it is there, but perhaps the end of its line
                 if self.cut:
                     raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
-                self.rows.popleft()
         finally:
             if self.rows:
                 late = sum(map(len, self.rows))
@@ -513,10 +515,13 @@ class RunWriter:
     """Everything the supervisor writes. A failed write is counted and never raised."""
 
     RESERVE = 4 * _Appender.LATE  # bytes: what the three logs may have kept, and the last entries
+    URGENT = 8 << 10  # bytes of it that an event which cannot wait may take, half of it in all
 
     def __init__(self, path: Path, max_samples: int = 2400, output_bytes: int = 65536) -> None:
         self.path = path
         self.failed = 0
+        self.full: list[float] = []  # when the disk had no room for samples last: from, to
+        self.is_full = False  # and whether it was so at the latest one
         self.events = EventLog(path / "events.jsonl")
         self.samples = SampleLog(path / "samples.jsonl", max_samples)
         self.output = OutputRing(path, output_bytes)
@@ -525,6 +530,20 @@ class RunWriter:
         with contextlib.suppress(OSError):
             # Random, because a file system that compresses would store zeros in no space.
             self.reserve.write_bytes(os.urandom(self.RESERVE))
+
+    def insist(self) -> None:
+        """What became an event just now must not wait for room: a kill may be next. The
+        rest of the reserve stays for the end."""
+        if not self.events.out.rows:
+            return
+        with contextlib.suppress(OSError):
+            size = self.reserve.stat().st_size
+            if size > self.RESERVE // 2:
+                os.truncate(self.reserve, size - self.URGENT)
+        try:
+            self.events.out.flush()
+        except OSError:
+            self.failed += 1
 
     def use_reserve(self) -> None:
         """Make room for the last entries. When a job ends because the disk is full, its
@@ -561,8 +580,12 @@ class RunWriter:
     def sample(self, sample: dict) -> None:
         try:
             self.samples.append(sample)
-        except (OSError, ValueError, TypeError):
+            self.is_full = False
+        except (OSError, ValueError, TypeError) as exc:
             self.failed += 1
+            if isinstance(exc, OSError) and exc.errno in NO_ROOM:
+                self.full = [self.full[0] if self.is_full else sample["t"], sample["t"]]
+                self.is_full = True
 
     def out(self, stream: str, data: bytes, t: float) -> None:
         decoder = self._decoders.get(stream)
@@ -614,6 +637,7 @@ class PyRecord:
     names: dict[int, str] = field(default_factory=dict)
     exit_t: float | None = None
     blind: tuple[float, str] | None = None  # since when the hook took no stacks, and why
+    cut: bool = False  # the disk had no room for what came after the end of its files
 
     @property
     def last(self) -> StackSample | None:
@@ -638,6 +662,7 @@ class Record:
     output: dict[str, list[OutLine]] = field(default_factory=dict)
     py: dict[int, PyRecord] = field(default_factory=dict)
     faults: dict[int, str] = field(default_factory=dict)
+    cut: bool = False  # the disk had no room for whykilled's last entries
 
     def first(self, kind: str) -> dict | None:
         for ev in self.events:
@@ -668,6 +693,13 @@ class Record:
     def final(self) -> dict | None:
         return self.first("final")
 
+    @property
+    def full(self) -> tuple[float, float] | None:
+        """From when to when the disk had no room for the record, the last time that it was
+        full during the run."""
+        since, until = (self.final or {}).get("full") or (None, None)
+        return None if since is None or until is None else (since, until)
+
     def last_activity(self) -> float | None:
         """Latest timestamp found anywhere in the record."""
         times = [ev["t"] for ev in self.events[-1:] if "t" in ev]
@@ -697,6 +729,12 @@ class Record:
                 if t is not None and (best is None or t > best[0]):
                     best = (t, pid)
         return best
+
+
+def _cut_short(data: bytes | None) -> bool:
+    """Does this file end in the midst of a line? A full disk does that. A kill during a
+    write hardly ever does."""
+    return bool(data) and not data.endswith(b"\n")
 
 
 def _read_jsonl(path: Path) -> list[dict]:
@@ -816,6 +854,7 @@ _EVENT_FIELDS = {
     "tty": lambda v: v if isinstance(v, bool) else None,
     "running": lambda v: v if isinstance(v, bool) else None,
     "crashed": lambda v: v if _ints(v) else None,
+    "full": lambda v: [float(t) for t in v] if _times(v) and len(v) == 2 else None,
     "name": _text,
     "scope": _text,
     "to": _text,
@@ -829,6 +868,10 @@ _EVENT_FIELDS = {
 
 def _ints(value: object) -> bool:
     return isinstance(value, list) and all(_int(item) is not None for item in value)
+
+
+def _times(value: object) -> bool:
+    return isinstance(value, list) and all(_time(item) is not None for item in value)
 
 
 def _event(row: dict) -> dict | None:
@@ -952,11 +995,8 @@ def _finite_float(text: str) -> float:
     return value
 
 
-def _parse_py_segment(path: Path) -> tuple[dict, PyRecord] | None:
+def _parse_py_segment(data: bytes) -> tuple[dict, PyRecord] | None:
     """The header of one file of the ring, and what the file holds."""
-    data = _read_bytes(path)
-    if data is None:
-        return None
     lines = data.decode("ascii", "replace").split("\n")
     lines.pop()  # empty after a complete last line, a torn line otherwise
     header: dict | None = None
@@ -966,6 +1006,9 @@ def _parse_py_segment(path: Path) -> tuple[dict, PyRecord] | None:
     lag = 0.0
     for line in lines:
         tag, rest = line[:2], line[2:]
+        if "\0" in line:  # a full disk cut it short, and all that the same write had to say
+            lag = 0.0
+            continue
         try:
             if tag == "L ":
                 lag = max(0.0, _finite_float(rest))
@@ -1033,13 +1076,19 @@ def _read_py(run_dir: Path) -> dict[int, PyRecord]:
         if match:
             pids.add(int(match.group(1)))
     for pid in sorted(pids):
+        files = [_read_bytes(run_dir / f"py-{pid}.{idx}") for idx in (0, 1)]
+        cut = any(map(_cut_short, files))
         parts: list[tuple[float, int, dict, PyRecord]] = []
-        for idx in (0, 1):
-            found = _parse_py_segment(run_dir / f"py-{pid}.{idx}")
+        for idx, data in enumerate(files):
+            found = _parse_py_segment(data or b"")
             if found is not None:
                 born, seq = _time(found[0].get("born")), _int(found[0].get("seq"))
                 parts.append((born or 0.0, idx if seq is None else seq, *found))
-        if not parts:
+        if not parts:  # not one whole header: the hook had no room for it, or no time
+            begun = [data for data in files if data and data.startswith(b"H {")]
+            torn = any(_cut_short(data) or b"\0" in data for data in begun)
+            if torn or (not any(files) and files != [None, None]):
+                records[pid] = PyRecord(pid, cut=torn)
             continue
         # A program that restarts itself with os.execv() keeps its pid and begins a new ring.
         # What is left of the old one says nothing about the program that ran last.
@@ -1058,6 +1107,7 @@ def _read_py(run_dir: Path) -> dict[int, PyRecord]:
             started=min(starts) if starts else None,
             interval=interval if interval is not None and interval > 0 else None,
             forked_from=_int(newest.get("forked_from")),
+            cut=cut,
         )
         for _born, _seq, _header, part in parts:
             rec.samples.extend(part.samples)
@@ -1106,4 +1156,5 @@ def load_record(path: Path) -> Record:
         output=_read_output(path),
         py=_read_py(path),
         faults=faults,
+        cut=any(_cut_short(_read_bytes(path / f"{name}.jsonl")) for name in ("events", "samples")),
     )

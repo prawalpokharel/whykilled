@@ -465,7 +465,9 @@ class Supervisor:
                 name=signal_name(arrival.sig),
                 running=self.child_pid is not None and self.status is None,
             )
-            self.stop_asked = self.stop_asked or arrival.sig in STOP_REQUESTS
+            if arrival.sig in STOP_REQUESTS:
+                self.stop_asked = True
+                self.writer.insist()
         if self.status is not None:
             self.arrived.clear()  # there is nobody left to pass them on to
         while self.arrived and self.arrived[0].due <= time.monotonic():
@@ -1077,6 +1079,8 @@ class Supervisor:
         except Exception as exc:
             final = {}
             self._note(f"reading after the death failed: {exc!r}")
+        if self.writer.full:
+            final["full"] = self.writer.full
         self.writer.use_reserve()
         self.writer.event("final", **final)
         self._kernel_log()
