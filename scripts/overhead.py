@@ -17,7 +17,8 @@ Seven things are measured.
    and makes a piped Python stdout line-buffered.
 5. How long the sampler has to wait for the interpreter lock beside busy Python threads, and
    beside one that makes short system calls all the time, as the longest time between two
-   samples.
+   samples. And whether its waiting slows those threads down, as the work they get done
+   with the sampler and without it, pair by pair.
 6. One os.fork(): the sampler stops before it and starts again after it, in the parent and
    in the child, and the child opens a record of its own.
 7. The supervisor itself: start-up time, the CPU cost of one memory sample, its own memory
@@ -163,29 +164,36 @@ for pair in range(pairs):
 """
 
 # Keeps a number of threads busy that all need the interpreter lock. Prints the time when
-# they have all started, and the time when they stop. With a third argument they also make a
-# system call about every 0.1 ms. Each gives the lock up for so short a time that a thread
-# which waits for it can wake up too late.
+# they have all started, the time when they stop, and how often they did their work. With a
+# fourth argument they make a system call each time. It gives the lock up for so short a time
+# that a thread which waits for it can wake up too late.
 BUSY_THREADS = """
 import os, sys, threading, time
 
-seconds, count = float(sys.argv[1]), int(sys.argv[2])
-calls = len(sys.argv) > 3
+seconds, count, size = float(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+calls = len(sys.argv) > 4
 together = threading.Barrier(count + 1)
+done = []
 
 def load():
+    units = 0
     together.wait()
     end = time.time() + seconds
     while time.time() < end:
-        sum(i * i for i in range(2000))
+        sum(i * i for i in range(size))
         if calls:
             os.stat("/")
+        units += 1
+    done.append(units)
 
-for _ in range(count):
-    threading.Thread(target=load).start()
+threads = [threading.Thread(target=load) for _ in range(count)]
+for thread in threads:
+    thread.start()
 together.wait()
 start = time.time()
-print(start, start + seconds, file=sys.stderr)
+for thread in threads:
+    thread.join()
+print(start, start + seconds, sum(done), file=sys.stderr)
 """
 
 # Prints the wall-clock seconds from a fork until its child has ended and is collected.
@@ -410,31 +418,36 @@ def beside_threads(bench: Bench, runs: int, seconds: float) -> None:
     script = str(Path(bench.hook_dir).parent / "busy_threads.py")
     Path(script).write_text(BUSY_THREADS)
     print("stack samples beside busy Python threads, with a stack due every 0.1 s")
-    print(f"  {runs} runs of {seconds:g} s each")
-    for busy, calls in ((1, False), (2, False), (3, False), (1, True)):
-        counts, gaps = [], []
-        for _ in range(runs):
-            done = subprocess.run(
-                [bench.python, script, str(seconds), str(busy), *["calls"] * calls],
-                env=hook_env(bench.hook_dir, "0.1"),
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            start, end = (float(word) for word in done.stderr.split()[-2:])
-            (job,) = load_record(Path(bench.hook_dir)).py.values()
-            times = [s.t for s in job.samples if start < s.t < end]
-            counts.append(len(times))
-            edges = [start, *times, end]
-            gaps.append(max(later - t for t, later in zip(edges, edges[1:], strict=False)))
-            count_samples(bench.hook_dir)
+    print(f"  {runs} runs of {seconds:g} s each, and as many without the sampler")
+    for busy, size, calls in ((1, 2000, 0), (2, 2000, 0), (3, 2000, 0), (1, 2000, 1), (1, 200, 1)):
+        command = [bench.python, script, str(seconds), str(busy), str(size), *["calls"] * calls]
+        counts, gaps, work, apart = [], [], [], []
+        for run in range(runs):
+            units = {}
+            for sampled in (bool(run % 2), not run % 2):  # in turn, whatever the machine does
+                env = hook_env(bench.hook_dir, "0.1") if sampled else plain_env()
+                done = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
+                start, end, units[sampled] = (float(word) for word in done.stderr.split()[-3:])
+                if not sampled:
+                    apart.append(1e6 * seconds / units[False])
+                    continue
+                (job,) = load_record(Path(bench.hook_dir)).py.values()
+                times = [s.t for s in job.samples if start < s.t < end]
+                counts.append(len(times))
+                edges = [start, *times, end]
+                gaps.append(max(later - t for t, later in zip(edges, edges[1:], strict=False)))
+                count_samples(bench.hook_dir)
+            work.append(100 * (units[True] / units[False] - 1))
         name = f"{busy} busy thread{'s' if busy > 1 else ''}"
         if calls:
-            name = "1 with short system calls"
+            name += f", a system call every {statistics.median(apart):.0f} us"
+        print(f"  {name}")
         print(
-            f"  {name:25} {statistics.median(counts):3.0f} samples per run, longest time "
-            f"without one: {statistics.median(gaps):.2f} s (median), {max(gaps):.2f} s (worst)"
+            f"    {statistics.median(counts):.0f} samples per run, longest time without one: "
+            f"{statistics.median(gaps):.2f} s (median), {max(gaps):.2f} s (worst)"
         )
+        mid, low, high = middle(work)
+        print(f"    work done, against none beside: {mid:+.2f}% [{low:+.2f}%, {high:+.2f}%]")
     print()
 
 
