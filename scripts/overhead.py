@@ -21,7 +21,7 @@ Seven things are measured.
 6. One os.fork(): the sampler stops before it and starts again after it, in the parent and
    in the child, and the child opens a record of its own.
 7. The supervisor itself: start-up time, the CPU cost of one memory sample, its own memory
-   and that of its two witness processes.
+   and that of its witness processes.
 
 CPU time is process CPU time read inside the job, which includes the sampler thread. Only
 forks and start-up are given in wall-clock time, as the best of many runs: on a busy machine

@@ -221,7 +221,7 @@ class _Thread(object):
                 if not self.alive.acquire(True, timeout):
                     return False
                 self.alive.release()
-        _wait_gone(self.native_id)
+        _wait_gone(self.native_id, max(timeout, 1.0))
         return True
 
 
@@ -447,12 +447,12 @@ class _Sampler(object):
         except RuntimeError:
             pass  # it was asked before
 
-    def pause(self):
+    def pause(self, patience=1.0):
         self.forking[_get_ident()] = True
         thread = self.thread
         if thread is not None:
             self.ask_stop()
-            if thread.join(1.0) and self.thread is thread:
+            if thread.join(patience) and self.thread is thread:
                 self.thread = None
             # else it is stuck, and resume() must not start a second one beside it
 
@@ -493,18 +493,18 @@ class _Sampler(object):
             pass
 
 
-def _wait_gone(tid):
+def _wait_gone(tid, patience=1.0):
     """Wait until the kernel has dropped the OS thread `tid`, which the interpreter is done with.
 
     Since Python 3.12 a fork warns when the kernel counts more than one thread, and it
     counts one that has been joined for a moment longer: for microseconds as a rule, and for
-    0.2 s on a machine with far more to run than processors.
+    0.2 s and more on a machine with far more to run than processors.
     """
     if sys.version_info < (3, 12):
         return
     if os.path.isdir("/proc/self/task"):
         task = "/proc/self/task/%s" % (tid,)
-        deadline = time.monotonic() + 1.0  # it only has to be scheduled once more
+        deadline = time.monotonic() + patience  # it only has to be scheduled once more
         while tid and os.path.exists(task) and time.monotonic() < deadline:
             _sleep(0.0001)
     elif sys.version_info < (3, 13):
@@ -588,13 +588,13 @@ def _call_from(caller, real, args, kwargs):
     return type(_call_from)(code, caller.f_globals)(real, args, kwargs)
 
 
-def _wrap_fork(real, only_with_callable=False):
+def _wrap_fork(real, only_with_callable=False, patience=1.0):
     """A function that forks, with the sampler stopped before and started after.
 
     A fork from a process with one thread is the safe kind, and Python 3.12 and later warn
     about the other kind. The sampler must not change which kind the program's fork is.
     The same goes for os.unshare and os.setns, which refuse some of their work in a process
-    with several threads.
+    with several threads. `patience` is how many seconds the thread may take to be gone.
 
     A signal handler of the program can raise in here at any time. That comes out of the
     fork call, as it does without this module when the signal arrives during the call.
@@ -611,7 +611,7 @@ def _wrap_fork(real, only_with_callable=False):
         if sampler is None:
             return _call_from(caller, real, args, kwargs)
         try:
-            sampler.pause()
+            sampler.pause(patience)
         except BaseException:
             _resume(sampler)
             raise
@@ -805,9 +805,10 @@ def _start(run_dir):
         os.register_at_fork(
             **{when: partial(min, _C_FORK, key=hooks[when], default=None) for when in hooks}
         )
-        for name in ("fork", "forkpty", "unshare", "setns"):
+        # Beside a thread that is still there, the first two warn and the others fail.
+        for name, patience in (("fork", 1.0), ("forkpty", 1.0), ("unshare", 10.0), ("setns", 10.0)):
             if hasattr(os, name):
-                setattr(os, name, _wrap_fork(getattr(os, name)))
+                setattr(os, name, _wrap_fork(getattr(os, name), patience=patience))
 
 
 def _boot():

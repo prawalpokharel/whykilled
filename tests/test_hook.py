@@ -519,6 +519,31 @@ print("done")
     assert (done.returncode, done.stdout, done.stderr) == (0, "done\n", "")
 
 
+@pytest.mark.skipif(not hasattr(os, "unshare"), reason="Python 3.12 and later on Linux have it")
+def test_unshare_waits_longer_than_a_fork_for_the_thread_to_be_gone(tmp_path):
+    # Where a Python process took ten seconds to start, the kernel still counted the thread
+    # after one second, and unshare(CLONE_NEWUSER) failed. A fork only warns then.
+    source = """
+import os, time
+
+def took(call, seconds):
+    began = time.monotonic()
+    os.path.exists = lambda path: time.monotonic() - began < seconds  # the thread is there
+    call()
+    return round(time.monotonic() - began, 1)
+
+def fork():
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0)
+    os.waitpid(pid, 0)
+
+print(took(lambda: os.unshare(0), 1.6) >= 1.6, took(fork, 600) < 60)
+"""
+    done, _ = run_script(tmp_path, source, flags=("-W", "ignore"), timeout=120)
+    assert (done.returncode, done.stdout, done.stderr) == (0, "True True\n", "")
+
+
 FORKS_ALL_THE_TIME = """
 import os, signal, sys, time
 
