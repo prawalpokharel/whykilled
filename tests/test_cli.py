@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pty
@@ -119,7 +120,7 @@ def stack_functions(report: dict) -> list[str]:
 # ------------------------------------------------------------------- the three kill cases
 
 
-def test_external_sigkill_is_diagnosed(base, tmp_path):
+def test_sigkill_is_diagnosed(base, tmp_path):
     proc = start_cli("run", "--", PY, script(tmp_path, SPIN), base=base)
     child = int(read_line(proc, "pid "))
     wait_for(lambda: sampled(base, child, "crunch"))
@@ -128,7 +129,7 @@ def test_external_sigkill_is_diagnosed(base, tmp_path):
     assert proc.returncode == 137
     report = why_json(base)
     external_kill(report)
-    assert "Likely cause: SIGKILL sent from outside" in err
+    assert "Likely cause: SIGKILL sent by a process" in err
     assert "was killed by SIGKILL" in report["headline"] and "(exit status 137)" in err
     assert "no signal reached whykilled before the kill" in report["evidence"]
     assert any("who sent the SIGKILL" in item for item in report["not_observable"])
@@ -239,10 +240,38 @@ def test_unhandled_sigterm_is_forwarded_and_reported(base, tmp_path):
     proc.send_signal(signal.SIGTERM)
     _out, err = proc.communicate(timeout=60)
     assert proc.returncode == 128 + signal.SIGTERM
-    assert "Cause: terminated by SIGTERM, a stop request it did not handle" in err
+    assert "Cause: ended by SIGTERM, a request to stop" in err
     report = why_json(base)
     assert report["cause"] == "sigterm"
     assert any("forwarded it to the command" in item for item in report["evidence"])
+
+
+LEAVES_WHEN_ASKED = """
+import os, signal, sys, time
+
+def leave(signum, frame):
+    print("state saved", flush=True)
+    sys.exit(int(sys.argv[1]))
+
+signal.signal(signal.SIGTERM, leave)
+print("pid", os.getpid(), flush=True)
+while True:
+    time.sleep(0.02)
+"""
+
+
+@pytest.mark.parametrize("code", [0, 3, 143])
+def test_a_job_that_saves_its_state_and_leaves_when_asked_was_stopped(base, tmp_path, code):
+    proc = start_cli("run", "--", PY, script(tmp_path, LEAVES_WHEN_ASKED), str(code), base=base)
+    read_line(proc, "pid ")
+    proc.send_signal(signal.SIGTERM)
+    out, err = proc.communicate(timeout=60)
+    assert (proc.returncode, out) == (code, "state saved\n")
+    assert f"exited with code {code} after " in err and " after SIGTERM asked it to stop." in err
+    assert len(err.strip().splitlines()) == 1
+    report = why_json(base)
+    assert report["cause"] == "stopped" and report["confidence"] == "high"
+    assert report["title"] == "stopped on request (SIGTERM)"
 
 
 def test_sigint_without_a_terminal_is_forwarded(base, tmp_path):
@@ -531,14 +560,53 @@ def test_output_through_a_pseudo_terminal_survives_a_slow_supervisor(base):
 
 
 def test_the_job_environment_carries_the_hook_and_keeps_pythonpath(base, tmp_path):
-    code = "import os; print(os.environ['PYTHONPATH']); print(os.environ['WHYKILLED_RUN_DIR'])"
+    code = (
+        "import hashlib, os; path = os.environ['PYTHONPATH']; print(path); "
+        "print(os.environ['WHYKILLED_RUN_DIR']); "
+        "hook = path.split(os.pathsep)[0] + '/sitecustomize.py'; "
+        "print(hashlib.sha256(open(hook, 'rb').read()).hexdigest())"
+    )
     done = run_cli("run", "--", PY, "-c", code, base=base, env={"PYTHONPATH": str(tmp_path)})
-    path, run_dir = done.stdout.splitlines()
+    path, run_dir, digest = done.stdout.splitlines()
     # The hook is a copy inside the record, so nothing is written next to the installed one.
     assert path == os.pathsep.join([os.path.join(run_dir, "whykilled-hook"), str(tmp_path)])
     assert Path(run_dir) == list_runs(base)[-1]
-    copy = Path(run_dir) / "whykilled-hook" / "sitecustomize.py"
-    assert copy.read_bytes() == (Path(HOOK_DIR) / "sitecustomize.py").read_bytes()
+    installed = (Path(HOOK_DIR) / "sitecustomize.py").read_bytes()
+    assert digest == hashlib.sha256(installed).hexdigest()
+
+
+STARTS_A_SERVICE = """
+import subprocess, sys
+# Like a script that starts a server in the background and ends. The server starts a Python
+# process now and then.
+service = "read line; " + '"$0" "$1" < /dev/null;' * 3
+subprocess.Popen(["sh", "-c", service, sys.executable, sys.argv[1]])
+"""
+
+SAYS_WHETHER_IT_IS_SAMPLED = """
+import sys, time
+time.sleep(0.5)  # time for five samples
+print("sampled", hasattr(sys.modules.get("sitecustomize"), "_STATE"), flush=True)
+"""
+
+
+def test_processes_that_start_after_the_end_leave_nothing_in_the_record(base, tmp_path):
+    later = script(tmp_path, SAYS_WHETHER_IT_IS_SAMPLED, "later.py")
+    proc = subprocess.Popen(
+        cli("run", "--", PY, script(tmp_path, STARTS_A_SERVICE), later),
+        env=dict(os.environ, WHYKILLED_DIR=str(base)),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.wait(timeout=60) == 0
+    run = list_runs(base)[-1]
+    before = sorted(path.name for path in run.iterdir())
+    assert "whykilled-hook" not in before
+    out, err = proc.communicate("go on\n", timeout=60)  # whykilled has ended, the service not
+    assert out.splitlines() == ["sampled False"] * 3, err  # and its output still arrives
+    assert sorted(path.name for path in run.iterdir()) == before
 
 
 WORKER = """

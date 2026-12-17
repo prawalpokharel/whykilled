@@ -365,22 +365,29 @@ def test_what_a_signal_handler_raises_during_a_fork_reaches_the_program(tmp_path
 
 
 FORKS_UNTIL_INTERRUPTED = """
-import os
+import os, subprocess, sys
+
+def os_fork():
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0)
+    os.waitpid(pid, 0)
+
+def subprocess_with_preexec_fn():
+    subprocess.run(["/bin/sh", "-c", ":"], preexec_fn=lambda: None)
 
 print("ready", flush=True)
 try:
     while True:
-        pid = os.fork()
-        if pid == 0:
-            os._exit(0)
-        os.waitpid(pid, 0)
+        globals()[sys.argv[1]]()
 except KeyboardInterrupt:
     print("interrupted", flush=True)
     os._exit(0)
 """
 
 
-def test_an_interrupt_is_never_lost_beside_forks(tmp_path):
+@pytest.mark.parametrize("step", ["os_fork", "subprocess_with_preexec_fn"])
+def test_an_interrupt_is_never_lost_beside_forks(tmp_path, step):
     # At-fork hooks stopped the sampler once. The interpreter drops what is raised in one,
     # and a process that forks all the time lost every second Ctrl-C.
     script = tmp_path / "job.py"
@@ -388,7 +395,7 @@ def test_an_interrupt_is_never_lost_beside_forks(tmp_path):
     (tmp_path / "run").mkdir()
     for attempt in range(15):
         process = subprocess.Popen(
-            [sys.executable, "-W", "ignore", str(script)],
+            [sys.executable, "-W", "ignore", str(script), step],
             env=hook_env(tmp_path / "run", WHYKILLED_STACK_INTERVAL="0.1"),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -460,7 +467,8 @@ def test_two_threads_that_fork_at_the_same_time(tmp_path):
     )
     assert done.returncode == 0 and done.stderr == "", done.stderr  # no thread was waited for
     parent = min(load_record(run_dir).py.values(), key=lambda rec: rec.started)
-    assert "alone_again" in funcs(parent.last)
+    assert any("alone_again" in funcs(sample) for sample in parent.samples)
+    assert parent.exit_t - parent.samples[-1].t < 0.5  # it was sampled up to the end
 
 
 def test_a_fork_with_no_python_function_below_it(tmp_path):
@@ -491,6 +499,21 @@ while time.monotonic() < end:
     assert done.stderr.count("is multi-threaded") <= stray, done.stderr
     parent = min(load_record(run_dir).py.values(), key=lambda rec: rec.started)
     assert parent.exit_t - parent.samples[-1].t < 0.2
+
+
+@pytest.mark.skipif(not hasattr(os, "unshare"), reason="Python 3.12 and later on Linux have it")
+def test_a_process_with_one_thread_may_still_unshare_its_user_namespace(tmp_path):
+    source = """
+import os
+
+os.unshare(os.CLONE_NEWUSER)
+print("done")
+"""
+    plain = subprocess.run([sys.executable, "-c", source], capture_output=True, text=True)
+    if plain.returncode != 0:
+        pytest.skip("this system does not allow it: " + plain.stderr.splitlines()[-1])
+    done, _ = run_script(tmp_path, source)
+    assert (done.returncode, done.stdout, done.stderr) == (0, "done\n", "")
 
 
 FORKS_ALL_THE_TIME = """
@@ -644,6 +667,111 @@ def test_interval_zero_turns_sampling_off(tmp_path):
     done, run_dir = run_script(tmp_path, source, WHYKILLED_STACK_INTERVAL="0")
     assert done.stdout.strip() == "['MainThread']"
     assert not list(run_dir.glob("py-*"))
+
+
+OUTLIVES_THE_RUN = """
+import os, shutil, sys, time
+import _whykilled_hook as hook
+
+def spin(seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        sum(range(1000))
+
+hook.RUN_CHECK = 0.1
+hook._STATE["sampler"].forking[0] = True  # start the thread anew, so that it knows that
+hook._STATE["sampler"].pause()
+hook._STATE["sampler"].forking.clear()
+hook._STATE["sampler"].resume()
+spin(0.5)
+shutil.rmtree(hook._STATE["home"])  # as whykilled does when the command has ended
+before = time.time()
+spin(1.0)
+pid = os.fork()
+if pid == 0:
+    spin(0.3)
+    os._exit(0)
+os.waitpid(pid, 0)
+print(before, hook._STATE["sampler"].finished)
+"""
+
+
+def test_a_process_that_outlives_the_run_stops_writing_to_its_record(tmp_path):
+    home = tmp_path / "whykilled-hook"
+    home.mkdir()
+    (home / "sitecustomize.py").write_bytes(Path(HOOK_DIR, "sitecustomize.py").read_bytes())
+    done, run_dir = run_script(
+        tmp_path,
+        OUTLIVES_THE_RUN,
+        flags=("-W", "ignore"),
+        PYTHONPATH=str(home),
+        WHYKILLED_FAULTHANDLER="1",
+    )
+    assert done.returncode == 0 and done.stderr == "", done.stderr
+    ended, finished = done.stdout.split()
+    records = load_record(run_dir).py
+    assert finished == "True" and len(records) == 1  # nothing from the forked process
+    samples = next(iter(records.values())).samples
+    assert samples and samples[-1].t < float(ended) + 0.7
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="only root can become another user")
+def test_a_process_that_gives_up_its_rights_is_sampled_on(tmp_path):
+    source = """
+import os, time
+import _whykilled_hook as hook
+
+def served(seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        sum(range(1000))
+
+hook.RUN_CHECK = 0.1
+os.setuid(65534)
+pid = os.fork()  # the thread starts anew, and knows the shorter time
+if pid == 0:
+    os._exit(0)
+os.waitpid(pid, 0)
+served(1.0)
+"""
+    home = tmp_path / "closed" / "whykilled-hook"
+    home.mkdir(parents=True)
+    (home / "sitecustomize.py").write_bytes(Path(HOOK_DIR, "sitecustomize.py").read_bytes())
+    home.parent.chmod(0o700)
+    done, run_dir = run_script(tmp_path, source, flags=("-W", "ignore"), PYTHONPATH=str(home))
+    assert done.returncode == 0, done.stderr
+    parent = min(load_record(run_dir).py.values(), key=lambda rec: rec.started)
+    assert parent.exit_t - parent.samples[-1].t < 0.5 and "served" in funcs(parent.last)
+
+
+def test_a_program_that_restarts_itself_leaves_the_stacks_of_the_last_start(tmp_path):
+    # The ring of the old program is longer, and so has the higher numbers.
+    source = """
+import os, sys, time
+
+def work(n):
+    return sum(i * i for i in range(n))
+
+def before_the_restart():
+    second = os.path.join(os.environ["WHYKILLED_RUN_DIR"], "py-%d.1" % os.getpid())
+    while not os.path.exists(second):
+        work(1000)
+        work(2000)
+
+def after_the_restart():
+    time.sleep(0.5)
+
+if len(sys.argv) == 1:
+    before_the_restart()
+    os.execv(sys.executable, [sys.executable, __file__, "again"])
+after_the_restart()
+"""
+    done, run_dir = run_script(tmp_path, source, WHYKILLED_STACK_BYTES="4096")
+    assert done.returncode == 0, done.stderr
+    (record,) = load_record(run_dir).py.values()
+    assert record.argv[-1] == "again"
+    assert {"after_the_restart"} <= {name for s in record.samples for name in funcs(s)}
+    assert not any("before_the_restart" in funcs(sample) for sample in record.samples)
 
 
 def test_a_descriptor_closed_by_the_program_is_never_written_to(tmp_path):
@@ -851,7 +979,12 @@ print("unchanged")
 
 def test_the_hook_imports_only_what_is_built_into_the_interpreter(tmp_path):
     # Every Python process of the job pays for these imports. json alone costs milliseconds.
-    source = "import sys\nprint(*sys.modules)\nprint(*sys.builtin_module_names)\n"
+    source = """
+import sys
+later = sys.modules.get("_posixsubprocess")  # only a stand-in until something uses it
+print(*[n for n in sys.modules if n != "_posixsubprocess" or hasattr(later, "__file__")])
+print(*sys.builtin_module_names)
+"""
     with_hook, run_dir = run_script(tmp_path, source, WHYKILLED_FAULTHANDLER="1")
     assert list(run_dir.glob("py-*"))
     loaded, builtin = (set(line.split()) for line in with_hook.stdout.splitlines())
@@ -859,6 +992,27 @@ def test_the_hook_imports_only_what_is_built_into_the_interpreter(tmp_path):
     extra = loaded - set(without.stdout.split()) - builtin
     # Both are the hook itself, and some Pythons, such as Homebrew's, have a sitecustomize.
     assert extra - {"sitecustomize"} == {"_whykilled_hook"}
+
+
+def test_subprocess_gets_the_real_module_in_place_of_the_stand_in(tmp_path):
+    source = """
+import inspect, sys
+
+inspect.getmodule(inspect.currentframe())  # looks at the attributes of every module
+for name, module in list(sys.modules.items()):
+    getattr(module, "no_such_name", None)
+import _posixsubprocess, subprocess
+
+assert sys.modules["_posixsubprocess"] is _posixsubprocess and _posixsubprocess.__spec__
+try:
+    _posixsubprocess.no_such_name
+except AttributeError as exc:
+    print(exc)
+print(subprocess.run([sys.executable, "-S", "-c", "print(1)"], capture_output=True).stdout)
+"""
+    done, _ = run_script(tmp_path, source)
+    assert done.returncode == 0 and done.stderr == "", done.stderr
+    assert done.stdout == "module '_posixsubprocess' has no attribute 'no_such_name'\nb'1\\n'\n"
 
 
 def test_names_are_written_the_way_json_reads_them(tmp_path):

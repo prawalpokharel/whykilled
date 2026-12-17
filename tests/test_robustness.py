@@ -304,15 +304,17 @@ sys.exit(int(sys.argv[2]))
 """
 
 
-@pytest.mark.parametrize("code", [0, 7])
-def test_output_over_the_file_size_limit_does_not_end_the_job(base, tmp_path, code):
-    # The same error as a full disk gives (ENOSPC), with a limit that a test can set.
+@pytest.mark.parametrize(("code", "quiet"), [(0, False), (7, False), (0, True), (7, True)])
+def test_output_over_the_file_size_limit_does_not_end_the_job(base, tmp_path, code, quiet):
+    # The same error as a full disk gives (ENOSPC), with a limit that a test can set. Without
+    # whykilled the command would have got it, and Python exits with 120 for that. So a
+    # script that goes on when its command succeeded must not be told that all is well.
     limit = 100 * 1024
     job, result, log = tmp_path / "job.py", tmp_path / "result", tmp_path / "log"
     job.write_text(WRITES_A_RESULT)
     with open(log, "wb") as out:
         done = subprocess.run(
-            cli("run", "--", PY, str(job), str(result), str(code)),
+            cli("run", *(["-q"] if quiet else []), "--", PY, str(job), str(result), str(code)),
             env=dict(os.environ, WHYKILLED_DIR=str(base)),
             stdin=subprocess.DEVNULL,
             stdout=out,
@@ -321,12 +323,15 @@ def test_output_over_the_file_size_limit_does_not_end_the_job(base, tmp_path, co
             timeout=60,
             preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit)),
         )
-    assert done.returncode == code
+    assert done.returncode == (code or 125)
     assert result.read_text() == "result"
     assert log.stat().st_size == limit
     lost = 20000 * 12 - limit
     line = f"{lost / 1024:.1f} KiB of the command's stdout could not be written: File too large"
     assert done.stderr.count(line) == 1, done.stderr
+    told = "whykilled: the command exited with code 0; whykilled exits with 125 because of the lost"
+    assert (told in done.stderr) == (code == 0)
+    assert ("Nothing killed it" in done.stderr) == (code == 7 and not quiet)
     assert line in why_json(base)["evidence"]
     assert line in " ".join(run_cli("why", base=base).stdout.split())
 
@@ -648,17 +653,28 @@ def test_the_report_at_the_end_shows_the_last_lines_of_output(base):
 # ------------------------------------------------------------------------- hook copy
 
 
+SHOWS_THE_HOOK = """
+import os, sitecustomize
+folder = os.path.dirname(sitecustomize.__file__)
+print("hook", folder)
+print("bytecode", *os.listdir(os.path.join(folder, "__pycache__")))
+"""
+
+
 def test_bytecode_of_the_hook_goes_into_the_record_and_not_the_install(base):
     before = {p.name: p.stat().st_mtime_ns for p in Path(HOOK_DIR).glob("__pycache__/*")}
     # The job may write bytecode, whykilled itself may not (-B): from a checkout, it would
     # write its own next to the sources.
     env = dict(os.environ, WHYKILLED_DIR=str(base), PYTHONDONTWRITEBYTECODE="")
     env.pop("PYTHONPATH", None)
-    command = [sys.executable, "-B", "-m", "whykilled", "run", "--", PY, "-c", "print('hi')"]
+    command = [sys.executable, "-B", "-m", "whykilled", "run", "--", PY, "-c", SHOWS_THE_HOOK]
     done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
     assert done.returncode == 0
+    shown = dict(line.split(" ", 1) for line in done.stdout.splitlines())
     copy = list_runs(base)[-1] / "whykilled-hook"
-    assert list(copy.glob("__pycache__/sitecustomize.*.pyc"))  # the job wrote it here
+    assert shown["hook"] == str(copy)
+    assert f"sitecustomize.{sys.implementation.cache_tag}.pyc" in shown["bytecode"].split()
+    assert not copy.exists()  # nothing loads it any more once the run is over
     after = {p.name: p.stat().st_mtime_ns for p in Path(HOOK_DIR).glob("__pycache__/*")}
     assert after == before
 

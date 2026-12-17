@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -54,7 +55,9 @@ def _parser() -> argparse.ArgumentParser:
         "run",
         help="run a command and record what explains its end",
         description="Run a command under the supervisor. The exit code is the command's own, "
-        "or 128 plus the signal number when a signal ended it.",
+        "or 128 plus the signal number when a signal ended it. It is 125 when the command "
+        "exited with 0 but a part of its output could not be written. Pagers and full-screen "
+        "programs need --no-capture.",
     )
     run.add_argument("--dir", help="where records are kept (default: $WHYKILLED_DIR)")
     run.add_argument(
@@ -96,7 +99,12 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--keep", type=int, default=20, metavar="N", help="recorded runs to keep (default: 20)"
     )
-    run.add_argument("-q", "--quiet", action="store_true", help="print no report at the end")
+    run.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="print no report at the end, only a line when output was lost",
+    )
     run.add_argument("cmd", nargs=argparse.REMAINDER, metavar="-- command [args...]")
 
     why = sub.add_parser("why", help="explain how a recorded run ended (default: the most recent)")
@@ -115,7 +123,7 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _run(args: argparse.Namespace) -> int:
+def _run(args: argparse.Namespace, title: list[str]) -> int:
     from .supervisor import Options, Supervisor
 
     command = list(args.cmd)
@@ -154,6 +162,7 @@ def _run(args: argparse.Namespace) -> int:
         cgroup_dir=args.cgroup_dir,
         quiet=args.quiet,
         keep=args.keep,
+        title=title,
     )
     return Supervisor(options).run()
 
@@ -291,22 +300,31 @@ def _list(args: argparse.Namespace) -> int:
     return _answer("".join(lines))
 
 
+def _look(args: argparse.Namespace) -> int:
+    try:
+        return _why(args) if args.action == "why" else _list(args)
+    except OSError as exc:  # a relative --dir in a directory that was deleted, for one
+        print(f"whykilled: cannot look for records: {exc.strerror}", file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     if os.name != "posix":
         print("whykilled runs on Linux and macOS only.", file=sys.stderr)
         return 2
-    if args.action == "run":
-        return _run(args)
     try:
-        if args.action == "why":
-            return _why(args)
-        if args.action == "list":
-            return _list(args)
-    except OSError as exc:  # a relative --dir in a directory that was deleted, for one
-        print(f"whykilled: cannot look for records: {exc.strerror}", file=sys.stderr)
-        return 1
+        if args.action == "run":
+            own = sys.argv[1 : len(sys.argv) - len(args.cmd)]
+            return _run(args, ["whykilled", *own] if argv is None else [])
+        if args.action in ("why", "list"):
+            return _look(args)
+    except KeyboardInterrupt:
+        # Ctrl-C while no job was running. End by it, as other programs do.
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGINT)
+        return 128 + signal.SIGINT
     parser.print_help()
     return 2
 

@@ -14,60 +14,31 @@ signal sent to a witness stays pending there until whykilled asks for it. One wi
 in whykilled's own process group. When the command has a process group of its own, a second
 one is alone in a third group, where only a sender that goes from process to process
 reaches it.
+
+A witness has a title of its own. `pkill -f whykilled` then reaches whykilled and no
+witness, as it should: it is not a signal to whykilled's process group.
+
+On macOS the witnesses have a second task. When whykilled is killed, they kill the command,
+which the kernel does on Linux.
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
 import signal
 import socket
-import sys
 import time
 from collections.abc import Iterable
 
-from .process import end_process
+from .probes import process_start
+from .process import end_process, retitle
 
 ANSWER = 2.0  # seconds to wait for an answer: the witness may have been swapped out
-PR_SET_NAME = 15
+GUARD = 0  # asks a witness to guard the pid that follows; any other number is a signal
 
 
-def _rename(title: bytes) -> bool:
-    """Show `title` as the command line of this process. False if that did not work.
-
-    `pkill -f whykilled` then reaches whykilled and no witness, as it should: it is not a
-    signal to whykilled's process group. `ps` shows what the process is for.
-    """
-    try:
-        import ctypes
-
-        libc = ctypes.CDLL(None)
-        if sys.platform == "darwin":
-            libc._NSGetArgc.restype = ctypes.POINTER(ctypes.c_int)
-            libc._NSGetArgv.restype = ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))
-            words = libc._NSGetArgv().contents[: libc._NSGetArgc().contents.value]
-            start = end = words[0]
-            for word in words:
-                if word != end:
-                    return False  # the arguments are not one block of memory
-                end += len(ctypes.string_at(word)) + 1
-        else:
-            with open("/proc/self/stat", "rb") as fh:
-                fields = fh.read().rpartition(b")")[2].split()
-            start, end = int(fields[45]), int(fields[46])  # arg_start, arg_end
-        size = end - start
-        if start <= 0 or size <= 1:
-            return False
-        ctypes.memmove(start, title[: size - 1].ljust(size, b"\0"), size)
-        if sys.platform == "darwin":
-            return True
-        libc.prctl(PR_SET_NAME, b"signal-witness", 0, 0, 0)
-        with open("/proc/self/cmdline", "rb") as fh:
-            return fh.read().startswith(title[: size - 1])
-    except Exception:  # whatever this system does not have: whykilled then knows less
-        return False
-
-
-def _stand_by(sock: socket.socket, signals: Iterable[int], apart: bool, title: bytes) -> None:
+def _stand_by(sock: socket.socket, signals: Iterable[int], apart: bool, title: str) -> None:
     """The life of a witness: answer, for a signal number, whether that signal has come."""
     if apart:
         os.setpgid(0, 0)
@@ -76,11 +47,19 @@ def _stand_by(sock: socket.socket, signals: Iterable[int], apart: bool, title: b
     null = os.open(os.devnull, os.O_RDWR)
     for fd in (0, 1, 2):
         os.dup2(null, fd)
-    sock.sendall(bytes([_rename(title)]))
+    sock.sendall(bytes([retitle([title], name="signal-witness")]))
+    guarded: tuple[int, float] | None = None
     while True:
         asked = sock.recv(1)
-        if not asked:
-            return  # whykilled has gone
+        if not asked:  # whykilled has gone
+            if guarded is not None and process_start(guarded[0]) == guarded[1]:
+                os.kill(guarded[0], signal.SIGKILL)
+            return
+        if asked[0] == GUARD:
+            pid = int.from_bytes(sock.recv(4), "big")
+            started = process_start(pid)  # another process can get the pid later
+            guarded = (pid, started) if started is not None else None
+            continue
         came = asked[0] in signal.sigpending()
         if came:
             signal.sigwait({asked[0]})  # takes it, so that the next one can be told from it
@@ -93,7 +72,7 @@ class Witness:
         self.pid: int | None = None
         self.renamed: bool | None = None  # it says so before its first answer
         self.sock, theirs = socket.socketpair()
-        title = f"(signal witness of {os.getpid()})".encode()
+        title = f"(signal witness of {os.getpid()})"
         mask = signal.pthread_sigmask(signal.SIG_BLOCK, signal.valid_signals())
         try:
             pid = os.fork()
@@ -131,11 +110,16 @@ class Witness:
             self.close()
             return None
 
+    def guard(self, pid: int) -> None:
+        """Have this process killed with SIGKILL if whykilled ends without close()."""
+        with contextlib.suppress(OSError):
+            self.sock.sendall(bytes([GUARD]) + pid.to_bytes(4, "big"))
+
     def close(self) -> None:
-        self.sock.close()
-        if self.pid is not None:
+        if self.pid is not None:  # before its socket, or it would take that for our end
             end_process(self.pid, signal.SIGKILL)
             self.pid = None
+        self.sock.close()
 
 
 class Witnesses:
@@ -166,6 +150,12 @@ class Witnesses:
     def renamed(self) -> bool:
         """Can a signal sent to everything called whykilled not have reached a witness?"""
         return all(w.renamed for w in (self.near, self.far) if w is not None)
+
+    def guard(self, pid: int) -> None:
+        """Both do it: a SIGKILL to whykilled's process group takes the near one along."""
+        for witness in (self.near, self.far):
+            if witness is not None:
+                witness.guard(pid)
 
     def collected(self, pid: int) -> None:
         """The caller has collected this child process, which may have been a witness."""

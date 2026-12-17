@@ -193,7 +193,7 @@ def test_kernel_log_line_about_another_process_is_ignored():
     b.kmsg(10.25, "Out of memory: Killed process 31337 (chrome) total-vm:9kB")
     b.exit(10.3, signal=9).final(cg=cg(30 * MIB), host=ROOMY)
     d = classify(b.build())
-    assert d.cause == "external-sigkill"
+    assert d.cause == "sigkill"
     assert "31337" not in text_of(d)
 
 
@@ -249,6 +249,108 @@ def test_exit_0_mentions_an_oom_kill_that_happened_on_the_way():
     d = classify(b.build())
     assert d.cause == "ok"
     assert "memory.events oom_kill rose by 2 during the run" in text_of(d)
+
+
+# --------------------------------------------------- whom an OOM kill in the cgroup hit
+
+
+def stack_samples(pid, times, exit_t=None, ppid=None):
+    return PyRecord(
+        pid=pid,
+        ppid=ppid,
+        started=RecordBuilder.START + 0.05,
+        interval=0.1,
+        samples=[
+            StackSample(RecordBuilder.START + t, {1: [Frame("job.py", 1, "f")]}) for t in times
+        ],
+        exit_t=None if exit_t is None else RecordBuilder.START + exit_t,
+    )
+
+
+def killed_after_an_oom_kill(gap, after=None, argv=("python", "train.py"), code=None, took=None):
+    """A process of the cgroup is OOM-killed at 20 s, and the command ends `gap` seconds
+    later. `after` is what the command itself holds then: None is a command that is gone."""
+    b = RecordBuilder(argv=argv).baseline(cg=cg(20 * MIB), host=ROOMY)
+    for i in range(1, int((20.0 + gap) / 0.5) + 1):
+        t = i * 0.5
+        risen = {"oom_kill": 1, "oom": 1, "hits": 3} if t >= 20.0 else {}
+        more = {"child": 60 * MIB} if t < 20.0 else {"child": after} if after is not None else {}
+        if took and t == 20.0:
+            more["took"] = took
+        b.sample(t, mem=200 * MIB, cg=cg(210 * MIB, **risen), host=ROOMY, **more)
+    b.exit(20.0 + gap, signal=9 if code is None else None, code=code)
+    return b.final(cg=cg(30 * MIB, oom_kill=1, oom=1, hits=3), host=ROOMY)
+
+
+@pytest.mark.parametrize("gap", [0.6, 4.0, 20.0])
+def test_a_command_whose_stack_was_sampled_after_the_oom_kill_was_not_its_victim(gap):
+    b = killed_after_an_oom_kill(gap, after=None)
+    b.py[b.child_pid] = stack_samples(b.child_pid, [1.0, 19.9, 20.0 + gap - 0.1])
+    d = classify(b.build())
+    assert d.cause == "sigkill" and d.confidence == "medium"
+    assert "The record shows no sign of memory running out" in d.summary
+    assert (
+        f"The OOM killer had killed another process of the cgroup {fmt_secs(gap)} before, and "
+        "the job ran on" in d.summary
+    )
+    later = fmt_secs(gap - 0.1)
+    assert f"The command went on: its stack was sampled {later} later" in text_of(d)
+    # A stack from before the kill shows nothing, and then the OOM killer is the likely one.
+    b.py[b.child_pid] = stack_samples(b.child_pid, [1.0, 19.9])
+    assert classify(b.build()).cause == "oom-cgroup"
+
+
+def test_a_command_that_still_held_its_memory_after_the_oom_kill_was_not_its_victim():
+    d = classify(killed_after_an_oom_kill(4.0, after=45 * MIB).build())
+    assert d.cause == "sigkill" and d.confidence == "medium"
+    assert "The command went on: it held 45.0 MiB of memory 4.00 s later" in text_of(d)
+    # Half a second is not enough for that: a process that is killed takes a moment to go.
+    assert classify(killed_after_an_oom_kill(0.6, after=60 * MIB).build()).cause == "oom-cgroup"
+
+
+@pytest.mark.parametrize("after", [None, 0])
+def test_a_victim_that_takes_long_to_be_gone(after):
+    # As with a driver that gives a GPU back: the memory is gone, the process is not yet.
+    d = classify(killed_after_an_oom_kill(14.0, after=after).build())
+    assert d.cause == "oom-cgroup" and d.confidence == "high"
+    assert "the rise showed 14.0 s before the end" in text_of(d)
+
+
+def test_without_any_sign_of_the_command_the_time_decides_whom_the_oom_kill_hit():
+    for gap, cause in ((1.5, "oom-cgroup"), (4.0, "sigkill")):
+        b = killed_after_an_oom_kill(gap)
+        for sample in b.samples:
+            sample.pop("child", None)
+        assert classify(b.build()).cause == cause
+
+
+def test_a_stack_from_while_a_slow_sample_was_taken_does_not_show_a_survivor():
+    b = killed_after_an_oom_kill(1.0, took=0.5)
+    b.py[b.child_pid] = stack_samples(b.child_pid, [1.0, 20.4])
+    assert classify(b.build()).cause == "oom-cgroup"
+
+
+def test_a_launcher_reports_137_and_the_stacks_show_who_was_killed():
+    def launched(gap, **last):
+        b = killed_after_an_oom_kill(gap, after=2 * MIB, argv=("sh", "run.sh"), code=137)
+        for name, (pid, ppid, t) in last.items():
+            b.py[pid] = stack_samples(pid, [1.0, t], ppid=ppid)
+            b.py[pid].argv = ["python", f"{name}.py"]
+        return classify(b.build())
+
+    train, server, worker = (200, 100, 19.9), (300, 100, 23.0), (201, 200, 19.9)
+    killed_at_once = launched(0.2, train=train)
+    assert killed_at_once.cause == "oom-cgroup" and killed_at_once.confidence == "high"
+    assert launched(3.0, train=train).confidence == "high"  # the script cleaned up first
+    late = launched(9.0, train=train)
+    assert late.cause == "oom-cgroup" and late.confidence == "medium"
+    # A service that the script had started beside it goes on.
+    assert launched(3.0, train=train, server=server).cause == "oom-cgroup"
+    # A worker of the program was the victim, and the program went on.
+    d = launched(3.0, train=(200, 100, 22.9), worker=worker)
+    assert d.cause == "sigkill" and d.confidence == "medium"
+    assert "killed another process of the cgroup 3.00 s before, and the job ran on" in d.summary
+    assert launched(3.0, train=(200, 100, 22.9)).cause == "sigkill"  # a worker of another kind
 
 
 # --------------------------------------------- an error exit, and what it is blamed on
@@ -424,12 +526,12 @@ def test_the_kernels_own_sigkill_at_the_hard_cpu_limit():
 
 
 def test_a_kill_below_the_cpu_limit_is_not_blamed_on_it():
-    assert spent(cpu=900.0, cpu_all=900.0).cause == "external-sigkill"
+    assert spent(cpu=900.0, cpu_all=900.0).cause == "sigkill"
     # The children of the command used the time, and each of them has the limit for itself.
-    assert spent(cpu=3.0, cpu_all=5400.0).cause == "external-sigkill"
-    assert spent(cpu_limit=None, cpu=5400.0, cpu_all=5400.0).cause == "external-sigkill"
+    assert spent(cpu=3.0, cpu_all=5400.0).cause == "sigkill"
+    assert spent(cpu_limit=None, cpu=5400.0, cpu_all=5400.0).cause == "sigkill"
     for limit, below in ((1, 0.8), (10, 9.5), (1800, 1750.0), (86400, 84000.0)):
-        assert spent(cpu_limit=limit, cpu=below, cpu_all=below).cause == "external-sigkill"
+        assert spent(cpu_limit=limit, cpu=below, cpu_all=below).cause == "sigkill"
         assert spent(cpu_limit=limit, cpu=limit, cpu_all=limit).cause == "cpu-limit"
 
 
@@ -439,7 +541,7 @@ def test_a_child_that_may_have_reached_the_cpu_limit():
     assert "exit code 137 is 128 + 9" in text_of(d)
     assert "the command and the processes it waited for had used 30 min 0 s" in text_of(d)
     assert spent(wrapped=True, cpu=0.01, cpu_all=9000.0).confidence == "low"
-    assert spent(wrapped=True, cpu=0.01, cpu_all=100.0).cause == "external-sigkill"
+    assert spent(wrapped=True, cpu=0.01, cpu_all=100.0).cause == "sigkill"
 
 
 # ---------------------------------------------------------------------- stop, then kill
@@ -541,15 +643,15 @@ def test_an_oom_kill_during_the_grace_period_is_the_cause():
     assert "whykilled received SIGTERM" in text_of(d)
 
 
-# ----------------------------------------------------------------- SIGKILL from outside
+# --------------------------------------------------------------- SIGKILL by a process
 
 
-def test_external_sigkill_on_linux_with_counters():
+def test_sigkill_on_linux_with_counters():
     b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
     steady(b).exit(10.2, signal=9).final(cg=cg(30 * MIB), host=ROOMY)
     d = classify(b.build())
-    assert d.cause == "external-sigkill" and d.confidence == "high"
-    assert "Another process sent SIGKILL to the command" in d.summary
+    assert d.cause == "sigkill" and d.confidence == "high"
+    assert "A process sent SIGKILL to the command" in d.summary
     assert "memory.events oom_kill stayed at 0 from the start to after the end" in text_of(d)
     assert "/proc/vmstat oom_kill stayed at 0" in text_of(d)
     assert "memory.max is 256.0 MiB; memory.current was 80.0 MiB (31%)" in text_of(d)
@@ -557,14 +659,14 @@ def test_external_sigkill_on_linux_with_counters():
     assert any(KILL_UNSEEN in item for item in d.unseen)
 
 
-def test_external_sigkill_ignores_samples_of_the_dying_process():
+def test_sigkill_ignores_samples_of_the_dying_process():
     b = RecordBuilder().baseline(cg=cg(20 * MIB, None), host=ROOMY)
     steady(b, until=9.5, usage=4 * GIB, limit=None)
     b.sample(10.0, mem=900 * MIB, cg=cg(1 * GIB, None), host=ROOMY)  # half torn down
     b.sample(10.1, mem=0, cg=cg(200 * MIB, None), host=ROOMY)
     b.exit(10.2, signal=9).final(cg=cg(30 * MIB, None), host=ROOMY)
     d = classify(b.build())
-    assert d.cause == "external-sigkill"
+    assert d.cause == "sigkill"
     text = text_of(d)
     assert (
         "memory.current was 4.0 GiB 0.70 s before the end, before the dying process gave "
@@ -573,46 +675,46 @@ def test_external_sigkill_ignores_samples_of_the_dying_process():
     assert "process tree RSS was 4.0 GiB 0.70 s before the end, before the dying" in text
 
 
-def test_external_sigkill_long_after_an_earlier_oom_kill_of_a_worker():
+def test_sigkill_long_after_an_earlier_oom_kill_of_a_worker():
     b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
     steady(b, until=5.0)
     for i in range(11, 201):
         b.sample(i * 0.5, mem=70 * MIB, cg=cg(80 * MIB, oom_kill=1, oom=1), host=ROOMY)
     b.exit(100.2, signal=9).final(cg=cg(30 * MIB, oom_kill=1, oom=1), host=ROOMY)
     d = classify(b.build())
-    assert d.cause == "external-sigkill"
+    assert d.cause == "sigkill"
     assert "rose by 1 earlier in the run (1 min 34 s before the end) and not again" in text_of(d)
 
 
-def test_external_sigkill_with_only_the_machine_wide_counter():
+def test_sigkill_with_only_the_machine_wide_counter():
     b = RecordBuilder(cgroup=None).baseline(host=ROOMY)
     steady(b, cgroup=False).exit(10.2, signal=9).final(host=ROOMY)
     d = classify(b.build())
-    assert d.cause == "external-sigkill" and d.confidence == "high"
+    assert d.cause == "sigkill" and d.confidence == "high"
 
 
-def test_external_sigkill_on_macos_is_medium_confidence():
+def test_sigkill_on_macos_is_medium_confidence():
     calm = {"total": 16 * GIB, "pressure": 1, "free_pct": 61}
     b = RecordBuilder(platform="darwin").baseline(host=calm)
     for i in range(1, 11):
         b.sample(i * 0.5, mem=40 * MIB, host=calm)
     b.exit(5.2, signal=9).final(host=calm)
     d = classify(b.build())
-    assert d.cause == "external-sigkill" and d.confidence == "medium"
+    assert d.cause == "sigkill" and d.confidence == "medium"
     assert "macOS memory pressure level was normal" in text_of(d)
     assert any("macOS has none" in item for item in d.unseen)
     assert any("does not read it on macOS" in item for item in d.unseen)
 
 
-def test_external_sigkill_at_the_macos_warning_level_does_not_claim_calm_memory():
+def test_sigkill_at_the_macos_warning_level_does_not_claim_calm_memory():
     warning = {"total": 16 * GIB, "pressure": 2, "free_pct": 34}
     b = RecordBuilder(platform="darwin").baseline(host=warning)
     for i in range(1, 11):
         b.sample(i * 0.5, mem=40 * MIB, host=warning)
     b.exit(5.2, signal=9).final(host=warning)
     d = classify(b.build())
-    assert d.cause == "external-sigkill" and d.confidence == "low"
-    assert d.title == "SIGKILL sent from outside"
+    assert d.cause == "sigkill" and d.confidence == "low"
+    assert d.title == "SIGKILL sent by a process"
     assert "warning level, one below critical" in d.summary
     assert "macOS memory pressure level was warning" in text_of(d)
 
@@ -624,7 +726,7 @@ def test_a_wrapper_that_ended_before_the_first_sample_on_macos():
     b = RecordBuilder(platform="darwin", argv=argv).baseline(host=calm)
     b.exit(0.01, code=137).final(host=calm)
     d = classify(b.build())
-    assert d.cause == "external-sigkill" and d.confidence == "low"
+    assert d.cause == "sigkill" and d.confidence == "low"
     assert "macOS memory pressure level was normal right after the end" in text_of(d)
 
 
@@ -664,8 +766,8 @@ def test_full_swap_alone_is_not_memory_running_out_for_a_job_that_holds_none_of_
     steady(b, usage=15 * MIB, limit=None, host_reading=SWAP_FULL, swap=0)
     b.exit(10.2, signal=9).final(cg=cg(6 * MIB, None, swap=0), host=SWAP_FULL)
     d = classify(b.build())
-    assert d.cause == "external-sigkill" and d.confidence == "medium"
-    assert d.title == "SIGKILL sent from outside"
+    assert d.cause == "sigkill" and d.confidence == "medium"
+    assert d.title == "SIGKILL sent by a process"
     assert "Host swap was nearly full, but this job held almost none of it" in d.summary
     assert (
         "host swap was 92% used, but the job's cgroup held 0 B of it and 18% of RAM was available"
@@ -710,7 +812,7 @@ def test_a_cgroup_full_of_page_cache_is_not_memory_pressure():
     steady(b, usage=255 * MIB, anon=30 * MIB, file=220 * MIB, shmem=0, hits=5000)
     b.exit(10.2, signal=9).final(cg=cg(30 * MIB, hits=5010), host=ROOMY)
     d = classify(b.build())
-    assert d.cause == "external-sigkill" and d.confidence == "high"
+    assert d.cause == "sigkill" and d.confidence == "high"
 
 
 def test_sigkill_with_nothing_to_go_on_is_unknown():
@@ -727,7 +829,7 @@ def test_wrapper_reports_137_with_calm_counters():
     b = RecordBuilder(argv=("sh", "run.sh")).baseline(cg=cg(20 * MIB), host=ROOMY)
     steady(b).exit(10.2, code=137).final(cg=cg(30 * MIB), host=ROOMY)
     d = classify(b.build())
-    assert d.cause == "external-sigkill" and d.confidence == "medium"
+    assert d.cause == "sigkill" and d.confidence == "medium"
     assert "sent SIGKILL to a process of the job" in d.summary
 
 
@@ -900,16 +1002,98 @@ def test_sigterm_sent_straight_to_the_command():
     b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
     steady(b).exit(10.0, signal=15).final(cg=cg(30 * MIB), host=ROOMY)
     d = classify(b.build())
-    assert d.cause == "sigterm"
+    assert d.cause == "sigterm" and d.confidence == "high"
     assert "no SIGTERM reached whykilled" in text_of(d)
+    # A program that cleans up and then lets the signal end it looks the same from outside.
+    assert "It had no handler for that signal, or one that let the signal end it" in d.summary
 
 
-def test_wrapper_reports_143():
-    b = RecordBuilder(argv=("sh", "run.sh")).baseline(cg=cg(20 * MIB), host=ROOMY)
-    steady(b).exit(10.0, code=143).final(cg=cg(30 * MIB), host=ROOMY)
+def exits_with(code, *, signals=(), length=10.0, argv=("sh", "run.sh")):
+    b = RecordBuilder(argv=argv).baseline(cg=cg(20 * MIB), host=ROOMY)
+    steady(b, until=length)
+    for t, name in signals:
+        b.signal(t, name)
+    return b.exit(length, code=code).final(cg=cg(30 * MIB), host=ROOMY)
+
+
+@pytest.mark.parametrize(
+    "code, name, asked, confidence",
+    [
+        (0, "SIGTERM", 9.7, "high"),  # it saved its state and left
+        (143, "SIGTERM", 9.9, "high"),  # the usual code for that
+        (1, "SIGINT", 9.9, "high"),
+        (130, "SIGTERM", 9.9, "high"),  # with the code for another signal
+        (0, "SIGTERM", -40.0, "medium"),
+    ],
+)
+def test_a_command_that_leaves_by_itself_after_a_stop_request_was_stopped(
+    code, name, asked, confidence
+):
+    length = 10.0 if asked > 0 else 100.0
+    asked = asked if asked > 0 else length + asked
+    d = classify(exits_with(code, signals=[(asked, name)], length=length).build())
+    assert d.cause == "stopped" and d.confidence == confidence
+    assert d.title == f"stopped on request ({name})"
+    gap = round(length - asked, 3)
+    assert d.facts["stop_signal"] == name and d.facts["grace"] == gap
+    assert (
+        f"The job was asked to stop with {name}, and the command left with exit code {code} "
+        f"{fmt_secs(gap)} later" in d.summary
+    )
+    assert ("the usual code for an end by SIGTERM" in d.summary) == (code == 143)
+    assert f"whykilled received {name}" in text_of(d)
+    assert any("docker events" in item for item in d.checks)
+
+
+def test_a_stop_request_long_before_an_ordinary_exit_is_only_listed():
+    d = classify(exits_with(0, signals=[(10.0, "SIGINT")], length=200.0).build())
+    assert d.cause == "ok" and "whykilled received SIGINT" in text_of(d)
+    d = classify(exits_with(3, signals=[(10.0, "SIGINT")], length=200.0).build())
+    assert d.cause == "exit-code" and "whykilled received SIGINT" in text_of(d)
+
+
+def test_a_worker_that_the_output_says_was_killed_comes_before_a_stop_request():
+    b = job_with_an_oom_kill(596.0, 600.0, WORKER_LOST, code=1)
+    b.signal(599.0, "SIGTERM")
     d = classify(b.build())
-    assert d.cause == "sigterm"
-    assert "exit code 143 is 128 + 15" in text_of(d)
+    assert d.cause == "oom-cgroup"
+    # Without such a message the stop request explains the exit, and the kill is evidence.
+    b = job_with_an_oom_kill(596.0, 600.0, "shutting down", code=1)
+    b.signal(599.0, "SIGTERM")
+    d = classify(b.build())
+    assert d.cause == "stopped"
+    assert "the OOM killer killed a process of this cgroup then" in text_of(d)
+
+
+def test_an_exit_code_that_stands_for_a_signal_is_not_proof_of_one():
+    d = classify(exits_with(143).build())
+    assert d.cause == "sigterm" and d.confidence == "medium"
+    assert d.title == "exit code 143, which stands for SIGTERM"
+    assert (
+        "exit code 143 is 128 + 15: a shell reports this way that SIGTERM ended a process it "
+        "waited for, and a program that handles SIGTERM may leave with it too" in text_of(d)
+    )
+    d = classify(exits_with(130).build())
+    assert d.cause == "signal" and d.confidence == "medium"
+    assert d.title == "exit code 130, which stands for SIGINT"
+    assert "The command left with the code for an end by SIGINT" in d.summary
+
+
+def test_the_exit_code_of_a_crash_is_certain_only_with_a_second_sign():
+    b = exits_with(139)
+    d = classify(b.build())
+    assert d.cause == "crash" and d.confidence == "medium"
+    b.faults[200] = "Fatal Python error: Segmentation fault"
+    assert classify(b.build()).confidence == "high"
+
+
+def test_exit_code_129_is_an_ordinary_error_unless_there_was_a_hangup():
+    # `git diff --no-such-option` exits with 129.
+    d = classify(exits_with(129, argv=("git", "diff", "--oops")).build())
+    assert d.cause == "exit-code" and d.confidence is None
+    assert "no SIGHUP reached whykilled, and some programs, such as git, use it" in text_of(d)
+    d = classify(exits_with(129, signals=[(9.8, "SIGHUP")]).build())
+    assert d.cause == "stopped" and d.facts["stop_signal"] == "SIGHUP"
 
 
 def test_segfault_is_a_crash_and_points_at_the_faulthandler_stack():
@@ -948,6 +1132,13 @@ def test_clean_exit():
     steady(b).exit(10.0, code=0).final(cg=cg(30 * MIB), host=ROOMY)
     d = classify(b.build())
     assert d.cause == "ok" and d.evidence == [] and d.unseen == []
+
+
+def test_an_ordinary_error_names_what_would_not_be_in_the_record():
+    # `kill PID` to a program that handles SIGTERM and leaves with code 1, for one.
+    d = classify(exits_with(1).build())
+    assert d.cause == "exit-code"
+    assert any("sent straight to the command that it caught" in item for item in d.unseen)
 
 
 def test_a_run_whose_supervisor_is_alive_is_still_running():
@@ -1078,8 +1269,8 @@ def test_a_small_job_killed_while_the_host_was_short_is_an_external_kill():
     steady(b, usage=60 * MIB, limit=None, host_reading=SHORT)
     b.exit(10.2, signal=9).final(cg=cg(6 * MIB, None), host=SHORT)
     d = classify(b.build())
-    assert d.cause == "external-sigkill" and d.confidence == "medium"
-    assert d.title == "SIGKILL sent from outside"
+    assert d.cause == "sigkill" and d.confidence == "medium"
+    assert d.title == "SIGKILL sent by a process"
     held, used = d.facts["job_memory"], d.facts["host_used"]
     assert held < 0.01 * used
     assert f"this job held only {fmt_bytes(held)} of the {fmt_bytes(used)} in use" in d.summary
@@ -1118,7 +1309,7 @@ def test_cgroup_stalls_without_a_limit_follow_the_share_rule():
     steady(b, usage=60 * MIB, limit=None, psi=55.0)  # no limit: the stalls are the host's
     b.exit(10.2, signal=9).final(cg=cg(6 * MIB, None), host=ROOMY)
     d = classify(b.build())
-    assert d.cause == "external-sigkill"
+    assert d.cause == "sigkill"
     assert "tasks of the cgroup were stalled on memory 55% of the time" in text_of(d)
 
 
@@ -1129,7 +1320,7 @@ def test_a_small_job_on_macos_under_critical_pressure_is_an_external_kill():
         b.sample(i * 0.5, mem=40 * MIB, host=critical)
     b.exit(5.2, signal=9).final(host=critical)
     d = classify(b.build())
-    assert d.cause == "external-sigkill" and d.confidence == "low"
+    assert d.cause == "sigkill" and d.confidence == "low"
     assert "macOS reported critical memory pressure" in text_of(d)
     assert f"this job held only {fmt_bytes(40 * MIB)}" in d.summary
 
@@ -1151,7 +1342,7 @@ def test_a_stop_request_long_before_the_kill_is_not_its_first_step():
     steady(b, until=1810.0)
     b.signal(10.0, "SIGHUP").exit(1810.0, signal=9).final(cg=cg(30 * MIB), host=ROOMY)
     d = classify(b.build())
-    assert d.cause == "external-sigkill" and d.confidence == "high"
+    assert d.cause == "sigkill" and d.confidence == "high"
     assert "whykilled received SIGHUP 30 min 0 s before the end" in text_of(d)
     assert "no stop request reached whykilled in the 15 min 0 s before the kill" in text_of(d)
 
@@ -1159,18 +1350,6 @@ def test_a_stop_request_long_before_the_kill_is_not_its_first_step():
 # ------------------------------------------------- whykilled stopped, the job went on
 
 CALM_MAC = {"total": 16 * GIB, "pressure": 1, "free_pct": 61}
-
-
-def stack_samples(pid, times, exit_t=None):
-    return PyRecord(
-        pid=pid,
-        started=RecordBuilder.START + 0.05,
-        interval=0.1,
-        samples=[
-            StackSample(RecordBuilder.START + t, {1: [Frame("job.py", 1, "f")]}) for t in times
-        ],
-        exit_t=None if exit_t is None else RecordBuilder.START + exit_t,
-    )
 
 
 def mac_run(until=5.0):
@@ -1217,6 +1396,24 @@ def test_with_pdeathsig_the_command_ended_with_whykilled():
     assert "So does a SIGKILL to whykilled alone" in d.summary
 
 
+def test_with_a_helper_on_macos_the_command_ended_with_whykilled():
+    b = mac_run()
+    b.meta["guarded"] = True
+    d = classify(b.build())
+    assert d.cause == "vanished" and d.confidence == "medium"
+    assert "a helper process of whykilled kills the command when whykilled is killed" in text_of(d)
+    assert "So does a SIGKILL to whykilled alone, because the command dies with it" in d.summary
+
+
+def test_whykilled_was_stopped_before_it_had_started_the_command():
+    b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
+    b.events = [ev for ev in b.events if ev["k"] != "spawn"]
+    d = classify(b.build())
+    assert d.cause == "unknown" and d.confidence == "high"
+    assert d.title == "whykilled was stopped before the command was started"
+    assert "Every process of the job" not in d.summary
+
+
 def dead_pid() -> int:
     proc = subprocess.Popen(["true"])
     proc.wait()
@@ -1237,6 +1434,14 @@ def test_a_job_still_running_on_this_host_is_named():
     d = classify(b.build())
     assert d.cause == "supervisor-gone" and d.facts["still_running"] == me
     assert f"the command is still running as pid {me}" in d.summary
+    assert any("the command is not killed with whykilled" in item for item in d.checks)
+    # Where the command dies with whykilled there is one exception to that.
+    b.meta["pdeathsig"] = True
+    d = classify(b.build())
+    assert d.cause == "supervisor-gone"
+    assert any("One that runs as another user, as with `sudo`, does not" in c for c in d.checks)
+    assert not any("The command itself dies with whykilled" in item for item in d.checks)
+    del b.meta["pdeathsig"]
     # The same pid, but the record's command started an hour before this process did:
     # the pid was reused, and the process behind it now is not the job.
     b.START = started - 3600.0

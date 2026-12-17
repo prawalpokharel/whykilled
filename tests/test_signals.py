@@ -11,7 +11,9 @@ import errno
 import fcntl
 import os
 import select
+import shutil
 import signal
+import socket
 import subprocess
 import sys
 import termios
@@ -81,22 +83,47 @@ while True:
 """
 
 
-@pytest.mark.skipif(not LINUX, reason="PR_SET_PDEATHSIG is Linux only")
-def test_on_linux_the_job_dies_with_whykilled(base, tmp_path):
-    proc = start_cli("run", "--", PY, script(tmp_path, SLEEPER), base=base, start_new_session=True)
-    job = int(read_line(proc, "pid "))
-    os.kill(proc.pid, signal.SIGKILL)
+# A wrapper that becomes another program. It is still the same process.
+REPLACED = """
+import os, sys, time
+time.sleep(1.0)
+os.execv(sys.executable, [sys.executable, sys.argv[1]])
+"""
+
+
+@pytest.mark.parametrize("replaced", [False, True], ids=["", "after it became another program"])
+@pytest.mark.parametrize("target", ["pid", "group"])
+def test_the_job_dies_with_whykilled(base, tmp_path, target, replaced):
+    # As with subprocess.run(..., timeout=60), which sends SIGKILL to what it started: the job
+    # must not go on without its record, and without anybody who knows about it.
+    job = [script(tmp_path, SLEEPER)]
+    if replaced:
+        job.insert(0, script(tmp_path, REPLACED, "wrapper.py"))
+    proc = start_cli("run", "--", PY, *job, base=base, start_new_session=True)
+    pid = int(read_line(proc, "pid "))
+    helpers = [p for p, parent, _, _ in processes() if parent == proc.pid and p != pid]
+    (os.kill if target == "pid" else os.killpg)(proc.pid, signal.SIGKILL)
     proc.wait(timeout=60)
-    wait_for(lambda: not pid_alive(job), timeout=30)
-    assert load_record(list_runs(base)[-1]).meta["pdeathsig"] is True
+    wait_for(lambda: not pid_alive(pid), timeout=30)
+    wait_for(lambda: not any(pid_alive(helper) for helper in helpers), timeout=30)
+    meta = load_record(list_runs(base)[-1]).meta
+    assert (meta["pdeathsig"], meta["guarded"]) == (LINUX, not LINUX)
+    report = why_json(base)
+    assert report["cause"] == "vanished"
+    assert (
+        "So does a SIGKILL to whykilled alone, because the command dies with it"
+        in (report["summary"])
+    )
 
 
-@pytest.mark.skipif(LINUX, reason="on Linux the job dies with whykilled")
+@pytest.mark.skipif(LINUX, reason="on Linux the kernel ends the job with whykilled")
 def test_where_the_job_outlives_whykilled_why_says_so(base, tmp_path):
     proc = start_cli("run", "--", PY, script(tmp_path, SLEEPER), base=base, start_new_session=True)
     job = int(read_line(proc, "pid "))
     try:
         time.sleep(0.5)
+        for pid in [p for p, parent, _, _ in processes() if parent == proc.pid and p != job]:
+            os.kill(pid, signal.SIGKILL)  # the helpers that would end the job
         os.kill(proc.pid, signal.SIGKILL)
         proc.wait(timeout=60)
         assert pid_alive(job)
@@ -232,6 +259,117 @@ def test_a_signal_to_everything_called_whykilled_reaches_no_witness(base, tmp_pa
     wait_for(lambda: not any(pid_alive(pid) for pid in helpers))
 
 
+@pytest.mark.parametrize("pattern", ["job.py", "python"])
+def test_a_signal_sent_by_the_command_line_reaches_the_job_once(base, tmp_path, pattern):
+    # `pkill -f job.py`: the command line of whykilled had the job's in it, so both got the
+    # signal, and whykilled passed its own on.
+    job = [PY, script(tmp_path, COUNTS)]
+    proc = start_cli("run", "-q", "--no-gpu", "--", *job, base=base, start_new_session=True)
+    pid = int(read_line(proc, "pid ").split()[0])
+    words = {p: line for p, _, _, line in processes()}
+    assert words[proc.pid].strip() == f"whykilled run -q --no-gpu (pid {pid})"
+    if LINUX:  # what `pkill whykilled` and `killall` go by
+        assert Path(f"/proc/{proc.pid}/comm").read_text() == "whykilled\n"
+    assert pattern in words[pid]
+    for member in family_of(proc.pid):
+        if pattern in words[member]:
+            os.kill(member, signal.SIGUSR1)
+    assert counted(proc) == ["SIGUSR1"]
+    assert proc.returncode == 0
+
+
+# What `timeout 10 whykilled run ...` does when the time is up. It leads a process group, it
+# signals the process that it started, and then the whole group.
+TIMEOUT = """
+import os, signal, subprocess, sys, time
+proc = subprocess.Popen(sys.argv[2:])
+while not os.path.exists(sys.argv[1]):
+    time.sleep(0.02)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+began = time.monotonic()
+os.kill(proc.pid, signal.SIGTERM)
+time.sleep(0.01)  # so that the first one has arrived when the second one is sent
+os.kill(0, signal.SIGTERM)
+took = time.monotonic() - began
+code = proc.wait()
+print("took", took, "code", code, flush=True)
+"""
+
+COUNTS_STOPS = """
+import os, signal, sys, time
+got = []
+signal.signal(signal.SIGTERM, lambda signum, frame: got.append(signum))
+open(sys.argv[1], "w").close()
+while not got:
+    time.sleep(0.01)
+time.sleep(1.0)  # time for one that comes a second time
+print("got", len(got), flush=True)
+"""
+
+
+def test_a_signal_to_the_process_and_then_to_its_group_arrives_once(base, tmp_path):
+    job = [PY, script(tmp_path, COUNTS_STOPS)]
+    for attempt in range(10):
+        ready = str(tmp_path / f"ready{attempt}")
+        done = subprocess.run(
+            [PY, script(tmp_path, TIMEOUT, "timeout.py"), ready, *cli("run", "--", *job, ready)],
+            env=dict(os.environ, WHYKILLED_DIR=str(base)),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            text=True,
+            timeout=60,
+            start_new_session=True,
+        )
+        shown = {line.split()[0]: line.split()[1:] for line in done.stdout.splitlines()}
+        if float(shown["took"][0]) < 0.04:  # or it was not in quick succession
+            break
+    else:
+        pytest.skip("this machine is too busy to send two signals in quick succession")
+    assert shown["got"] == ["1"]
+    passed = load_record(list_runs(base)[-1]).all("passed")
+    assert {(ev["scope"], ev["to"]) for ev in passed} == {("group", "nobody")}
+
+
+@pytest.mark.skipif(shutil.which("timeout") is None, reason="no `timeout` command here")
+def test_the_timeout_command_stops_the_job_once(base, tmp_path):
+    ready, job = str(tmp_path / "ready"), [PY, script(tmp_path, COUNTS_STOPS)]
+    done = subprocess.run(
+        ["sh", "-c", 'timeout 3 "$@"; echo code $?', "sh", *cli("run", "--", *job, ready)],
+        env=dict(os.environ, WHYKILLED_DIR=str(base)),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        text=True,
+        timeout=60,
+        start_new_session=True,
+    )
+    assert done.stdout.split() == ["got", "1", "code", "124"]
+
+
+OWN_SESSION = """
+import os
+os.setsid()  # so that os.killpg() reaches this job and its workers, and nothing else
+print("session", os.getsid(0) == os.getpid(), flush=True)
+"""
+
+
+def test_a_job_started_by_a_script_may_make_a_session_of_its_own(base, tmp_path):
+    # With cron, in CI or under a batch system: there is no terminal, and the script leads the
+    # process group. The leader of a group may not call setsid().
+    job = [PY, script(tmp_path, OWN_SESSION)]
+    for command in (job, cli("run", "--", *job)):
+        done = subprocess.run(
+            ["sh", "-c", '"$@"; echo code $?', "sh", *command],
+            env=dict(os.environ, WHYKILLED_DIR=str(base)),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            text=True,
+            timeout=60,
+            start_new_session=True,
+        )
+        assert done.stdout.split() == ["session", "True", "code", "0"]
+    assert load_record(list_runs(base)[-1]).meta["job_group"] == "shared"
+
+
 def test_without_a_witness_a_signal_goes_to_the_command(base, tmp_path):
     # A witness can be killed, like any other process. whykilled then passes signals on to
     # the command alone, and the job goes on.
@@ -292,10 +430,29 @@ while True:
 """
 
 
-def test_a_reader_that_takes_nothing_delays_neither_a_signal_nor_the_end(base, tmp_path):
+@pytest.mark.parametrize("kind", ["pipe", "socket"])
+def test_a_reader_that_takes_nothing_delays_neither_a_signal_nor_the_end(base, tmp_path, kind):
     # Like a pager that shows its first page. Without whykilled the job would end at once:
-    # a signal interrupts the write that it is waiting in.
-    proc = start_cli("run", "--", PY, script(tmp_path, PRINTS_ON), base=base)
+    # a signal interrupts the write that it is waiting in. Node.js gives the programs that it
+    # starts sockets and not pipes.
+    command = cli("run", "--", PY, script(tmp_path, PRINTS_ON))
+    ours, theirs = socket.socketpair()
+    with theirs:
+        proc = subprocess.Popen(
+            command,
+            env=dict(os.environ, WHYKILLED_DIR=str(base)),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE if kind == "pipe" else theirs,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    with ours:
+        if kind == "socket":
+            proc.stdout = ours.makefile("r")
+        check_a_stalled_reader(base, proc)
+
+
+def check_a_stalled_reader(base, proc):
     job = int(read_line(proc, "pid "))
     run = list_runs(base)[-1]
 
@@ -317,13 +474,84 @@ def test_a_reader_that_takes_nothing_delays_neither_a_signal_nor_the_end(base, t
 
 
 def test_a_program_that_reads_only_when_whykilled_has_ended_gets_everything(base):
-    # A pipe holds 64 KiB, so this works without whykilled too.
-    code = "import sys; sys.stdout.write('x' * 59999 + '\\n')"
-    proc = start_cli("run", "-q", "--", PY, "-c", code, base=base)
+    # This works without whykilled too, as long as the pipe can hold it all: 64 KiB by
+    # default. Linux gives less to a user who already has many pipes.
+    read_end, write_end = os.pipe()
+    size = fcntl.fcntl(write_end, fcntl.F_GETPIPE_SZ) if LINUX else 65536
+    count = size - 5000 if size > 5000 else size // 2
+    code = f"import sys; sys.stdout.write('x' * {count - 1} + '\\n')"
+    proc = subprocess.Popen(
+        cli("run", "-q", "--", PY, "-c", code),
+        env=dict(os.environ, WHYKILLED_DIR=str(base)),
+        stdin=subprocess.DEVNULL,
+        stdout=write_end,
+        stderr=subprocess.DEVNULL,
+    )
+    os.close(write_end)
     assert proc.wait(timeout=60) == 0
-    assert proc.stdout.read() == "x" * 59999 + "\n"
-    proc.stdout.close()
-    proc.stderr.close()
+    with os.fdopen(read_end) as out:
+        assert out.read() == "x" * (count - 1) + "\n"
+
+
+MANY_FILES = """
+import os, resource, sys
+_soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+resource.setrlimit(resource.RLIMIT_NOFILE, (1300, hard))
+for _ in range(1100):
+    os.set_inheritable(os.open(os.devnull, os.O_RDONLY), True)
+os.execv(sys.executable, [sys.executable, "-m", "whykilled", "run", "--", *sys.argv[1:]])
+"""
+
+
+@pytest.mark.skipif(not LINUX, reason="only Linux has a poll() that works with everything")
+def test_more_open_files_than_select_can_watch(base, tmp_path):
+    # A program that has many files open starts whykilled and leaves them to it.
+    code = "for i in range(20000): print('line', i)"
+    done = subprocess.run(
+        [PY, script(tmp_path, MANY_FILES, "many.py"), PY, "-c", code],
+        env=dict(os.environ, WHYKILLED_DIR=str(base)),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if "ValueError" in done.stderr and "hard limit" in done.stderr:
+        pytest.skip("the limit on open files is too low here")
+    assert (done.returncode, done.stderr) == (0, "")
+    assert done.stdout.splitlines() == [f"line {i}" for i in range(20000)]
+    record = load_record(list_runs(base)[-1])
+    assert [ev["text"] for ev in record.all("note")] == []
+
+
+INTERRUPTED_REPORT = """
+import os, signal, sys
+from whykilled import cli, report
+
+render = report.render
+
+def interrupted(*args, **kwargs):
+    os.kill(os.getpid(), signal.SIGINT)
+    return render(*args, **kwargs)
+
+report.render = interrupted
+sys.exit(cli.main(["run", "--", "sh", "-c", "kill -TERM $$"]))
+"""
+
+
+def test_a_second_ctrl_c_does_not_cut_the_report_off(base, tmp_path):
+    # The first one ended the job, and impatient people press it again.
+    done = subprocess.run(
+        [PY, script(tmp_path, INTERRUPTED_REPORT, "impatient.py")],
+        env=dict(os.environ, WHYKILLED_DIR=str(base)),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        start_new_session=True,
+    )
+    assert done.returncode == 128 + signal.SIGTERM
+    assert "Traceback" not in done.stderr
+    assert "Cause: ended by SIGTERM" in done.stderr and "Record: " in done.stderr
 
 
 def test_output_written_after_the_command_ended_still_arrives(base):

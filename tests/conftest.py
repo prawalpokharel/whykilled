@@ -255,14 +255,14 @@ def external_kill(report: dict) -> None:
     """Check a report on a SIGKILL that the test sent from outside the job.
 
     A test's job holds a tiny share of the machine's memory, so the verdict must be a kill
-    from outside even when memory is short; the report then names the shortage and the
-    job's share of it. When the kernel's OOM killer acted on this machine during the test,
-    the record cannot tell that apart from the test's own kill, and the test is skipped.
+    by another process even when memory is short; the report then names the shortage and
+    the job's share of it. When the kernel's OOM killer acted on this machine during the
+    test, the record cannot tell that apart from the test's own kill, and the test is skipped.
     """
     if report["cause"] == "oom-host":
         pytest.skip("the OOM killer acted on this machine during the test: " + report["summary"])
-    assert report["cause"] == "external-sigkill", report["summary"]
-    assert report["title"].startswith("SIGKILL sent from outside")
+    assert report["cause"] == "sigkill", report["summary"]
+    assert report["title"].startswith("SIGKILL sent by a process")
     if "job_memory" in report["facts"]:
         evidence = "\n".join(report["evidence"])
         assert "at the last sample" in evidence and "the job's processes held" in evidence

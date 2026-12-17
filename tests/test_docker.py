@@ -191,7 +191,7 @@ def test_sigkill_sent_from_outside_the_job(image, name):
     logs = docker("logs", name)
     report = report_of(logs.stdout)
     external_kill(report)  # however short of memory the Docker host was
-    assert "Likely cause: SIGKILL sent from outside" in logs.stderr
+    assert "Likely cause: SIGKILL sent by a process" in logs.stderr
     assert any("oom_kill stayed at" in item for item in report["evidence"])
     # A host short of memory, or with its swap nearly full, gets a more careful title and
     # a lower confidence, although this job holds almost none of that memory.

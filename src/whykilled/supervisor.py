@@ -7,23 +7,25 @@ right after the command has died. Nothing in the loop waits for another process:
 reader that takes no output, or an nvidia-smi that hangs, stops neither the samples
 nor a signal.
 
-Process groups and signals. The command runs in a process group of its own. A signal
-that only whykilled got goes to the command alone, and one that whykilled's whole group
-got goes to the command's whole group, so every process of the job gets what it would
-have got without whykilled. witness.py says how the two are told apart. When whykilled
-holds the foreground of its terminal it hands the terminal to the command's group, so
-Ctrl-C, Ctrl-\\ and reading from the terminal reach the command directly, and a Ctrl-Z
-that stops the command stops whykilled too, so the shell gets the terminal back.
+Process groups and signals. The command leads a process group of its own when it would do
+so without whykilled, which is when whykilled leads one: a shell makes a group for every
+job of an interactive session, and a container starts its first process that way. A signal
+that only whykilled got then goes to the command alone, and one that whykilled's whole
+group got goes to the command's whole group, so every process of the job gets what it
+would have got without whykilled. witness.py says how the two are told apart. When
+whykilled holds the foreground of its terminal it hands the terminal to the command's
+group, so Ctrl-C, Ctrl-\\ and reading from the terminal reach the command directly, and a
+Ctrl-Z that stops the command stops whykilled too, so the shell gets the terminal back.
 
-Two cases keep the command in whykilled's own group. One is a whykilled that has a
-terminal but was not started as a job of its own, as when a script or a program waits for
-it. The other is `whykilled run -- job | less` at a terminal, where the other programs of
-the pipeline are in whykilled's group and may need the terminal. A signal to the group,
-such as Ctrl-C, then reaches the command directly, as it would without whykilled, and
-whykilled passes on only what was sent to whykilled alone.
+Otherwise the command stays in whykilled's own group, as when a script or a program waits
+for whykilled. It may then make a session of its own, which the leader of a group cannot.
+`whykilled run -- job | less` at a terminal is treated the same, because the other programs
+of the pipeline are in whykilled's group and may need the terminal. A signal to the group,
+such as Ctrl-C, reaches the command directly, as it would without whykilled, and whykilled
+passes on only what was sent to whykilled alone.
 
-On Linux the command is killed when whykilled is (PR_SET_PDEATHSIG), so it does not run
-on without a record. macOS has no such setting, and there the command runs on.
+When whykilled is killed, the command is killed as well, so it does not run on without a
+record. The kernel does that on Linux (PR_SET_PDEATHSIG), and a witness on macOS.
 """
 
 from __future__ import annotations
@@ -35,7 +37,6 @@ import os
 import platform
 import re
 import resource
-import select
 import shutil
 import signal
 import sys
@@ -47,7 +48,15 @@ from pathlib import Path
 
 from . import __version__
 from .probes import Probe, exit_readings, nvidia_smi_command, parse_nvidia_line, pid_space
-from .process import default_signals, end_process, execute, prctl, signal_name, spawn
+from .process import (
+    default_signals,
+    end_process,
+    execute,
+    prctl,
+    retitle,
+    signal_name,
+    spawn,
+)
 from .record import (
     FORMAT_VERSION,
     RunWriter,
@@ -59,13 +68,14 @@ from .record import (
     private_dir,
     prune_runs,
 )
-from .sink import Sink, is_pipe
+from .sink import Sink, is_pipe, wait_ready
 from .witness import Witnesses
 
 HOOK_DIR = str(Path(__file__).resolve().parent / "_hook")
 HOOK_NAME = "whykilled-hook"  # the hook's copy in each run directory, and on PYTHONPATH
 FORWARDED = ("SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT", "SIGUSR1", "SIGUSR2")
 STOP_REQUESTS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
+SCOPES = (None, "process", "group", "all")  # whom a signal was sent to, from few to many
 JOB_CONTROL_STOPS = (signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU)
 KEEP_DEAD_PROCESSES = 32  # stack files of exited Python processes kept per run
 REPORT_LINES = 5  # output lines in the report printed at the end of a run
@@ -73,6 +83,7 @@ TERMINAL_CHECK = 0.5  # seconds between looks at the terminal's size and foregro
 SETTLE = 0.05  # seconds in which a sender that goes from process to process is done
 STALL = 2.0  # seconds a reader may take nothing before a stopped job stops waiting for it
 PIPE_MAX = 1 << 20  # bytes: the most that a pipe holds
+OUTPUT_LOST = 125  # exit code when all went well but for output that could not be written
 
 
 @dataclass
@@ -88,6 +99,7 @@ class Options:
     cgroup_dir: str | None = None
     quiet: bool = False
     keep: int = 20
+    title: list[str] = field(default_factory=list)  # for `ps`, without the command
 
 
 @dataclass
@@ -113,6 +125,7 @@ class _Arrival:
     early: bool  # it came before the command was started, so the command cannot have it
     number: int = 0  # ties the two entries about it in the record together
     noted: bool = False
+    scope: str | None = None  # whom it was sent to, as far as that is known (see witness.py)
 
 
 @dataclass
@@ -456,12 +469,24 @@ class Supervisor:
         while self.arrived and self.arrived[0].due <= time.monotonic():
             self._pass_on(self.arrived.pop(0))
 
+    def _scope(self, arrival: _Arrival) -> str | None:
+        """Whom a signal was sent to.
+
+        Signals of one kind that come in quick succession, as `timeout` sends them, are only
+        one at a witness that has not been asked in between. So an answer holds for each of
+        them that has come by now, and a later answer can only widen it.
+        """
+        answer = None if self.witnesses is None else self.witnesses.scope(arrival.sig)
+        for other in (arrival, *self.arrived):
+            if other.sig == arrival.sig and SCOPES.index(answer) > SCOPES.index(other.scope):
+                other.scope = answer
+        return arrival.scope
+
     def _pass_on(self, arrival: _Arrival) -> None:
         """Send a signal to those processes of the job that would have got it without us."""
         assert self.writer is not None
-        sig, scope, certain = arrival.sig, None, False
+        sig, scope, certain = arrival.sig, self._scope(arrival), False
         if self.witnesses is not None:
-            scope = self.witnesses.scope(sig)
             # Who got the signal directly. Only certain when the command was there at the
             # time, and when a sender that looks for the name `whykilled` finds no witness.
             certain = scope is not None and self.witnesses.renamed and not arrival.early
@@ -512,7 +537,7 @@ class Supervisor:
             self.ctty = None
         leader = os.getpgrp() == os.getpid()  # a shell started whykilled as a job
         pipeline = any(is_pipe(fd) for fd in (0, 1, 2))  # with other programs, perhaps
-        self.own_group = self.ctty is None or (leader and not pipeline)
+        self.own_group = leader and (self.ctty is None or not pipeline)
         self.handover = self.own_group and self.ctty is not None
 
     def _foreground(self) -> int | None:
@@ -644,7 +669,7 @@ class Supervisor:
             return
         # What it printed last is in the pipe. Not until the end of the pipe: a process that
         # it started may keep that open.
-        while self.gpu.fd >= 0 and select.select([self.gpu.fd], [], [], 0)[0]:
+        while self.gpu.fd >= 0 and wait_ready((self.gpu.fd,), (), 0)[0]:
             self._pump_gpu()
         self._close_gpu()
         if os.WIFEXITED(status):
@@ -760,7 +785,7 @@ class Supervisor:
             else:
                 timeout = src.retry - now if timeout is None else min(timeout, src.retry - now)
         wait = None if timeout is None else max(0.0, timeout)
-        ready, room, _ = select.select(reads, list(writes), [], wait)
+        ready, room = wait_ready(reads, writes, wait)
         moved = False
         for fd in room:
             if self._push(writes[fd]):
@@ -775,7 +800,7 @@ class Supervisor:
     def _hurry(self) -> bool:
         """Was the job killed or asked to stop? Its reader does not keep it waiting then."""
         killed = self.status is not None and os.WIFSIGNALED(self.status)
-        return killed or self.stop_asked
+        return killed or self.stop_asked or any(a.sig in STOP_REQUESTS for a in self.arrived)
 
     def _drain_output(self, grace: float = 0.05, limit: float = 1.0) -> None:
         """Copy the output that is still on its way after the command has died."""
@@ -926,11 +951,15 @@ class Supervisor:
 
     def _sample(self) -> None:
         assert self.probe is not None and self.writer is not None and self.child_pid is not None
-        sample: dict = {"t": round(time.time(), 3)}
+        began = time.time()
+        sample: dict = {"t": round(began, 3)}
         try:
             sample.update(self.probe.sample(self.child_pid))
         except Exception as exc:  # a reader bug must not stop the job
             self._note(f"sampling failed: {exc!r}")
+        took = time.time() - began
+        if took >= 0.02:  # a machine that is short of memory can make this slow
+            sample["took"] = round(took, 3)
         if self.gpu.rows:
             sample["gpu"] = [self.gpu.rows[i] for i in sorted(self.gpu.rows)]
         self.writer.sample(sample)
@@ -1054,8 +1083,22 @@ class Supervisor:
         if self.exit_t is not None and self.started is not None:
             self._gpu_at_end(self.exit_t - self.started)
         self._gc()
-        self.writer.event("end")
+        if self.hook_dir is not None:  # a process that runs on is no longer part of the run
+            shutil.rmtree(self.hook_dir, ignore_errors=True)
+        self.writer.event("end", crashed=self._crashed())
+        if code == 0 and self.lost:
+            return OUTPUT_LOST  # the command might have noticed, and failed for it
         return code if code is not None else 128 + (sig or 0)
+
+    def _crashed(self) -> list[int]:
+        """The Python processes of the job that left a crash traceback."""
+        assert self.run_dir is not None
+        found = []
+        for path in self.run_dir.glob("fault-*.txt"):
+            with contextlib.suppress(OSError, ValueError):
+                if path.stat().st_size:
+                    found.append(int(path.stem.partition("-")[2]))
+        return sorted(found)
 
     # --------------------------------------------------------------------------- run
 
@@ -1144,6 +1187,7 @@ class Supervisor:
         stacks = "WHYKILLED_RUN_DIR" in env and opts.stack_interval > 0
         gpu_tool = self.gpu_tool = self._start_gpu()
         log = self.probe.kernel_log
+        guarded = prctl() is None and self.witnesses is not None
         try:
             cwd = os.getcwd()
         except OSError:
@@ -1169,6 +1213,7 @@ class Supervisor:
             "no_gpu": not opts.gpu,
             "job_group": "own" if self.own_group else "shared",
             "pdeathsig": prctl() is not None,
+            "guarded": guarded,
         }
         self.writer.write_meta(meta)
         try:
@@ -1204,10 +1249,19 @@ class Supervisor:
                     except OSError:
                         pass
             self.writer.event("spawn", pid=self.child_pid)
+            if opts.title:
+                # `pkill -f train.py` then finds the command and not whykilled too, which
+                # would pass the signal on, and the command would get it twice.
+                retitle([*opts.title, f"(pid {self.child_pid})"])
+            if guarded and self.witnesses is not None:
+                self.witnesses.guard(self.child_pid)
             self._loop()
             self._reclaim_terminal()
             code = self._finish()
             self._hand_off_output()
+            self._stop_gpu()
+            # Before the signal handlers go: a second Ctrl-C does not cut the report off.
+            self._report(code)
         finally:
             self._reclaim_terminal()
             self._stop_gpu()
@@ -1223,12 +1277,14 @@ class Supervisor:
                         pass
             self.pty_slave = self.ctty = None
             self.probe.close()
-        self.writer.close()
-        if not opts.quiet:
-            self._report()
+            self.writer.close()
         return code
 
-    def _report(self) -> None:
+    def _report(self, code: int) -> None:
+        """Say how the run ended, if there is something to say. With --quiet there is only
+        when output was lost."""
+        if self.opts.quiet and not self.lost:
+            return
         from .classify import classify, lost_output
         from .record import load_record
         from .report import one_line, render
@@ -1237,9 +1293,14 @@ class Supervisor:
         try:
             record = load_record(self.run_dir)
             diagnosis = classify(record)
-            if diagnosis.cause in ("ok", "exit-code"):
-                text = one_line(record, diagnosis) if diagnosis.cause == "exit-code" else ""
+            if self.opts.quiet or diagnosis.cause in ("ok", "stopped", "exit-code"):
+                text = "" if self.opts.quiet else one_line(record, diagnosis)
                 text += "".join(f"whykilled: {line}\n" for line in lost_output(record))
+                if code == OUTPUT_LOST and self.lost:
+                    text += (
+                        "whykilled: the command exited with code 0; whykilled exits with "
+                        f"{code} because of the lost output\n"
+                    )
             else:
                 text = render(record, diagnosis, footer=True, lines=REPORT_LINES)
             if text:
@@ -1268,7 +1329,7 @@ class Supervisor:
                 elif self._hurry() and time.monotonic() - moved >= STALL:
                     return
                 else:
-                    select.select([], [sink.fd], [], 0.25)
+                    wait_ready((), (sink.fd,), 0.25)
                     time.sleep(0.005)  # for a select() that finds room where there is none
         finally:
             sink.close()

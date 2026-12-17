@@ -20,9 +20,10 @@ The job has to behave as it does without this module. So the thread
     block it, so a program that blocks SIGTERM, to collect it with sigwait(), would be
     killed by it through this thread;
   - is stopped around every os.fork(), so a program that forks while it has one thread
-    still forks with one thread. os.fork and os.forkpty are wrapped for that. At-fork hooks
-    would not do: what a signal handler of the program raises while such a hook runs, like
-    the KeyboardInterrupt of a Ctrl-C, is printed and dropped by the interpreter;
+    still forks with one thread. os.fork and the few functions like it are wrapped for that.
+    At-fork hooks would not do: what a signal handler of the program raises while such a
+    hook runs, like the KeyboardInterrupt of a Ctrl-C, is printed and dropped by the
+    interpreter;
   - has ended before the interpreter finalizes at a normal exit;
   - takes no stacks where sys._current_frames() is not safe: without the GIL and, before
     Python 3.15, while the process has more than one interpreter.
@@ -30,6 +31,10 @@ The job has to behave as it does without this module. So the thread
 Every Python process of the job pays for what this module imports, so it uses only modules
 that are built into the interpreter. It keeps to syntax that Python 3.7 accepts, runs in
 the main interpreter only and does nothing when WHYKILLED_RUN_DIR is unset.
+
+A process that the job leaves running in the background can outlive the run. whykilled
+deletes this copy of the module at the end of the run, so the processes started after that
+do without it, and the thread in an older one ends when it finds the copy gone.
 
 Record format, one record per line:
 
@@ -53,6 +58,7 @@ import sys
 import time
 from _functools import partial
 
+RUN_CHECK = 5.0  # seconds between looks whether the run has ended
 _STATE = {}
 
 # Taken now, because a program may replace them later, as gevent's monkey patching does.
@@ -228,6 +234,7 @@ class _Sampler(object):
         self.max_threads = max_threads
         self.forked_from = forked_from
         self.pid = os.getpid()
+        self.born = round(time.time(), 3)  # tells it from one before an os.execv()
         self.fd = -1
         self.dev = -1
         self.ino = -1
@@ -272,6 +279,7 @@ class _Sampler(object):
             "pid": self.pid,
             "ppid": os.getppid(),
             "seq": self.seq,
+            "born": self.born,
             "t": round(time.time(), 3),
             "interval": self.interval,
             "argv": [str(a) for a in getattr(sys, "orig_argv", getattr(sys, "argv", None)) or []],
@@ -386,10 +394,16 @@ class _Sampler(object):
         clock = time.monotonic
         due = max(self.due, self.begun)  # not late before this thread was started
         wait = due - clock()
+        look = clock() + RUN_CHECK
         while True:
             if (wait > 0 and stopped(True, wait)) or self.finished:
                 return
             now = clock()
+            if now >= look:
+                look = now + RUN_CHECK
+                if _run_over():
+                    self.finished = True
+                    return
             lag = now - due
             # Set before the sample: while that writes, native code may take the lock.
             due = self.due = now + interval
@@ -497,6 +511,18 @@ def _wait_gone(tid):
         _sleep(0.002)  # no /proc to look at, and join() does not wait for the OS thread
 
 
+def _run_over():
+    """Has the run ended that this process was started in? whykilled then deletes the folder
+    of this module's copy."""
+    try:
+        os.stat(_STATE["home"])
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass  # no permission to look, as after os.setuid()
+    return False
+
+
 def _from_program(exc):
     """Was it raised by a signal handler of the program that ran in the midst of this
     module's code? Such an exception is the program's, and must get there."""
@@ -517,12 +543,15 @@ def _resume(sampler):
 
 def _start_in_child():
     old = _STATE.get("sampler")
-    if old is None:
+    if old is None or old.pid == os.getpid():  # done: two threads of the parent were forking
         return
     _STATE["sampler"] = None  # the old one writes to the record of the parent
     try:
         if _owned(old.fd, old.dev, old.ino):
             os.close(old.fd)
+        if _run_over():
+            _fault_end()
+            return
         new = _Sampler(
             old.run_dir,
             old.interval,
@@ -559,11 +588,13 @@ def _call_from(caller, real, args, kwargs):
     return type(_call_from)(code, caller.f_globals)(real, args, kwargs)
 
 
-def _wrap_fork(real):
-    """os.fork or os.forkpty, with the sampler stopped before and started after.
+def _wrap_fork(real, only_with_callable=False):
+    """A function that forks, with the sampler stopped before and started after.
 
     A fork from a process with one thread is the safe kind, and Python 3.12 and later warn
     about the other kind. The sampler must not change which kind the program's fork is.
+    The same goes for os.unshare and os.setns, which refuse some of their work in a process
+    with several threads.
 
     A signal handler of the program can raise in here at any time. That comes out of the
     fork call, as it does without this module when the signal arrives during the call.
@@ -575,6 +606,8 @@ def _wrap_fork(real):
         except ValueError:
             caller = None  # called by C code, with no Python function below
         sampler = _STATE.get("sampler")
+        if only_with_callable and not any(map(callable, args)):
+            return real(*args, **kwargs)
         if sampler is None:
             return _call_from(caller, real, args, kwargs)
         try:
@@ -601,22 +634,56 @@ def _wrap_fork(real):
     return fork
 
 
-# At-fork hooks are for the forks that C code makes, as subprocess does for a preexec_fn.
-# While os.fork runs, not even the first instruction of one may run: a signal that arrived
-# during the fork would be handled there, and what its handler raises would be dropped. So
-# each hook is a min() over this list, which calls a function for every item that is in it.
+def _wrap_fork_exec(module):
+    """Wrap the function that subprocess forks with. Only for a preexec_fn does it run Python
+    code in the new process, and only then does Python look at the number of threads."""
+    if not hasattr(module.fork_exec, "__wrapped__"):
+        wrapped = _wrap_fork(module.fork_exec, only_with_callable=True)
+        user = sys.modules.get("subprocess")
+        if getattr(user, "_fork_exec", None) is module.fork_exec:
+            user._fork_exec = wrapped
+        module.fork_exec = wrapped
+
+
+def _wrap_fork_exec_when_used():
+    """Importing _posixsubprocess here would add a millisecond to the start of every Python
+    process, and many never use it. So a stand-in takes its place until something does."""
+    name = "_posixsubprocess"
+    if name in sys.modules:
+        _wrap_fork_exec(sys.modules[name])
+        return
+    stand_in = type(sys)(name)
+
+    def load(attribute):
+        if attribute.startswith("__"):
+            raise AttributeError(attribute)
+        if sys.modules.get(name) is stand_in:
+            del sys.modules[name]
+        module = __import__(name)
+        _wrap_fork_exec(module)
+        return getattr(module, attribute)
+
+    stand_in.__getattr__ = load
+    sys.modules[name] = stand_in
+
+
+# At-fork hooks are for the forks that other C code makes. While a wrapped function forks,
+# not even the first instruction of one may run: a signal that arrived during the fork would
+# be handled there, and what its handler raises would be dropped. So each hook is a min()
+# over this list, which calls a function for every item.
 _C_FORK = [None]
 
 
 def _before_c_fork(_):
+    """Python 3.12 and later only: the others do not warn about the sampler's thread."""
     sampler = _STATE.get("sampler")
-    if sampler is not None and sys.version_info >= (3, 12):  # others do not warn
+    if sampler is not None:
         sampler.pause()
 
 
 def _after_c_fork_parent(_):
     sampler = _STATE.get("sampler")
-    if sampler is not None and sys.version_info >= (3, 12):
+    if sampler is not None:
         _resume(sampler)
 
 
@@ -655,6 +722,17 @@ def _fault_setup(run_dir, forked=False):
         if _from_program(exc):
             raise
         _debug("faulthandler not set up: %r" % (exc,))
+
+
+def _fault_end():
+    """No crash traceback goes to the record from now on."""
+    ours = _STATE.pop("fault", None)
+    if ours is not None:
+        import faulthandler
+
+        faulthandler.disable()
+        if _owned(*ours):
+            os.close(ours[0])
 
 
 def _line_buffer():
@@ -698,6 +776,7 @@ def _start(run_dir):
         _line_buffer()
     if not _main_interpreter():
         return
+    _STATE["home"] = os.path.dirname(os.path.abspath(__file__))
     _STATE["fault_wanted"] = env.get("WHYKILLED_FAULTHANDLER") == "1"
     _fault_setup(run_dir)
     interval = _number("WHYKILLED_STACK_INTERVAL", "0.1", 0.0)
@@ -717,12 +796,14 @@ def _start(run_dir):
     sampler.start()
     atexit.register(_at_exit)
     if hasattr(os, "register_at_fork"):
+        hooks = {"after_in_child": _after_c_fork_child}
+        if sys.version_info >= (3, 12):
+            hooks.update(before=_before_c_fork, after_in_parent=_after_c_fork_parent)
+            _wrap_fork_exec_when_used()
         os.register_at_fork(
-            before=partial(min, _C_FORK, key=_before_c_fork, default=None),
-            after_in_parent=partial(min, _C_FORK, key=_after_c_fork_parent, default=None),
-            after_in_child=partial(min, _C_FORK, key=_after_c_fork_child, default=None),
+            **{when: partial(min, _C_FORK, key=hooks[when], default=None) for when in hooks}
         )
-        for name in ("fork", "forkpty"):
+        for name in ("fork", "forkpty", "unshare", "setns"):
             if hasattr(os, name):
                 setattr(os, name, _wrap_fork(getattr(os, name)))
 

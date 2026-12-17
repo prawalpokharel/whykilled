@@ -49,7 +49,7 @@ def test_sections_come_in_a_fixed_order():
     text = text_of(b)
     order = [
         "whykilled: `python train.py` was killed by SIGKILL after 10.2 s (exit status 137)",
-        "Likely cause: SIGKILL sent from outside, with no memory pressure  [confidence: high]",
+        "Likely cause: SIGKILL sent by a process, with no memory pressure  [confidence: high]",
         "Evidence",
         "Last Python stack (most recent call last)",
         "Last stderr (last line 0.20 s before the end)",
@@ -257,11 +257,15 @@ def test_the_cause_line_says_likely_only_for_kills():
     b = RecordBuilder().baseline(cg=cg(20 * MIB, None), host=ROOMY)
     b.sample(9.9, mem=11 * GIB, cg=cg(11 * GIB, None), host=drained)
     b.exit(10.2, signal=9).final(cg=cg(30 * MIB, None), host=ROOMY)
-    assert "Likely cause: SIGKILL sent from outside while memory was running out" in text_of(b)
+    assert "Likely cause: SIGKILL sent by a process while memory was running out" in text_of(b)
 
     b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
     b.exit(3.0, signal=15).final(cg=cg(30 * MIB), host=ROOMY)
-    assert "\nCause: terminated by SIGTERM, a stop request it did not handle" in text_of(b)
+    assert "\nCause: ended by SIGTERM, a request to stop  [confidence: high]" in text_of(b)
+
+    b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
+    b.signal(2.7).exit(3.0, code=0).final(cg=cg(30 * MIB), host=ROOMY)
+    assert "\nCause: stopped on request (SIGTERM)  [confidence: high]" in text_of(b)
 
     b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
     b.exit(3.0, signal=11).final(cg=cg(30 * MIB), host=ROOMY)
@@ -280,6 +284,32 @@ def test_the_cause_line_says_likely_only_for_kills():
         "whykilled: `python train.py` exited with code 3 after 3.00 s. Nothing killed it. "
         "`whykilled why` shows its last stack and output.\n"
     )
+
+
+def test_the_line_at_the_end_of_a_run_that_was_stopped_names_the_request():
+    for code in (0, 143):
+        b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
+        b.signal(2.7).exit(3.0, code=code).final(cg=cg(30 * MIB), host=ROOMY)
+        rec = b.build()
+        assert one_line(rec, classify(rec)) == (
+            f"whykilled: `python train.py` exited with code {code} after 3.00 s, 0.30 s after "
+            "SIGTERM asked it to stop. `whykilled why` shows its last stack and output.\n"
+        )
+    b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
+    rec = b.exit(3.0, code=0).final(cg=cg(30 * MIB), host=ROOMY).build()
+    assert one_line(rec, classify(rec)) == ""
+
+
+def test_what_came_after_the_end_is_not_called_before_it():
+    # A process that the command left in the background can print and run on.
+    b = killed()
+    b.py[200] = python(200, [StackSample(START + 12.2, {1: stack("serve", "<module>")})])
+    b.out(11.2, "still here", "o")
+    text = text_of(b)
+    assert "pid 200, thread MainThread, sampled 2.00 s after the end" in text
+    assert "Last stdout (last line 1.00 s after the end)" in text
+    rec = b.build()
+    assert to_json(rec, classify(rec))["stack"]["age"] == -2.0
 
 
 def test_a_clean_exit_prints_no_stack_and_no_output():
@@ -309,8 +339,8 @@ def test_json_report_has_the_same_content():
     b.out(9.9, "epoch 3", "o").out(10.0, "warning", "e").out(10.0, "both", "t")
     rec = b.build()
     report = to_json(rec, classify(rec), lines=5)
-    assert report["cause"] == "external-sigkill" and report["confidence"] == "high"
-    assert report["title"] == "SIGKILL sent from outside, with no memory pressure"
+    assert report["cause"] == "sigkill" and report["confidence"] == "high"
+    assert report["title"] == "SIGKILL sent by a process, with no memory pressure"
     assert report["command"] == ["python", "train.py"] and report["run"] == "run"
     assert report["facts"]["signal"] == "SIGKILL" and report["facts"]["duration"] == 10.2
     assert report["stack"] == {

@@ -17,7 +17,7 @@ KILL_CAUSES = (
     "oom-unattributed",
     "term-then-kill",
     "cpu-limit",
-    "external-sigkill",
+    "sigkill",
     "pressure-kill",
     "vanished",
     "unknown",
@@ -88,10 +88,12 @@ def _stack_lines(frames: list[Frame], cut: bool, started: float | None, limit: i
     return lines
 
 
-def _age(end: float | None, t: float) -> str:
-    if end is None:
-        return ""
-    return f"sampled {fmt_secs(max(0.0, end - t))} before the end"
+def _from_end(end: float, t: float) -> str:
+    """How long before the end of the command, or after it: other processes of the job can
+    run on."""
+    if t > end + 0.05:
+        return f"{fmt_secs(t - end)} after the end"
+    return f"{fmt_secs(max(0.0, end - t))} before the end"
 
 
 def _why_silent(rec: Record, py: PyRecord) -> str:
@@ -136,7 +138,8 @@ def _process_block(
     lines = []
     for tid in tids if all_threads else [main]:
         name = py.names.get(tid, "?")
-        lines.append(f"  {title}, thread {name}, {_age(end, sample.t)}")
+        age = f", sampled {_from_end(end, sample.t)}" if end is not None else ""
+        lines.append(f"  {title}, thread {name}{age}")
         lines.extend(_stack_lines(sample.threads[tid], tid in sample.cut, rec.started, limit))
     if not all_threads and len(tids) > 1:
         names = ", ".join(py.names.get(tid, "?") for tid in tids[1:6])
@@ -218,7 +221,7 @@ def _output_section(rec: Record, diag: Diagnosis, count: int) -> list[str]:
         last = stream[-1]
         age = ""
         if end is not None and last.t:
-            age = f" (last line {fmt_secs(max(0.0, end - last.t))} before the end)"
+            age = f" (last line {_from_end(end, last.t)})"
         if lines:
             lines.append("")
         lines.append(f"{title}{age}")
@@ -236,7 +239,7 @@ def _output_section(rec: Record, diag: Diagnosis, count: int) -> list[str]:
 def _cause_label(diag: Diagnosis) -> str:
     if diag.cause in KILL_CAUSES:
         return "Likely cause"
-    if diag.cause in ("sigterm", "signal", "crash"):
+    if diag.cause in ("sigterm", "stopped", "signal", "crash"):
         return "Cause"
     return "Outcome"
 
@@ -284,10 +287,15 @@ def render(
 
 
 def one_line(rec: Record, diag: Diagnosis) -> str:
-    return (
-        f"whykilled: {diag.headline}. Nothing killed it. "
-        "`whykilled why` shows its last stack and output.\n"
-    )
+    """What the end of a run says about a command that left by itself."""
+    if diag.cause == "ok":
+        return ""
+    if diag.cause == "stopped":
+        gap, name = fmt_secs(diag.facts.get("grace")), diag.facts.get("stop_signal")
+        what = f", {gap} after {name} asked it to stop."
+    else:
+        what = ". Nothing killed it."
+    return f"whykilled: {diag.headline}{what} `whykilled why` shows its last stack and output.\n"
 
 
 def to_json(rec: Record, diag: Diagnosis, lines: int = 15) -> dict:
@@ -304,7 +312,7 @@ def to_json(rec: Record, diag: Diagnosis, lines: int = 15) -> dict:
             "thread": py.names.get(tid, "?"),
             "sampled_at": sample.t,
             "late_by": sample.lag,
-            "age": None if end is None else round(max(0.0, end - sample.t), 3),
+            "age": None if end is None else round(end - sample.t, 3),  # below 0: after it
             "frames": [
                 {"file": f.file, "line": f.line, "func": f.func}
                 for f in reversed(sample.threads[tid])

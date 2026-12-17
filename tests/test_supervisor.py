@@ -235,6 +235,49 @@ def test_a_witness_that_still_has_the_name_whykilled_proves_nothing(tmp_path, mo
     assert result == [TO_GROUP]
 
 
+class Pending:
+    """Stands in for the witnesses as they are: signals of one kind that come before they are
+    asked are only one, and an answer takes it away."""
+
+    renamed = True
+
+    def __init__(self) -> None:
+        self.waiting = False
+
+    def scope(self, sig: int) -> str:
+        waiting, self.waiting = self.waiting, False
+        return "group" if waiting else "process"
+
+
+def test_a_burst_of_signals_to_the_group_is_answered_as_one(tmp_path, monkeypatch):
+    sent: list[tuple[int, int]] = []
+    monkeypatch.setattr(os, "kill", lambda pid, sig: sent.append((pid, sig)))
+    now = [100.0]
+    monkeypatch.setattr(supervisor.time, "monotonic", lambda: now[0])
+    sup = Supervisor(Options(argv=["true"]))
+    sup.writer = RunWriter(tmp_path)
+    sup.witnesses, sup.own_group, sup.child_pid = Pending(), False, COMMAND
+    monkeypatch.setattr(sup, "_from_terminal", lambda sig: True)
+
+    def receive(sig: int, at: float, group: bool) -> None:
+        while sup.arrived and sup.arrived[0].due <= at:
+            now[0] = sup.arrived[0].due
+            sup._handle_signals()
+        now[0] = at
+        sup.witnesses.waiting = sup.witnesses.waiting or group
+        sup._on_signal(sig, None)
+
+    for at in (100.00, 100.02, 100.04, 100.06, 100.08):  # Ctrl-C, held down
+        receive(signal.SIGINT, at, group=True)
+    receive(signal.SIGINT, 101.0, group=False)  # and one to whykilled alone, much later
+    now[0] = 102.0
+    sup._handle_signals()
+    assert sent == [(COMMAND, signal.SIGINT)]
+    sup.writer.close()
+    passed = [(ev["n"], ev["scope"], ev["to"]) for ev in load_record(tmp_path).all("passed")]
+    assert passed == [*((n, "group", "nobody") for n in range(1, 6)), (6, "process", "command")]
+
+
 def test_without_witnesses_the_command_gets_the_signal(tmp_path, monkeypatch):
     result, passed = passing_on(tmp_path, monkeypatch, None, True)
     assert (result, passed["scope"]) == ([TO_COMMAND], None)

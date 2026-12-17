@@ -17,7 +17,13 @@ from .record import AWAY, BESIDE, HERE, Record, pid_alive, place_of
 from .text import fmt_bytes, fmt_clock, fmt_command, fmt_pct, fmt_secs
 
 SIGKILL = 9
-OOM_WINDOW = 30.0  # seconds: an OOM-kill counter rise this close before the end belongs to it
+OOM_WINDOW = 30.0  # seconds before the end in which an OOM kill may have to do with it
+OOM_NEAR = 10.0  # seconds: an ordinary exit this soon after an OOM kill may come from it
+LAUNCHER = 5.0  # seconds after which a command surely has left when what it waited for is killed
+# Whom did an OOM kill hit? A process has survived it when its stack is sampled this many
+# seconds after the kill, or when it still holds its memory this many seconds after.
+ALIVE_STACK, ALIVE_MEMORY = 0.2, 1.0
+DYING = 2.0  # seconds a killed process needs at most to be gone, if neither of the two tells
 NEAR_LIMIT = 0.9  # share of the limit that counts as "at the limit"
 TREND_STEP = 32 << 20  # bytes: memory changes smaller than this are not called growth
 STOP_SIGNALS = ("SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT")
@@ -30,6 +36,7 @@ SWAP_SHARE = 0.05  # unless the job's cgroup held less of the swap than this
 PRESSURE_PSI = 40.0  # and tasks stalled on memory for this percentage of the last 10 s
 OOM_SHARE = 0.5  # share of the host's used memory a job must hold to be named a memory victim
 GRACE_HIGH = 120.0  # seconds: a stop request this close before SIGKILL is surely its first step
+STOP_HIGH = 30.0  # seconds: one this close before an ordinary exit surely led to it
 GRACE_MAX = 900.0  # seconds: one further back is not counted as the first step of the kill
 OUTLIVED = 5.0  # seconds of stack samples after whykilled's last entry that show the job ran on
 # The processes of a run in another container or on another machine cannot be looked up. It
@@ -152,11 +159,12 @@ TITLES = {
     "oom-unattributed": "out-of-memory kill (the limit that was hit is not visible from here)",
     "term-then-kill": "stop request, then SIGKILL after the grace period",
     "cpu-limit": "CPU time limit of the process (RLIMIT_CPU)",
-    "external-sigkill": "SIGKILL sent from outside, with no memory pressure",
-    "pressure-kill": "SIGKILL sent from outside while memory was running out",
+    "sigkill": "SIGKILL sent by a process, with no memory pressure",
+    "pressure-kill": "SIGKILL sent by a process while memory was running out",
     "vanished": "everything was stopped at once, with no warning and no memory pressure",
     "supervisor-gone": "whykilled was stopped, but the job ran on",
-    "sigterm": "terminated by SIGTERM, a stop request it did not handle",
+    "sigterm": "ended by SIGTERM, a request to stop",
+    "stopped": "stopped on request",
     "crash": "crash in native code",
     "signal": "ended by a signal",
     "exit-code": "exited by itself with an error code",
@@ -387,11 +395,65 @@ class _View:
         }
         return (v1 if self.v1 else v2)[key]
 
-    def tied(self, counter: _Counter | None) -> bool:
-        """Did this counter rise close enough to the end to belong to it?"""
+    def tied(self, counter: _Counter | None, window: float = OOM_WINDOW) -> bool:
+        """Did this counter rise close enough to the end to have to do with it?"""
         if counter is None or counter.rise <= 0 or counter.rise_t is None or self.end is None:
             return False
-        return counter.rise_t >= self.end - OOM_WINDOW
+        return counter.rise_t >= self.end - window
+
+    def fatal(self, counter: _Counter | None, wrapped: bool = False) -> bool:
+        """Was it the end of the job that this OOM-kill counter rose for?
+
+        The counter covers every process of the cgroup, and the command may have gone on when
+        another one was killed. With `wrapped`, the command reports the end of a process that
+        it waited for, and may have done something else before it left itself.
+        """
+        if counter is None or counter.rise_t is None or self.end is None:
+            return False
+        if not self.tied(counter):
+            return False
+        if wrapped:
+            return not self._waited_for_another(counter.rise_t)
+        alive = self.went_on(counter.rise_t)[0]
+        return self.end - counter.rise_t <= DYING if alive is None else not alive
+
+    def _seen(self, t: float) -> float:
+        """When the sample that began at `t` had been taken. A kill that it shows came before."""
+        return t + next((s.get("took", 0.0) for s in self.rec.samples if s["t"] == t), 0.0)
+
+    def went_on(self, t: float) -> tuple[bool | None, str]:
+        """Did the command itself survive the OOM kill that the sample at `t` showed? None
+        when the record does not tell. Also what shows it."""
+        seen = self._seen(t)
+        own = self.rec.py.get(self.rec.child_pid) if self.rec.child_pid is not None else None
+        if own is not None and own.samples and own.samples[-1].t > seen + ALIVE_STACK:
+            return True, f"its stack was sampled {fmt_secs(own.samples[-1].t - t)} later"
+        sizes = [(s["t"], s.get("child", 0)) for s in self.rec.samples]
+        before = [size for when, size in sizes if when < t and size]
+        after = [(when, size) for when, size in sizes if when >= t]
+        if not before or not after:
+            return None, ""
+        when, size = after[-1]
+        if not size or size < before[-1] / 2 - TREND_STEP:
+            return False, ""  # a process that was killed gives its memory back
+        if when > seen + ALIVE_MEMORY and size >= before[-1] / 2:
+            return True, f"it held {fmt_bytes(size)} of memory {fmt_secs(when - t)} later"
+        return None, ""
+
+    def _waited_for_another(self, t: float) -> bool:
+        """Do the stacks show that the process which the command waited for survived the OOM
+        kill at `t`? The victim was another one then, such as a worker of that process."""
+        py, child, seen = self.rec.py, self.rec.child_pid, self._seen(t)
+        last = [
+            rec.samples[-1].t
+            for pid, rec in py.items()
+            if pid != child
+            and (rec.ppid == child or rec.ppid not in py)
+            and rec.samples
+            and rec.exit_t is None
+        ]
+        gone = any(t - OOM_WINDOW <= when <= seen + ALIVE_STACK for when in last)
+        return not gone and any(when > seen + ALIVE_STACK for when in last)
 
     def when(self, t: float | None) -> str:
         if t is None or self.end is None:
@@ -834,11 +896,13 @@ def _no_oom(v: _View) -> tuple[list[str], str]:
                 "the OOM killer killed no process of this cgroup"
             )
         else:
-            lines.append(
+            text = (
                 f"{v.name('oom_kill')} rose by {kills.rise} earlier in the run "
                 f"({v.when(kills.rise_t)}) and not again{where}: a process of this cgroup was "
                 "OOM-killed then, but not at the end"
             )
+            alive, how = v.went_on(kills.rise_t) if kills.rise_t is not None else (None, "")
+            lines.append(text + (f". The command went on: {how}" if alive else ""))
         strength = "counters" if read_after else "partial"
     host_kills = v.host_kills
     if host_kills is not None:
@@ -1101,6 +1165,12 @@ def _share_line(share: tuple[int, int]) -> str:
     )
 
 
+CAUGHT_UNSEEN = (
+    "signals sent straight to the command that it caught or ignored: only signals that passed "
+    "through whykilled, or that ended the command, are recorded"
+)
+
+
 def _unseen(v: _View, kill: bool) -> list[str]:
     out = []
     if kill:
@@ -1120,10 +1190,7 @@ def _unseen(v: _View, kill: bool) -> list[str]:
         out.append("the kernel log: whykilled does not read it on macOS")
     else:
         out.append("memory, cgroup and kernel log data: this platform is not supported")
-    out.append(
-        "signals sent straight to the command that it caught or ignored: only signals that "
-        "passed through whykilled, or that ended the command, are recorded"
-    )
+    out.append(CAUGHT_UNSEEN)
     gpu_errors = [ev["error"] for ev in v.rec.all("gpu") if ev.get("error")]
     if v.meta.get("no_gpu"):
         out.append("GPU memory: turned off with --no-gpu")
@@ -1306,9 +1373,10 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
         whose = "the command itself" if kernel[1] == v.rec.child_pid else "a process of this job"
         prefix.append(f"the kernel log names pid {kernel[1]} ({kernel[2]}), {whose}")
         return _oom(v, prefix, victim)
-    if v.tied(kills) and not _before(kills, stop):
-        return _oom(v, prefix, victim)
-    if host_kills is not None and v.tied(host_kills) and not _before(host_kills, stop):
+    if v.fatal(kills, wrapped) and not _before(kills, stop):
+        late = wrapped and not v.tied(kills, LAUNCHER)  # it may have had another reason
+        return _oom(v, prefix, victim, inferred=late)
+    if v.fatal(host_kills, wrapped) and not _before(host_kills, stop):
         if kills is None:
             note = (
                 "no cgroup counter is readable here, so nothing ties that kill to this job by name"
@@ -1380,14 +1448,15 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
 
     signs = v.pressure()
     small = _small_job(v)
+    earlier = _earlier_oom(v)
     if signs and small is None:
         evidence = prefix + ["at the last sample " + "; ".join(signs)] + calm + extra + [quiet]
         if strength == "counters":
             summary = (
-                "Another process sent SIGKILL while memory was running out. The kernel's own "
-                "OOM killer did not act: its counters did not move. A userspace memory "
-                "watchdog such as systemd-oomd or earlyoom, or the framework that started "
-                "the process, is the likely sender."
+                "A process sent SIGKILL while memory was running out. The kernel's own OOM "
+                f"killer did not {'do it' if earlier else 'act: its counters did not move'}. "
+                "A userspace memory watchdog such as systemd-oomd or earlyoom, or the "
+                f"framework that started the process, is the likely sender.{earlier}"
             )
             return _make(
                 v,
@@ -1413,6 +1482,10 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
             checks=CHECK_OOM_HOST if v.linux else CHECK_PRESSURE[1:],
         )
 
+    sender = (
+        f"A process sent SIGKILL to {victim}: any with the right to do that, the job itself "
+        "included."
+    )
     swap = v.swap_full()
     aside = [swap[0]] if swap is not None and not swap[1] else []  # nearly full, not counted
     if small is not None:
@@ -1420,20 +1493,21 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
     evidence = prefix + calm + aside + extra + [quiet]
     if small is not None:
         summary = (
-            f"Another process sent SIGKILL to {victim}, with no stop request first. Memory "
-            f"was running short, but this job held only {fmt_bytes(small[0])} of the "
-            f"{fmt_bytes(small[1])} in use on the host, so it was an unlikely pick for a "
-            "memory watchdog or the OOM killer."
+            f"{sender} No stop request came first. Memory was running short, but this job "
+            f"held only {fmt_bytes(small[0])} of the {fmt_bytes(small[1])} in use on the "
+            "host, so it was an unlikely pick for a memory watchdog or the OOM killer."
         )
-        if strength == "counters":
+        if earlier:
+            summary += earlier
+        elif strength == "counters":
             summary += " The kernel's OOM killer did not act: its counters did not move."
         levels = ("medium", "low") if strength == "counters" else ("low", "low")
         return _make(
             v,
-            "external-sigkill",
+            "sigkill",
             summary,
             levels[1] if wrapped else levels[0],
-            title="SIGKILL sent from outside",
+            title="SIGKILL sent by a process",
             evidence=evidence,
             unseen=_unseen(v, kill=True),
             checks=CHECK_EXTERNAL + CHECK_PRESSURE[:1],
@@ -1443,47 +1517,47 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
         summary = (
             f"SIGKILL ended {victim} with no stop request before it. macOS reported memory "
             "pressure at the warning level, one below critical. That makes a kill for memory "
-            "unlikely, but macOS has no counter that rules it out. The likely sender is "
-            "another process."
+            "unlikely, but macOS has no counter that rules it out. The likely sender is a "
+            "process: any with the right to do that, the job itself included."
         )
         return _make(
             v,
-            "external-sigkill",
+            "sigkill",
             summary,
             "low",
-            title="SIGKILL sent from outside",
+            title="SIGKILL sent by a process",
             evidence=evidence,
             unseen=_unseen(v, kill=True),
             checks=CHECK_EXTERNAL,
         )
     if strength == "counters" and aside:
         summary = (
-            f"Another process sent SIGKILL to {victim}. The kernel's OOM killer did not act "
-            "and no stop request came first. Host swap was nearly full, but this job held "
-            "almost none of it and RAM was still available, which makes a kill for memory "
-            "unlikely."
+            f"{sender} The kernel's OOM killer did not {'do it' if earlier else 'act'}, and "
+            "no stop request came first. Host swap was nearly full, but this job held almost "
+            "none of it and RAM was still available, which makes a kill for memory "
+            f"unlikely.{earlier}"
         )
         return _make(
             v,
-            "external-sigkill",
+            "sigkill",
             summary,
             "low" if wrapped else "medium",
-            title="SIGKILL sent from outside",
+            title="SIGKILL sent by a process",
             evidence=evidence,
             unseen=_unseen(v, kill=True),
             checks=CHECK_EXTERNAL + CHECK_PRESSURE[:1],
         )
     if strength in ("counters", "macos-calm"):
         summary = (
-            f"Another process sent SIGKILL to {victim}. The record shows no out-of-memory "
-            "kill, no sign of memory running out and no stop request before it."
+            f"{sender} The record shows no {'sign' if earlier else 'out-of-memory kill, no sign'} "
+            f"of memory running out and no stop request before it.{earlier}"
         )
         levels = ("high", "medium") if strength == "counters" else ("medium", "low")
         return _make(
             v,
-            "external-sigkill",
+            "sigkill",
             summary,
-            levels[1] if wrapped else levels[0],
+            levels[1] if wrapped or earlier else levels[0],
             evidence=evidence,
             unseen=_unseen(v, kill=True),
             checks=CHECK_EXTERNAL,
@@ -1500,6 +1574,18 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
         evidence=evidence,
         unseen=_unseen(v, kill=True),
         checks=CHECK_EXTERNAL + CHECK_OOM_HOST[:1],
+    )
+
+
+def _earlier_oom(v: _View) -> str:
+    """For a job that was not OOM-killed, but ended soon after another process was."""
+    kills = v.cg_kills
+    if not v.tied(kills) or kills is None or kills.rise_t is None or v.end is None:
+        return ""
+    return (
+        " The OOM killer had killed another process of the cgroup "
+        f"{fmt_secs(v.end - kills.rise_t)} before, and the job ran on. Whatever watches over "
+        "the job may have ended it for that."
     )
 
 
@@ -1570,8 +1656,14 @@ def _supervisor_gone(
         "picked it, or the end of the session that started it.",
     ]
     child = v.rec.child_pid
-    if v.meta.get("pdeathsig"):
-        line = "On Linux the command itself dies with whykilled, but processes it started do not"
+    tied = bool(v.meta.get("pdeathsig") or v.meta.get("guarded"))
+    if tied and alive is not None and alive[0] == child:
+        checks.append(
+            "The command normally dies with whykilled. One that runs as another user, as with "
+            "`sudo`, does not: stop it by its pid if it should not run on."
+        )
+    elif tied:
+        line = "The command itself dies with whykilled, but processes it started do not"
         if child is not None and v.meta.get("job_group") == "own":
             line += f": `pgrep -a -g {child}` lists those still in its process group"
         checks.append(line + ".")
@@ -1598,7 +1690,14 @@ def _together(v: _View) -> tuple[str, bool]:
     if v.meta.get("pdeathsig"):
         return (
             "whykilled has the kernel kill the command when whykilled dies (PR_SET_PDEATHSIG), "
-            "so the command ended with it, even if only whykilled was killed"
+            "so the command ended with it, even if only whykilled was killed. A command that "
+            "runs as another user, as with `sudo`, is the exception: it may have run on"
+        ), True
+    if v.meta.get("guarded"):
+        return (
+            "a helper process of whykilled kills the command when whykilled is killed, so the "
+            "command ended with it. It may have run on if it runs as another user, as with "
+            "`sudo`, or if the helper was killed as well"
         ), True
     if v.rec.py:
         return (
@@ -1621,8 +1720,17 @@ def _no_exit(v: _View) -> Diagnosis:
         "so the end itself was not observed",
         together,
     ]
+    if v.rec.child_pid is None:
+        return _make(
+            v,
+            "unknown",
+            "whykilled was stopped before it had started the command.",
+            "high",
+            title="whykilled was stopped before the command was started",
+            evidence=[prefix[0], "the record has no entry about the start of the command"],
+        )
     stop, stale = _recent_stop(v)
-    if v.tied(v.cg_kills) and not _before(v.cg_kills, stop):
+    if v.fatal(v.cg_kills) and not _before(v.cg_kills, stop):
         return _oom(v, prefix, "processes of the job", inferred=True)
     calm, _strength = _no_oom(v)
     extra = [line for line in (_trend(v), _gpu_line(v)) if line] + stale
@@ -1694,7 +1802,7 @@ def _no_exit(v: _View) -> Diagnosis:
     no_warning = "everything was stopped at once, with no warning"
     alone = (
         " So does a SIGKILL to whykilled alone, because the command dies with it."
-        if v.meta.get("pdeathsig")
+        if v.meta.get("pdeathsig") or v.meta.get("guarded")
         else ""
     )
     signs = v.pressure()
@@ -1769,14 +1877,60 @@ def _no_exit(v: _View) -> Diagnosis:
     )
 
 
-def _signalled(v: _View, name: str, wrapped: bool) -> Diagnosis:
-    prefix = []
-    if wrapped:
-        code = (v.exit or {}).get("code")
-        prefix.append(
-            f"exit code {code} is 128 + {int(code or 0) - 128}: the command reports that a "
-            f"process it waited for was ended by {name}"
+def _stop_gap(v: _View) -> tuple[dict, float] | None:
+    """The stop request that belongs to an ordinary exit, and the seconds between them."""
+    stop = v.stop_signal()
+    if stop is None or v.end is None or v.end - stop["t"] > GRACE_HIGH:
+        return None
+    return stop, max(0.0, v.end - stop["t"])
+
+
+def _stopped(v: _View, code: int) -> Diagnosis | None:
+    """The command was asked to stop and left by itself soon after that, with any exit code."""
+    found = _stop_gap(v)
+    if found is None:
+        return None
+    stop, gap = found
+    name, number = stop.get("name"), stop.get("sig")
+    summary = (
+        f"The job was asked to stop with {name}, and the command left with exit code {code} "
+        f"{fmt_secs(gap)} later. An orchestrator, a batch system, a parent process or "
+        "`kill <pid>` sends such a request, and Ctrl-C is one."
+    )
+    if isinstance(number, int) and code == 128 + number:
+        summary += f" {code} is 128 + {number}, the usual code for an end by {name}."
+    kills = v.cg_kills
+    evidence = _signal_lines(v)
+    if v.tied(kills) and kills is not None:
+        evidence.append(
+            f"{v.name('oom_kill')} rose by {kills.rise} during the run, the last time "
+            f"{v.when(kills.rise_t)}: the OOM killer killed a process of this cgroup then"
         )
+    return _make(
+        v,
+        "stopped",
+        summary,
+        "high" if gap <= STOP_HIGH else "medium",
+        title=f"stopped on request ({name})",
+        evidence=evidence + [line for line in (_trend(v),) if line],
+        unseen=[f"who sent the {name}: the kernel does not tell the target or its parent"],
+        checks=CHECK_STOP[:1],
+        facts={"stop_signal": name, "grace": round(gap, 3)},
+    )
+
+
+def _signalled(v: _View, name: str, wrapped: bool) -> Diagnosis:
+    """The command was ended by a signal or, with `wrapped`, left with the code for that."""
+    prefix = []
+    confidence, title = "high", None
+    code = (v.exit or {}).get("code")
+    if wrapped:
+        number = int(code or 0) - 128
+        prefix.append(
+            f"exit code {code} is 128 + {number}: a shell reports this way that {name} ended a "
+            f"process it waited for, and a program that handles {name} may leave with it too"
+        )
+        confidence, title = "medium", f"exit code {code}, which stands for {name}"
     extra = [line for line in (_trend(v),) if line]
     if name == "SIGTERM":
         stop = v.stop_signal()
@@ -1784,18 +1938,23 @@ def _signalled(v: _View, name: str, wrapped: bool) -> Diagnosis:
             evidence = prefix + _signal_lines(v)
             evidence.append(f"the command ended {fmt_secs(v.end - stop['t'])} after that")
         else:
+            whom = "a process of the job" if wrapped else "the command"
             evidence = prefix + [
-                "no SIGTERM reached whykilled: another process sent it straight to the command"
+                f"no SIGTERM reached whykilled: whoever sent it sent it straight to {whom}"
             ]
         summary = (
-            "The command received SIGTERM, a request to stop, and had no handler for it. "
-            "An orchestrator, a batch system, a parent process or `kill <pid>` sends it."
+            "The command or a process that it waited for was asked to stop with SIGTERM."
+            if wrapped
+            else "SIGTERM, a request to stop, ended the command. It had no handler for that "
+            "signal, or one that let the signal end it after all."
         )
+        summary += " An orchestrator, a batch system, a parent process or `kill <pid>` sends it."
         return _make(
             v,
             "sigterm",
             summary,
-            "high",
+            confidence,
+            title=title,
             evidence=evidence + extra,
             unseen=_unseen(v, kill=False)
             + ["who sent the SIGTERM: the kernel does not tell the target or its parent"],
@@ -1805,13 +1964,14 @@ def _signalled(v: _View, name: str, wrapped: bool) -> Diagnosis:
         return _crash(v, name, prefix, extra)
     meaning = OTHER_SIGNALS.get(name)
     evidence = prefix + ([f"{name} means {meaning}"] if meaning else []) + _signal_lines(v)
-    summary = f"The command was ended by {name}" + (f": {meaning}." if meaning else ".")
+    how = f"left with the code for an end by {name}" if wrapped else f"was ended by {name}"
+    summary = f"The command {how}" + (f": {meaning}." if meaning else ".")
     return _make(
         v,
         "signal",
         summary,
-        "high",
-        title=f"ended by {name}",
+        confidence,
+        title=title or f"ended by {name}",
         evidence=evidence + extra,
         unseen=_unseen(v, kill=False),
     )
@@ -1824,7 +1984,8 @@ def _crash(v: _View, name: str, prefix: list[str], extra: list[str]) -> Diagnosi
         evidence.append("faulthandler wrote the Python stack at the crash (shown below)")
     said = {hint.kind for hint in hints if v.near_end(hint.t)}
     title = f"crash in native code ({name})"
-    confidence = "high"
+    # An exit code that stands for the signal (`prefix`) is less than the signal itself.
+    confidence = "high" if not prefix or v.rec.faults or said else "medium"
     checks = ["The Python stack at the crash shows which call entered the native code."]
     shm = _shm_line(v) if name == "SIGBUS" else None
     if shm is not None:
@@ -1870,15 +2031,19 @@ def _crash(v: _View, name: str, prefix: list[str], extra: list[str]) -> Diagnosi
     )
 
 
-def _exit_code(v: _View, code: int) -> Diagnosis:
+def _exit_code(v: _View, code: int, note: str | None = None) -> Diagnosis:
     hints = _output_hints(v)
     evidence = [hint.text for hint in hints]
     kills = v.cg_kills
+    # The counter covers every process of the cgroup over the whole run. Only a kill just
+    # before the end, or a message about a lost worker at the end, ties it to this exit.
+    told = any(hint.kind == "worker" and v.near_end(hint.t) for hint in hints)
+    if not (told and v.tied(kills)):
+        stopped = _stopped(v, code)
+        if stopped is not None:
+            return stopped
     if kills is not None and kills.rise > 0:
-        # The counter covers every process of the cgroup over the whole run. Only a kill just
-        # before the end, or a message about a lost worker at the end, ties it to this exit.
-        told = any(hint.kind == "worker" and v.near_end(hint.t) for hint in hints)
-        if v.tied(kills) or told:
+        if v.tied(kills, OOM_NEAR) or told:
             line = f"the command itself was not killed: it exited with code {code}"
             if kills.rise_t is not None and v.end is not None and kills.rise_t < v.end:
                 line += f", {fmt_secs(v.end - kills.rise_t)} after the OOM-kill counter rose"
@@ -1899,13 +2064,8 @@ def _exit_code(v: _View, code: int) -> Diagnosis:
         f"The command ended by itself with exit code {code}. Nothing killed it: its own "
         "error output is the place to look."
     )
-    return _make(
-        v,
-        "exit-code",
-        summary,
-        None,
-        evidence=evidence + [line for line in (_trend(v),) if line],
-    )
+    evidence += [line for line in (note, *_signal_lines(v), _trend(v)) if line]
+    return _make(v, "exit-code", summary, None, evidence=evidence, unseen=[CAUGHT_UNSEEN])
 
 
 def _running_elsewhere(v: _View) -> Diagnosis:
@@ -1966,7 +2126,10 @@ def classify(rec: Record, now: float | None = None) -> Diagnosis:
     if sig is not None:
         return _signalled(v, str(ex.get("name") or f"signal {sig}"), wrapped=False)
     if code == 0:
-        note = []
+        stopped = _stopped(v, 0)
+        if stopped is not None:
+            return stopped
+        note = _signal_lines(v)
         if v.cg_kills is not None and v.cg_kills.rise > 0:
             note.append(
                 f"{v.name('oom_kill')} rose by {v.cg_kills.rise} during the run: a process of "
@@ -1975,7 +2138,17 @@ def classify(rec: Record, now: float | None = None) -> Diagnosis:
         return _make(v, "ok", "The command exited with code 0.", None, evidence=note)
     if isinstance(code, int) and code - 128 == SIGKILL:
         return _killed(v, wrapped=True)
+    if not isinstance(code, int):
+        return _exit_code(v, -1)
     names = {**SIGNAL_NUMBERS, **(MACOS_SIGNAL_NUMBERS if v.mac else LINUX_SIGNAL_NUMBERS)}
-    if isinstance(code, int) and code - 128 in names:
-        return _signalled(v, names[code - 128], wrapped=True)
-    return _exit_code(v, code if isinstance(code, int) else -1)
+    name = names.get(code - 128)
+    if name is None or _stop_gap(v) is not None:
+        return _exit_code(v, code)
+    if name == "SIGHUP":
+        # A hangup of the terminal or the session reaches whykilled as well.
+        note = (
+            "129 is also the code for a process that SIGHUP ended (128 + 1), but no SIGHUP "
+            "reached whykilled, and some programs, such as git, use it for a wrong option"
+        )
+        return _exit_code(v, code, note)
+    return _signalled(v, name, wrapped=True)

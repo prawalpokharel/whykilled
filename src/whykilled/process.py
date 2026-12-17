@@ -1,14 +1,18 @@
-"""Start the command and whykilled's helper processes, and end the helpers again."""
+"""Start the command and whykilled's helper processes, and end the helpers again.
+
+Also: change what `ps`, `pgrep` and `pkill` see as the command line of a process.
+"""
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
 import shutil
 import signal
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 PR_SET_PDEATHSIG = 1
 
@@ -26,6 +30,68 @@ def prctl():
     func.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
     func.restype = ctypes.c_int
     return func
+
+
+def _fit(words: Sequence[str], room: int) -> bytes:
+    """The words as the kernel keeps a command line, in `room` bytes. The last one is left
+    out when it does not fit."""
+    parts = [os.fsencode(word) for word in words]
+    if len(parts) > 1 and len(b"\0".join(parts)) >= room:
+        parts.pop()
+    return b"\0".join(parts)[: room - 1].ljust(room, b"\0")
+
+
+def _retitle_linux(words: Sequence[str], name: str) -> bool:
+    with open("/proc/self/cmdline", "rb") as fh:
+        block = fh.read()
+    with open("/proc/self/stat", "rb") as fh:
+        start = int(fh.read().rpartition(b")")[2].split()[45])  # arg_start
+    new = _fit(words, len(block))
+    # A write to a wrong address is an error here, and not a crash.
+    memory = os.open("/proc/self/mem", os.O_RDWR)
+    try:
+        if not block or os.pread(memory, len(block), start) != block:
+            return False
+        os.pwrite(memory, new, start)
+    finally:
+        os.close(memory)
+    with contextlib.suppress(OSError), open("/proc/self/comm", "w") as fh:
+        fh.write(name)
+    with open("/proc/self/cmdline", "rb") as fh:
+        return fh.read().rstrip(b"\0") == new.rstrip(b"\0")
+
+
+def _retitle_mac(words: Sequence[str]) -> bool:
+    import ctypes
+
+    libc = ctypes.CDLL(None)
+    libc._NSGetArgc.restype = ctypes.POINTER(ctypes.c_int)
+    libc._NSGetArgv.restype = ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))
+    block, start, end = b"", 0, 0
+    for word in libc._NSGetArgv().contents[: libc._NSGetArgc().contents.value]:
+        if start and word != end:
+            return False  # the arguments are not one block of memory
+        start = start or word
+        block += ctypes.string_at(word) + b"\0"
+        end = start + len(block)
+    if not block:
+        return False
+    ctypes.memmove(start, _fit(words, len(block)), len(block))
+    return True
+
+
+def retitle(words: Sequence[str], name: str = "whykilled") -> bool:
+    """Make these words the command line that other programs see for this process. Linux
+    also gets `name` as the process name. False if it did not work.
+
+    `pkill -f` goes by the command line and reaches every process that has the pattern in it.
+    """
+    try:
+        if sys.platform.startswith("linux"):
+            return _retitle_linux(words, name)
+        return sys.platform == "darwin" and _retitle_mac(words)
+    except Exception:  # whatever this system does not have: the command line stays
+        return False
 
 
 def signal_name(sig: int) -> str:

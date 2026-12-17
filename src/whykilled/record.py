@@ -416,26 +416,33 @@ class SampleLog:
 
 
 class OutputRing:
-    """The most recent output of the job, in two files that are overwritten in turn."""
+    """The most recent output of the job, in two files that are overwritten in turn.
+
+    Both stay open. A file that is opened anew and cut to nothing each time costs far more,
+    because ext4 then writes it to the disk when it is closed.
+    """
 
     PIECE = 8192  # characters of output per stored line
 
     def __init__(self, run_dir: Path, seg_bytes: int = 65536) -> None:
-        self.run_dir = run_dir
         self.seg_bytes = seg_bytes
         self.seq = 0
-        self.fd = -1
-        self.nbytes = 0
-        self._open()
+        self.fds: list[int] = []
+        try:
+            for idx in (0, 1):
+                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+                self.fds.append(os.open(run_dir / f"output.{idx}.jsonl", flags, 0o600))
+            self._next()
+        except OSError:
+            self.close()
+            raise
 
-    def _open(self) -> None:
-        path = self.run_dir / f"output.{self.seq & 1}.jsonl"
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND, 0o600)
-        if self.fd >= 0:
-            os.close(self.fd)
-        self.fd = fd
+    def _next(self) -> None:
+        """Go on in the other file."""
+        self.fd = self.fds[self.seq & 1]
+        os.ftruncate(self.fd, 0)
         head = _dumps({"seq": self.seq})
-        os.write(fd, head)
+        os.write(self.fd, head)
         self.nbytes = len(head)
         self.seq += 1
 
@@ -447,13 +454,12 @@ class OutputRing:
             os.write(self.fd, data)
             self.nbytes += len(data)
             if self.nbytes > self.seg_bytes:
-                self._open()
+                self._next()
 
     def close(self) -> None:
-        if self.fd >= 0:
+        while self.fds:
             with contextlib.suppress(OSError):
-                os.close(self.fd)
-            self.fd = -1
+                os.close(self.fds.pop())
 
 
 class RunWriter:
@@ -745,6 +751,7 @@ _EVENT_FIELDS = {
     "core": lambda v: v if isinstance(v, bool) else None,
     "tty": lambda v: v if isinstance(v, bool) else None,
     "running": lambda v: v if isinstance(v, bool) else None,
+    "crashed": lambda v: v if _ints(v) else None,
     "name": _text,
     "scope": _text,
     "to": _text,
@@ -754,6 +761,10 @@ _EVENT_FIELDS = {
     "error": _text,
     **_READINGS,
 }
+
+
+def _ints(value: object) -> bool:
+    return isinstance(value, list) and all(_int(item) is not None for item in value)
 
 
 def _event(row: dict) -> dict | None:
@@ -782,8 +793,11 @@ def _sample(row: dict) -> dict | None:
         value = check(row.get(key))
         if value is not None:
             out[key] = value
+    took = _number(row.get("took"))
+    if took is not None and took >= 0:
+        out["took"] = took
     shm = row.get("shm")
-    if isinstance(shm, list) and len(shm) == 2 and all(_int(v) is not None for v in shm):
+    if isinstance(shm, list) and len(shm) == 2 and _ints(shm):
         out["shm"] = shm
     return out
 
@@ -811,7 +825,7 @@ def _meta(raw: dict | None) -> dict:
         number = _number(raw.get(key))
         if number is not None and number >= 0:
             out[key] = number
-    for key in ("pid1", "line_buffer", "faulthandler", "pdeathsig", "no_gpu"):
+    for key in ("pid1", "line_buffer", "faulthandler", "pdeathsig", "guarded", "no_gpu"):
         if isinstance(raw.get(key), bool):
             out[key] = raw[key]
     capture = raw.get("capture")
@@ -955,18 +969,21 @@ def _read_py(run_dir: Path) -> dict[int, PyRecord]:
         if match:
             pids.add(int(match.group(1)))
     for pid in sorted(pids):
-        parts: list[tuple[int, dict, PyRecord]] = []
+        parts: list[tuple[float, int, dict, PyRecord]] = []
         for idx in (0, 1):
             found = _parse_py_segment(run_dir / f"py-{pid}.{idx}")
             if found is not None:
-                seq = _int(found[0].get("seq"))
-                parts.append((idx if seq is None else seq, *found))
+                born, seq = _time(found[0].get("born")), _int(found[0].get("seq"))
+                parts.append((born or 0.0, idx if seq is None else seq, *found))
         if not parts:
             continue
-        parts.sort(key=lambda item: item[0])
-        newest = parts[-1][1]
+        # A program that restarts itself with os.execv() keeps its pid and begins a new ring.
+        # What is left of the old one says nothing about the program that ran last.
+        parts.sort(key=lambda item: item[:2])
+        parts = [part for part in parts if part[0] == parts[-1][0]]
+        newest = parts[-1][2]
         argv = newest.get("argv")
-        starts = [t for t in (_time(p[1].get("t")) for p in parts) if t is not None]
+        starts = [t for t in (_time(p[2].get("t")) for p in parts) if t is not None]
         interval = _number(newest.get("interval"))
         rec = PyRecord(
             pid=pid,
@@ -978,7 +995,7 @@ def _read_py(run_dir: Path) -> dict[int, PyRecord]:
             interval=interval if interval is not None and interval > 0 else None,
             forked_from=_int(newest.get("forked_from")),
         )
-        for _seq, _header, part in parts:
+        for _born, _seq, _header, part in parts:
             rec.samples.extend(part.samples)
             rec.names.update(part.names)
             if part.exit_t is not None:
@@ -1013,6 +1030,10 @@ def load_record(path: Path) -> Record:
     path = Path(path)
     events = [ev for ev in map(_event, _read_jsonl(path / "events.jsonl")) if ev is not None]
     samples = [s for s in map(_sample, _read_jsonl(path / "samples.jsonl")) if s is not None]
+    faults = _read_faults(path)
+    crashed = [ev["crashed"] for ev in events if ev["k"] == "end" and ev.get("crashed") is not None]
+    if crashed:  # a process that outlived the run can crash later, which is not part of it
+        faults = {pid: text for pid, text in faults.items() if pid in crashed[-1]}
     return Record(
         path=path,
         meta=_meta(_load_meta(path / "meta.json")),
@@ -1020,5 +1041,5 @@ def load_record(path: Path) -> Record:
         samples=samples,
         output=_read_output(path),
         py=_read_py(path),
-        faults=_read_faults(path),
+        faults=faults,
     )

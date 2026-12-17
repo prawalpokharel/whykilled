@@ -198,6 +198,18 @@ def test_output_ring_keeps_the_recent_output_within_two_segments(tmp_path):
     assert lines[-1].t == 1099.0
 
 
+def test_a_lot_of_output_opens_no_file_again(tmp_path, monkeypatch):
+    writer = RunWriter(tmp_path, output_bytes=2000)
+    opened = []
+    monkeypatch.setattr(os, "open", lambda *args, **more: opened.append(args))
+    for i in range(1000):
+        writer.out("o", f"line {i:04d}\n".encode(), 100.0 + i)
+    monkeypatch.undo()
+    assert opened == []
+    writer.close()
+    assert load_record(tmp_path).output["o"][-1].text == "line 0999"
+
+
 def test_one_very_large_read_still_ends_each_segment_near_its_size(tmp_path):
     writer = RunWriter(tmp_path, output_bytes=65536)
     block = "".join(f"line {i:06d} " + "x" * 40 + "\n" for i in range(6000))
@@ -418,9 +430,10 @@ def test_a_record_file_that_cannot_be_read_is_an_error_and_not_an_empty_file(tmp
 # ------------------------------------------------------------------------ stack records
 
 
-def _segment(path, seq, lines):
+def _segment(path, seq, lines, **more):
     header = {"v": 1, "pid": 4242, "ppid": 1, "seq": seq, "t": 50.0 + seq, "interval": 0.1}
     header["argv"] = ["python", "train.py"]
+    header.update(more)
     path.write_text("H " + json.dumps(header) + "\n" + "".join(line + "\n" for line in lines))
 
 
@@ -458,6 +471,28 @@ def test_stack_segments_are_joined_in_order(tmp_path):
     # Code ids are per segment: id 0 means "<module>" in the older one.
     assert rec.samples[0].threads[7][0].func == "<module>"
     assert rec.exit_t is None
+
+
+def test_stacks_of_a_program_that_restarted_itself_are_those_of_the_last_start(tmp_path):
+    # os.execv() keeps the pid: the new program writes segment 0, and segment 1 of the one
+    # before it, with higher numbers, is still there.
+    before = ['C [0, "/app/old.py", "wait", 1]', "S 70.000 7=0:10"]
+    _segment(tmp_path / "py-4242.1", 9, before, born=50.0, argv=["python", "old.py"])
+    after = ['C [0, "/app/new.py", "work", 1]', "S 71.000 8=0:20"]
+    _segment(tmp_path / "py-4242.0", 0, after, born=70.5, argv=["python", "new.py"])
+    rec = load_record(tmp_path).py[4242]
+    assert rec.argv == ["python", "new.py"]
+    assert [(s.t, s.threads[8][0].func) for s in rec.samples] == [(71.0, "work")]
+
+
+def test_crash_stacks_from_after_the_run_are_not_part_of_it(tmp_path):
+    crash = "Fatal Python error: Segmentation fault\n\nStack\n"
+    for pid in (10, 20):
+        (tmp_path / f"fault-{pid}.txt").write_text(crash)
+    assert set(load_record(tmp_path).faults) == {10, 20}  # nothing says which came later
+    end = {"t": 60.0, "k": "end", "crashed": [10]}
+    (tmp_path / "events.jsonl").write_text(json.dumps(end) + "\n")
+    assert set(load_record(tmp_path).faults) == {10}
 
 
 def test_stack_record_exit_marker_and_garbage(tmp_path):
