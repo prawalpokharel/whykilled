@@ -610,14 +610,20 @@ def test_output_written_after_the_command_ended_still_arrives(base):
 # leader's own group is orphaned, and the kernel discards terminal stops sent to an
 # orphaned group, so whykilled has to run under a shell like this for Ctrl-Z to work.
 JOB_SHELL = """
-import os, signal, sys
+import os, signal, sys, time
 
 QUIET = ("SIGTTOU", "SIGTTIN", "SIGTSTP", "SIGINT", "SIGQUIT")
 for name in QUIET:
     signal.signal(getattr(signal, name), signal.SIG_IGN)
 pid = os.fork()
 if pid == 0:
-    os.setpgid(0, 0)
+    # The shell and the job both put the job into a group of its own, whichever comes first.
+    # On macOS the call of one can fail while that of the other is under way.
+    while os.getpgrp() != os.getpid():
+        try:
+            os.setpgid(0, 0)
+        except PermissionError:
+            time.sleep(0.001)
     os.tcsetpgrp(0, os.getpid())
     for name in QUIET:
         signal.signal(getattr(signal, name), signal.SIG_DFL)
@@ -625,7 +631,9 @@ if pid == 0:
 try:
     os.setpgid(pid, pid)
 except OSError:
-    pass  # the job did it first
+    pass  # the job did it first, or is at it
+while os.getpgid(pid) != pid:
+    time.sleep(0.001)
 os.tcsetpgrp(0, pid)
 print("shell: job", pid, flush=True)
 while True:
