@@ -1000,8 +1000,9 @@ def _finite_float(text: str) -> float:
     return value
 
 
-def _parse_py_segment(data: bytes) -> tuple[dict, PyRecord] | None:
-    """The header of one file of the ring, and what the file holds."""
+def _parse_py_segment(data: bytes) -> tuple[dict, PyRecord, float | None] | None:
+    """The header of one file of the ring, what the file holds, and the time on its last
+    whole line that has one."""
     lines = data.decode("ascii", "replace").split("\n")
     lines.pop()  # empty after a complete last line, a torn line otherwise
     header: dict | None = None
@@ -1081,7 +1082,7 @@ def _parse_py_segment(data: bytes) -> tuple[dict, PyRecord] | None:
                 part.no_room.append((after, t))
                 failed = False
             seen = t
-    return None if header is None else (header, part)
+    return None if header is None else (header, part, seen)
 
 
 def _read_py(run_dir: Path) -> dict[int, PyRecord]:
@@ -1098,14 +1099,14 @@ def _read_py(run_dir: Path) -> dict[int, PyRecord]:
     for pid in sorted(pids):
         files = [_read_bytes(run_dir / f"py-{pid}.{idx}") for idx in (0, 1)]
         cut = any(map(_cut_short, files))
-        parts: list[tuple[float, int, dict, PyRecord]] = []
+        parts: list[tuple[float, int, dict, PyRecord, float | None]] = []
         for idx, data in enumerate(files):
             found = _parse_py_segment(data or b"")
             if found is not None:
                 born, seq = _time(found[0].get("born")), _int(found[0].get("seq"))
                 parts.append((born or 0.0, idx if seq is None else seq, *found))
         if not parts:  # not one whole header: the hook had no room for it, or no time
-            begun = [data for data in files if data and data.startswith(b"H {")]
+            begun = [data for data in files if data and data.startswith((b"H {", b"\0\nH {"))]
             torn = any(_cut_short(data) or b"\0" in data for data in begun)
             if torn or (not any(files) and files != [None, None]):
                 records[pid] = PyRecord(pid, cut=torn)
@@ -1129,7 +1130,13 @@ def _read_py(run_dir: Path) -> dict[int, PyRecord]:
             forked_from=_int(newest.get("forked_from")),
             cut=cut,
         )
-        for _born, _seq, _header, part in parts:
+        before: tuple[int, float | None] | None = None
+        for _born, seq, _header, part, seen in parts:
+            if part.no_room and part.no_room[0][0] is None and before and before[0] == seq - 1:
+                # The start of this segment found no room: the mark is in front of it. That
+                # write came after the last line of the segment before.
+                part.no_room[0] = (before[1], part.no_room[0][1])
+            before = (seq, seen)
             rec.samples.extend(part.samples)
             rec.names.update(part.names)
             rec.no_room.extend(part.no_room)

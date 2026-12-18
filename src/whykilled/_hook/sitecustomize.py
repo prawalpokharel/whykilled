@@ -121,8 +121,11 @@ def _open(path, more=0):
     for number in range(_highest(), low, -1):
         try:
             os.fstat(number)
-        except OSError:  # it is free
-            fd = number
+        except OSError as exc:
+            if _from_program(exc):  # a handler's, which says nothing about the number
+                _close([(low, st.st_dev, st.st_ino)])
+                raise
+            fd = number  # it is free
             os.dup2(low, fd, False)
             break
     if fd != low:
@@ -136,7 +139,9 @@ def _highest():
     """The highest number to use. A process may have fewer files open than that."""
     try:
         most = os.sysconf("SC_OPEN_MAX")
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        if _from_program(exc):
+            raise
         most = 0
     return min(most - 1, HIGH_FD) if most > 0 else HIGH_FD
 
@@ -147,7 +152,9 @@ def _owned(fd, dev, ino):
         return False
     try:
         st = os.fstat(fd)
-    except OSError:
+    except OSError as exc:
+        if _from_program(exc):
+            raise
         return False
     return st.st_ino == ino and st.st_dev == dev
 
@@ -329,6 +336,8 @@ class _Sampler(object):
         try:
             self.next_segment()
         except OSError as exc:  # no room on the disk, so far
+            if _from_program(exc):
+                raise
             _debug("segment failed: %r" % (exc,))
 
     def forget(self):
@@ -342,24 +351,19 @@ class _Sampler(object):
     def next_segment(self):
         """Go on in the other file.
 
-        When the disk had no room for the start of that file, write() comes back here after
-        the next line that got in. That line stays, with the mark of the failed write before
-        it, and the start follows it.
+        When the disk has no room for the start of that, begin() tries it again before the
+        next line is made. The file is emptied each time, so a start that found room for a
+        part of itself takes none of the room that the program frees.
         """
         again = self.file is self.files[self.seq & 1]  # its start found no room
         self.file = self.files[self.seq & 1]
         if not _owned(*self.file):
             self.lost = time.monotonic()
             return
-        failed = self.torn  # a write after the last whole line found no room
-        kept = 0
-        if again:  # the lines in it stay, and so does what has been noted for them
-            kept = self.nbytes - self.seg_bytes
-        else:
-            os.ftruncate(self.file[0], 0)
-            self.forget()
-        self.torn = False
-        self.nbytes = self.seg_bytes + kept  # so that write() comes back here if this fails
+        failed = self.torn or again  # a write after the last whole line found no room
+        os.ftruncate(self.file[0], 0)
+        self.forget()
+        self.torn = failed  # so the start begins with the mark of that: it came before
         head = {
             "v": 1,
             "pid": self.pid,
@@ -376,9 +380,16 @@ class _Sampler(object):
             head["forked_from"] = self.forked_from
         data = ("H " + _json(head) + "\n").encode("ascii", "backslashreplace")
         self.append(data)
-        self.nbytes = kept + len(data)
+        # The start does not count. One with a long command line, as xargs makes them, would
+        # leave no room in the segment, and the start of the next one would come at each line.
+        self.nbytes = 0
         self.seq += 1
-        self.torn = failed  # so the next line begins with the mark of that
+
+    def begin(self):
+        """Try the start of this file again if it found no room. That comes before a line is
+        made for the file, which then has a later time and refers to what is noted for it."""
+        if self.lost is None and len(self.files) == 2 and self.file is self.files[self.seq & 1]:
+            self.next_segment()
 
     def append(self, data):
         """Write whole lines. The disk may have room for a part of them only, or for none."""
@@ -433,10 +444,12 @@ class _Sampler(object):
     def note(self, reason):
         """Record once that no samples are taken from here on."""
         if self.noted != reason:
+            self.begin()
             self.write("N %.3f %s\n" % (time.time(), reason))
             self.noted = reason  # after the write, which may start a new segment
 
     def sample(self, lag=0.0):
+        self.begin()
         now = time.time()
         if sys.version_info < (3, 15) and _crowded():
             self.note("interpreters")
@@ -522,7 +535,11 @@ class _Sampler(object):
             now = clock()
             if now >= look:
                 look = now + RUN_CHECK
-                if _run_over():
+                try:
+                    over = _run_over()
+                except Exception:  # of a function of the program in place of os.stat
+                    over = False
+                if over:
                     self.finished = True
                     return
             lag = now - due
@@ -613,6 +630,7 @@ class _Sampler(object):
         if over:
             return
         try:
+            self.begin()
             self.write("X %.3f\n" % time.time())
         except Exception:
             pass
@@ -641,45 +659,70 @@ def _run_over():
     of this module's copy."""
     try:
         os.stat(_STATE["home"])
-    except FileNotFoundError:
-        return True
-    except OSError:
-        pass  # no permission to look, as after os.setuid()
+    except OSError as exc:
+        if _from_program(exc):
+            raise
+        # Gone, or no permission to look, as after os.setuid().
+        return isinstance(exc, FileNotFoundError)
     return False
+
+
+# The functions of os that this module calls in the midst of the program's work. A program
+# can put functions of its own in their place, as eventlet and pyfakefs do.
+_OS_CALLS = (
+    "getpid",
+    "open",
+    "stat",
+    "fstat",
+    "dup2",
+    "close",
+    "write",
+    "ftruncate",
+    "getppid",
+    "sysconf",
+)
+
+
+def _code_of(function):
+    """The code that a call of `function` runs first, if that is Python code."""
+    for _ in range(4):  # a method in a partial, say
+        code = getattr(function, "__code__", None)
+        if code is not None or not callable(function):
+            return code
+        if isinstance(function, partial):
+            function = function.func
+        else:  # a method, or an object of a class with a __call__ method
+            method = getattr(type(function), "__call__", None)  # noqa: B004 (not a test)
+            function = getattr(function, "__func__", None) or method
+    return None
 
 
 def _from_program(exc):
     """Was it raised by a signal handler of the program that ran in the midst of this
     module's code? Such an exception is the program's, and must get there.
 
-    What a function raises that this module called is this module's, even when the program
-    has put a function of its own in place of os.open, say, or refuses the call in an audit
-    hook. A handler tells itself apart: it is passed the frame that it interrupted.
+    It comes from a frame of the program then. But this module also calls functions of
+    the program, those in place of ones of os, and what they raise is this module's,
+    unless a handler of the program ran in them.
     """
     trace = exc.__traceback__
+    while trace is not None and trace.tb_frame.f_globals is globals():
+        trace = trace.tb_next
+    if trace is None:
+        return False  # raised here, or by C code that was called from here
+    if trace.tb_frame.f_code not in set(_code_of(getattr(os, name, None)) for name in _OS_CALLS):
+        return True
+    handlers = set()
+    valid = getattr(_signal, "valid_signals", None)
+    for signum in valid() if valid else range(1, _signal.NSIG):
+        try:
+            handlers.add(_code_of(_signal.getsignal(signum)))
+        except (OSError, ValueError):
+            pass
     while trace is not None:
-        frame = trace.tb_frame
-        if frame.f_globals is not globals() and _interrupted(frame):
+        if trace.tb_frame.f_code in handlers:
             return True
         trace = trace.tb_next
-    return False
-
-
-def _interrupted(frame):
-    """Was the frame below `frame` passed to it, as a signal handler gets the one it ran in?"""
-    below = frame.f_back
-    if below is None:
-        return False
-    code = frame.f_code
-    count = code.co_argcount + code.co_kwonlyargcount + (code.co_flags & 0x04 != 0)  # *args
-    values = frame.f_locals
-    for name in code.co_varnames[:count]:
-        try:
-            value = values[name]
-        except KeyError:  # deleted
-            continue
-        if value is below or (type(value) is tuple and any(item is below for item in value)):
-            return True
     return False
 
 
@@ -740,8 +783,9 @@ def _start_in_child(old):
             _STATE["sampler"] = None  # it has no files to write to: as if there were none
             try:
                 _close(new.files)
-            except OSError:
-                pass
+            except OSError as error:
+                if _from_program(error):
+                    raise
 
 
 _CALL = (lambda real, args, kwargs: real(*args, **kwargs)).__code__

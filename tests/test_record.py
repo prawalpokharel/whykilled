@@ -588,11 +588,12 @@ def test_a_record_file_that_cannot_be_read_is_an_error_and_not_an_empty_file(tmp
 # ------------------------------------------------------------------------ stack records
 
 
-def _segment(path, seq, lines, **more):
+def _segment(path, seq, lines, before="", **more):
     header = {"v": 1, "pid": 4242, "ppid": 1, "seq": seq, "t": 50.0 + seq, "interval": 0.1}
     header["argv"] = ["python", "train.py"]
     header.update(more)
-    path.write_text("H " + json.dumps(header) + "\n" + "".join(line + "\n" for line in lines))
+    text = "H " + json.dumps(header) + "\n" + "".join(line + "\n" for line in lines)
+    path.write_text(before + text)
 
 
 def test_stack_segments_are_joined_in_order(tmp_path):
@@ -680,6 +681,21 @@ def test_the_stack_record_marks_where_a_write_found_no_room(tmp_path):
     assert load_record(tmp_path).py[4242].no_room == [(61.0, 62.0), (51.0, 65.0)]
 
 
+def test_a_mark_in_front_of_a_segment_start_is_placed_after_the_segment_before(tmp_path):
+    # The hook tries a start that found no room again before the next line, and the mark of
+    # the failure is in front of it. The reader took it for one from before the first sample.
+    stacks = ['C [0, "/app/a.py", "f", 1]', "S 61.000 7=0:3"]
+    _segment(tmp_path / "py-4242.0", 0, stacks)
+    _segment(tmp_path / "py-4242.1", 1, [stacks[0], "S 66.000 7=0:4"], before="\0\n", t=65.0)
+    assert load_record(tmp_path).py[4242].no_room == [(61.0, 65.0)]
+    # The first segment of a process has none before it, and neither has one whose segment
+    # before is gone: such a mark can be from any time before the start.
+    for seq in (0, 3):
+        (tmp_path / "py-4242.0").write_text("")
+        _segment(tmp_path / "py-4242.1", seq, stacks, before="\0\n", t=60.0)
+        assert load_record(tmp_path).py[4242].no_room == [(None, 60.0)]
+
+
 def test_a_stack_record_that_a_full_disk_has_ended_is_noticed(tmp_path):
     path = tmp_path / "py-4242.0"
     stacks = ['C [0, "/app/a.py", "f", 1]', "S 61.000 7=0:3"]
@@ -701,6 +717,7 @@ def test_a_stack_record_that_a_full_disk_has_ended_is_noticed(tmp_path):
         ("", False),  # it was ended at once, or there was no room for a line
         ('H {"v": 1, "pid": 42', True),
         ('H {"v": 1, "pid": 42\0\nS 1.000 7=\n', True),  # the hook writes it anew next time
+        ('\0\nH {"v": 1, "pid": 42', True),  # and with the mark of the try before
     ],
 )
 def test_a_process_whose_stacks_found_no_room_at_all_is_in_the_record(tmp_path, start, cut):

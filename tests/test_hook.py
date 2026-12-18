@@ -177,10 +177,20 @@ while time.time() < end:
 FULL_DISK = """
 import itertools, os, time
 
-write, full, tries = os.write, False, itertools.count(1)
+write, full, tries = os.write, [], itertools.count(1)
+
+def no_room(data):
+    # For the samples taken while the program is in meanwhile(), by the time on the line: one
+    # that was taken just before can still be on its way when the program has gone on. That
+    # time is rounded to a millisecond.
+    last = bytes(data).rstrip(b"\\n").rpartition(b"\\n")[2]
+    if not full or last[:2] not in (b"S ", b"= "):
+        return False
+    taken = float(last.split(b" ")[1])
+    return full[0] - 0.001 <= taken and (len(full) == 1 or taken < full[1] + 0.001)
 
 def on_a_full_disk(fd, data):
-    if fd < 3 or not full:
+    if fd < 3 or not no_room(data):
         return write(fd, data)
     room = next(tries) * 7 % 400
     if room < len(data):
@@ -203,9 +213,9 @@ def after():
     os.kill(os.getpid(), 9)
 
 before()
-full = True
+full.append(time.time())
 meanwhile()
-full = False
+full.append(time.time())
 after()
 """
 
@@ -395,6 +405,8 @@ class Timeout(Exception):
     pass
 
 def handler(signum, frame):
+    if sys.argv[2:] == ["deletes its arguments"]:
+        del signum, frame  # unused, as some style guides have it
     raise Timeout
 
 signal.signal(signal.SIGALRM, handler)
@@ -427,9 +439,21 @@ print("samplers:", samplers())
 )
 
 
-@pytest.mark.parametrize("where", ["before", "starting", "started", "child"])
-def test_what_a_signal_handler_raises_during_a_fork_reaches_the_program(tmp_path, where):
-    done, run_dir = run_script(tmp_path, INTERRUPTED_FORK, where)
+@pytest.mark.parametrize(
+    "where, handler",
+    [
+        ("before", "plain"),
+        ("starting", "plain"),
+        ("started", "plain"),
+        ("child", "plain"),
+        # For a while the hook told a handler by the frame that it is passed, and dropped what
+        # one raised that had deleted its arguments. The parent's sampler had no thread then.
+        ("starting", "deletes its arguments"),
+        ("child", "deletes its arguments"),
+    ],
+)
+def test_what_a_signal_handler_raises_during_a_fork_reaches_the_program(tmp_path, where, handler):
+    done, run_dir = run_script(tmp_path, INTERRUPTED_FORK, where, handler)
     assert done.returncode == 0 and done.stderr == "", done.stderr
     process = "child" if where == "child" else "parent"
     assert done.stdout == (
@@ -532,6 +556,8 @@ class Timeout(Exception):
     pass
 
 def handler(signum, frame):
+    if sys.argv[2:] == ["deletes its arguments"]:
+        del signum, frame  # unused, as some style guides have it
     raise Timeout
 
 signal.signal(signal.SIGALRM, handler)
@@ -575,6 +601,76 @@ def test_a_child_is_sampled_although_a_signal_handler_raised_as_it_began(tmp_pat
     records = load_record(run_dir).py.values()
     child = next(rec for rec in records if rec.forked_from is not None)
     assert len(child.samples) >= 3
+
+
+def test_what_a_handler_raises_is_the_program_s_although_it_deleted_its_arguments(tmp_path):
+    # For a while the hook told a handler apart by the frame that it is passed, and dropped what
+    # a handler raised that had deleted its arguments.
+    done, _ = run_script(
+        tmp_path, CHILD_INTERRUPTED, "opening", "deletes its arguments", flags=("-W", "ignore")
+    )
+    assert (done.returncode, done.stderr) == (0, ""), done.stderr
+    assert done.stdout == "raised in the child\nchild: 1 True 0\nparent: 1\n"
+
+
+TIMEOUT_IN_THE_HOOK = (
+    COUNTS_SAMPLERS
+    + """
+import functools, itertools
+
+def handler(signum, frame):
+    raise TimeoutError("the program's own time limit")
+
+signal.signal(signal.SIGALRM, handler)
+parent, name, fired = os.getpid(), sys.argv[1], []
+real = getattr(os, name)
+if name == "getppid":
+    # C code only: the handler runs in a frame of the hook.
+    once = itertools.chain(
+        map(signal.raise_signal, [signal.SIGALRM]),
+        itertools.starmap(real, itertools.repeat(())),
+    )
+    stand_in = functools.partial(next, once)
+else:
+    def stand_in(*args):
+        if os.getpid() != parent and not fired:
+            fired.append(True)
+            signal.raise_signal(signal.SIGALRM)
+        return real(*args)
+setattr(os, name, stand_in)
+try:
+    pid, raised = os.fork(), None
+except TimeoutError as exc:
+    pid, raised = 0, exc
+setattr(os, name, real)
+if pid == 0:
+    print("child:", repr(raised), samplers(), flush=True)
+    os._exit(0)
+os.waitpid(pid, 0)
+print("parent:", samplers())
+"""
+)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "getppid",  # as the first segment of the child begins
+        "fstat",  # as the files of the parent are closed
+        "stat",  # as the child looks whether the run is over
+    ],
+)
+def test_a_timeout_error_of_a_handler_in_the_midst_of_the_hook_is_the_program_s(tmp_path, name):
+    # TimeoutError is an OSError, and the hook took it for an error of its own files.
+    done, _ = run_script(
+        tmp_path,
+        TIMEOUT_IN_THE_HOOK,
+        name,
+        flags=("-W", "ignore"),
+        WHYKILLED_STACK_BYTES="10000000",  # no segment begins in the parent
+    )
+    assert (done.returncode, done.stderr) == (0, ""), done.stderr
+    assert done.stdout == 'child: TimeoutError("the program\'s own time limit") 1\nparent: 1\n'
 
 
 def test_a_child_whose_files_cannot_be_opened_is_not_sampled(tmp_path):
@@ -675,18 +771,15 @@ def test_a_segment_whose_start_found_no_room_keeps_the_mark_of_it(tmp_path):
 
 
 EXIT_AFTER_A_FULL_DISK = """
-import errno, os, sys, time
+import errno, os, time
 
 write, state = os.write, {"armed": True, "failing": False}
 
 def on_a_full_disk(fd, data):
-    data = bytes(data)
-    if state["armed"] and data[:3] == b"H {":  # the disk fills as the next segment begins
+    if state["armed"] and bytes(data[:3]) == b"H {":  # the disk fills as a segment begins
         state["armed"], state["failing"] = False, True
     if state["failing"]:
-        if data.lstrip(b"\\0\\n")[:2] != b"X ":
-            raise OSError(errno.ENOSPC, "No space left on device")
-        state["failing"] = sys.argv[1] == "for the exit mark only"
+        raise OSError(errno.ENOSPC, "No space left on device")
     return write(fd, data)
 
 def deep(n):
@@ -700,29 +793,123 @@ began = time.monotonic()
 while time.monotonic() < began + 0.3:
     deep(30)
 print(state["failing"])
+state["failing"] = False  # the program frees room as it ends
 """
 
 
-@pytest.mark.parametrize("room", ["again", "for the exit mark only"])
-def test_the_first_line_that_gets_in_after_a_segment_found_no_room_stays(tmp_path, room):
+def test_the_first_line_that_gets_in_after_a_segment_found_no_room_stays(tmp_path):
     # The hook began the segment anew in the same file once a line had got in, and emptied the
-    # file. The exit mark was lost when it was that line. When the disk had no room for the
-    # start after it, the reader passed over the file.
+    # file. The exit mark was lost when it was that line. The start is tried before a line now.
     done, run_dir = run_script(
         tmp_path,
         EXIT_AFTER_A_FULL_DISK,
-        room,
         WHYKILLED_STACK_BYTES="4096",
         WHYKILLED_STACK_INTERVAL="0.01",
     )
     assert (done.returncode, done.stdout, done.stderr) == (0, "True\n", ""), done.stderr
-    (newest,) = [
-        path.read_bytes() for path in run_dir.glob("py-*") if path.read_bytes()[:1] != b"H"
-    ]
-    assert newest.startswith(b"\0\nX ") and (b"\nH {" in newest) == (room == "again"), newest
+    (newest,) = [path.read_bytes().split(b"\n") for path in run_dir.glob("py-*.1")]
+    assert newest[0] == b"\0" and newest[1].startswith(b"H {"), newest
+    assert [line[:2] for line in newest[2:] if line[:2] == b"X "] == [b"X "], newest
     (rec,) = load_record(run_dir).py.values()
-    assert rec.exit_t is not None and rec.samples and rec.exit_t > rec.samples[-1].t
-    assert any(b == rec.exit_t for a, b in rec.no_room), rec.no_room
+    assert rec.exit_t is not None and rec.samples and rec.exit_t >= rec.samples[-1].t
+    # The mark is placed between the last line in the other file and the start in this one.
+    ((after, then),) = rec.no_room
+    assert after == max(sample.t for sample in rec.samples if sample.t < then)
+    assert after < then <= rec.exit_t
+
+
+def test_a_long_command_line_leaves_room_for_the_stacks(tmp_path):
+    # The start of a segment has the command line. One longer than the segment made each line
+    # begin a new segment, and the one that the exit mark began emptied the last samples.
+    source = """
+import time
+
+end = time.monotonic() + 0.5
+while time.monotonic() < end:
+    sum(range(1000))
+"""
+    long_argument = "x" * 70_000  # more than a segment, 64 KiB
+    done, run_dir = run_script(tmp_path, source, long_argument, WHYKILLED_STACK_INTERVAL="0.01")
+    assert (done.returncode, done.stderr) == (0, ""), done.stderr
+    (rec,) = load_record(run_dir).py.values()
+    assert rec.samples and rec.exit_t - rec.samples[-1].t < 0.3
+    starts = [
+        path.read_bytes().count(b"\nH {") + 1
+        for path in run_dir.glob("py-*")
+        if path.stat().st_size
+    ]
+    assert starts == [1], starts
+
+
+LITTLE_ROOM_AT_A_TIME = """
+import errno, os, time
+import _whykilled_hook as hook
+
+run_dir = os.environ["WHYKILLED_RUN_DIR"]
+write, ftruncate, fstat = os.write, os.ftruncate, os.fstat
+disk = {"on": True, "free": 0}  # for the stack files, which have filled it
+
+def stack_file(fd):
+    st = fstat(fd)
+    for which in (0, 1):
+        path = os.path.join(run_dir, "py-%d.%d" % (os.getpid(), which))
+        if os.path.exists(path) and os.path.samestat(os.stat(path), st):
+            return True
+    return False
+
+def on_a_full_disk(fd, data):
+    if not (disk["on"] and stack_file(fd)):
+        return write(fd, data)
+    if not disk["free"]:
+        raise OSError(errno.ENOSPC, "No space left on device")
+    done = write(fd, bytes(data[: disk["free"]]))  # as far as there is room
+    disk["free"] -= done
+    return done
+
+def truncated(fd, length):
+    before = fstat(fd).st_size
+    ftruncate(fd, length)
+    if disk["on"] and stack_file(fd):
+        disk["free"] += max(0, before - length)
+
+def deep(n):
+    return deep(n - 1) if n else sum(range(1000))
+
+sampler = hook._STATE["sampler"]
+os.write, os.ftruncate = on_a_full_disk, truncated
+began = time.monotonic()
+step = 0
+while sampler.seq < 4 and time.monotonic() < began + 10.0:
+    step += 1
+    while time.monotonic() < began + 0.1 * step:  # the stacks change
+        deep(20 + int(time.monotonic() * 100) % 10)
+    disk["free"] = 4096  # it deletes a small file, and writes into what the hook leaves
+disk["on"] = False
+print(sampler.seq >= 4)
+"""
+
+
+def test_a_segment_start_that_needs_more_room_than_is_freed_at_a_time_gets_in(tmp_path):
+    # A try of the start kept what the try before had got in. One larger than the room that the
+    # program freed at a time never got in, and the file grew by each try.
+    long_argument = "x" * 5000  # the start has the command line
+    done, run_dir = run_script(
+        tmp_path,
+        LITTLE_ROOM_AT_A_TIME,
+        long_argument,
+        WHYKILLED_STACK_BYTES="8192",
+        WHYKILLED_STACK_INTERVAL="0.01",
+    )
+    assert (done.returncode, done.stdout, done.stderr) == (0, "True\n", ""), done.stderr
+    files = [path.read_bytes() for path in run_dir.glob("py-*")]
+    limit = len(long_argument) + 8192 + 4096  # the start, the lines of a segment, one write
+    assert all(len(data) < limit for data in files), [len(data) for data in files]
+    for data in files:
+        start = data.lstrip(b"\0\n").split(b"\n", 1)[0]
+        assert start.startswith(b"H {") and start.endswith(b"}") and b"\0" not in start
+        assert data.count(b"H {") == 1
+    (rec,) = load_record(run_dir).py.values()
+    assert rec.exit_t is not None and rec.samples
 
 
 STARTED_TWICE = (
@@ -786,33 +973,38 @@ def test_a_child_whose_start_was_interrupted_has_no_mark_of_a_failed_write(tmp_p
     assert b"\0" not in data
 
 
-@pytest.mark.parametrize("how", ["wrapper", "audit hook"])
+@pytest.mark.parametrize("how", ["function", "method", "helper"])
 def test_an_error_of_the_hook_in_a_child_stays_the_hook_s_own(tmp_path, how):
-    # The program had replaced os.open with a function of its own, or refused the open in an
-    # audit hook. The hook took the error for one that a signal handler had raised, and it came
-    # out of os.fork() in the child.
-    if how == "wrapper" and os.geteuid() == 0:
+    # The program had put a function of its own in place of os.open, as eventlet does, or a
+    # method, as pyfakefs does, which may raise in a helper. The hook took the error that came
+    # from there for one that a signal handler had raised, and it came out of os.fork() in the
+    # child.
+    if os.geteuid() == 0:
         pytest.skip("root writes whatever the permission bits")
     source = """
 import os, sys
 import _whykilled_hook as hook
 
-parent = os.getpid()
-run_dir = os.environ["WHYKILLED_RUN_DIR"]
-if sys.argv[1] == "wrapper":
-    real_open = os.open
+real_open = os.open
 
-    def traced_open(*args, **kwargs):
+def timed(caller, function, *args, **kwargs):  # it is passed a frame, as a handler is
+    try:
+        return function(*args, **kwargs)
+    finally:
+        caller.f_code
+
+class Tracer:
+    def open(self, *args, **kwargs):
         return real_open(*args, **kwargs)
 
-    os.open = traced_open
-    os.chmod(run_dir, 0o500)
-else:
-    def audit(event, args):
-        if event == "open" and os.getpid() != parent and str(args[0]).startswith(run_dir):
-            raise PermissionError("no files in there")
+def traced_open(*args, **kwargs):
+    if sys.argv[1] == "helper":
+        return timed(sys._getframe(), real_open, *args, **kwargs)
+    return real_open(*args, **kwargs)
 
-    sys.addaudithook(audit)
+os.open = Tracer().open if sys.argv[1] == "method" else traced_open
+run_dir = os.environ["WHYKILLED_RUN_DIR"]
+os.chmod(run_dir, 0o500)
 try:
     pid = os.fork()
 except Exception as exc:
