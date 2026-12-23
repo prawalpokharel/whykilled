@@ -411,11 +411,11 @@ def test_piped_python_output_is_not_lost_in_a_buffer_when_killed(base, tmp_path)
 
 def test_a_pipe_between_two_programs_of_the_job_is_left_as_it_is(base, tmp_path):
     # `grep -q` leaves at the first match. A program that writes line by line meets a broken pipe
-    # then, and with pipefail the script ended although it works without whykilled.
+    # then and fails, although it works without whykilled.
     steps = "import time\nfor i in range(20):\n    print('step', i); time.sleep(0.01)\n"
-    job = f"set -eo pipefail\n{PY} {script(tmp_path, steps)} | grep -q 'step 2'\necho went on\n"
-    done = run_cli("run", "-q", "--", "bash", "-c", job, base=base)
-    assert (done.returncode, done.stdout, done.stderr) == (0, "went on\n", "")
+    job = f"{{ {PY} {script(tmp_path, steps)} && echo it went well >&2; }} | grep -q 'step 2'"
+    done = run_cli("run", "-q", "--", "sh", "-c", job, base=base)
+    assert (done.returncode, done.stdout, done.stderr) == (0, "", "it went well\n")
 
 
 def test_keep_buffering_leaves_python_buffering_alone(base, tmp_path):
