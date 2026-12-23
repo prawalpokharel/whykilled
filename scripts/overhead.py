@@ -2,7 +2,7 @@
 
     python scripts/overhead.py [--rounds 30] [--seconds 0.4]
 
-Seven things are measured.
+Eight things are measured.
 
 1. The cost of one stack sample, timed inside a job whose main thread is parked at a known
    stack depth.
@@ -23,6 +23,8 @@ Seven things are measured.
    in the child, and the child opens a record of its own.
 7. The supervisor itself: start-up time, the CPU cost of one memory sample, its own memory
    and that of its witness processes.
+8. On Linux, the address space of a Python process with the sampler and without it. It is
+   what `ulimit -v` limits.
 
 CPU time is process CPU time read inside the job, which includes the sampler thread. Only
 forks and start-up are given in wall-clock time, as the best of many runs: on a busy machine
@@ -104,7 +106,7 @@ def bench():
         start = time.perf_counter()
         for _ in range(250):
             sampler.last_body = None      # write the whole sample every time
-            sampler.sample()
+            sampler.write_and_wait(sampler.sample(), None, 0)
         best = min(best, (time.perf_counter() - start) / 250)
     print(best, file=sys.stderr)
     done.set()
@@ -539,6 +541,20 @@ def supervisor(bench: Bench) -> None:
     print(f"  {kind} of its witness processes: {sizes}")
 
 
+def address_space(bench: Bench) -> None:
+    code = "import time; time.sleep(0.5); print(open('/proc/self/status').read())"
+    print("\naddress space of a Python process that does nothing (VmSize)")
+    for name, env in (
+        ("without the sampler", plain_env()),
+        ("beside the sampler", hook_env(bench.hook_dir, "0.1")),
+    ):
+        done = subprocess.run([bench.python, "-c", code], env=env, capture_output=True, text=True)
+        done.check_returncode()
+        size = int(re.search(r"^VmSize:\s+(\d+) kB", done.stdout, re.M)[1])
+        print(f"  {name:20} {size / 1024:7.1f} MiB")
+    count_samples(bench.hook_dir)
+
+
 def cpu_model() -> str:
     if sys.platform == "darwin":
         command = ["sysctl", "-n", "machdep.cpu.brand_string"]
@@ -566,6 +582,8 @@ def main() -> int:
         beside_threads(bench, max(3, args.rounds // 3), 5.0)
         forking(bench, args.rounds)
         supervisor(bench)
+        if sys.platform.startswith("linux"):
+            address_space(bench)
         print(f"\nload average at the end: {os.getloadavg()[0]:.1f}")
     return 0
 

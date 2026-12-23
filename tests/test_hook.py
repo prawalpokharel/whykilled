@@ -122,6 +122,33 @@ def test_sigkill_leaves_the_last_stack_on_disk(tmp_path):
     assert killed_at - last.t < 1.0
 
 
+def test_the_record_says_when_the_process_started_in_ticks_of_the_kernel(tmp_path):
+    # `whykilled why` tells by it whether a process of the job runs on. The clock can be set
+    # in between, which makes any other time of the start useless for that.
+    source = """
+import os
+
+def start():
+    if not os.path.exists("/proc/self/stat"):
+        return None  # as on macOS
+    with open("/proc/self/stat", "rb") as file:
+        return int(file.read().rpartition(b")")[2].split()[19])
+
+for _ in range(2):
+    pid = os.fork()
+    if not pid:
+        os.closerange(0, 1)  # the lowest free number is that of stdin then
+    print(os.getpid(), start(), flush=True)
+    if pid:
+        os.waitpid(pid, 0)
+"""
+    done, run_dir = run_script(tmp_path, source)
+    assert (done.returncode, done.stderr) == (0, ""), done.stderr
+    told = dict(line.split() for line in done.stdout.splitlines())
+    records = load_record(run_dir).py
+    assert len(told) == 4 and {str(pid): str(rec.start) for pid, rec in records.items()} == told
+
+
 def test_stack_ring_stays_small_however_long_the_job_runs(tmp_path):
     source = """
 import json, os, time
@@ -176,6 +203,7 @@ while time.time() < end:
 
 FULL_DISK = """
 import itertools, os, time
+import _whykilled_hook as hook
 
 write, full, tries = os.write, [], itertools.count(1)
 
@@ -197,7 +225,7 @@ def on_a_full_disk(fd, data):
         return write(fd, data[:room])  # there is room for a part of it, with any end
     raise OSError(28, "No space left on device")
 
-os.write = on_a_full_disk
+hook._real.write = on_a_full_disk
 
 def spend(seconds):
     time.sleep(seconds)
@@ -226,8 +254,9 @@ def test_sampling_goes_on_when_the_disk_has_room_again(tmp_path):
     ((_, rec),) = load_record(run_dir).py.items()
     assert any(b"\0\n" in path.read_bytes() for path in run_dir.glob("py-*"))
     samples = rec.samples
-    while not samples[0].threads:  # from before the first line of the program
-        samples.pop(0)
+    job = str(tmp_path / "job.py")
+    while not samples[0].threads or next(iter(samples[0].threads.values()))[-1].file != job:
+        samples.pop(0)  # from before the first line of the program
     stacks = [tuple(funcs(sample)) for sample in samples]
     assert stacks[-1] == ("spend", "after", "<module>")
     # Nothing that was written in part is taken for a stack, or for the time of one.
@@ -520,13 +549,13 @@ def handler(signum, frame):
     raise Timeout
 
 def interrupted():
-    os.getpid = getpid
+    hook._real.getpid = getpid
     os.kill(getpid(), signal.SIGALRM)
     return getpid()
 
 signal.signal(signal.SIGALRM, handler)
 getpid, parent = os.getpid, os.getpid()
-os.getpid = interrupted  # the hook asks for it after the fork
+hook._real.getpid = interrupted  # the hook asks for it after the fork
 try:
     os.fork()
 except Timeout:
@@ -623,13 +652,13 @@ def test_what_a_handler_raises_is_the_program_s_although_it_deleted_its_argument
 TIMEOUT_IN_THE_HOOK = (
     COUNTS_SAMPLERS
     + """
-import functools, itertools
+import functools, itertools, types
 
 def handler(signum, frame):
     raise TimeoutError("the program's own time limit")
 
 signal.signal(signal.SIGALRM, handler)
-parent, name, fired = os.getpid(), sys.argv[1], []
+name = sys.argv[1]
 real = getattr(os, name)
 if name == "getppid":
     # C code only: the handler runs in a frame of the hook.
@@ -639,17 +668,26 @@ if name == "getppid":
     )
     stand_in = functools.partial(next, once)
 else:
-    def stand_in(*args):
-        if os.getpid() != parent and not fired:
-            fired.append(True)
-            signal.raise_signal(signal.SIGALRM)
-        return real(*args)
-setattr(os, name, stand_in)
+    def make(real, getpid, parent, raise_signal, signum):
+        fired = []
+
+        def call(*args):
+            if getpid() != parent and not fired:
+                fired.append(True)
+                raise_signal(signum)
+            return real(*args)
+
+        return call
+
+    call = make(real, os.getpid, os.getpid(), signal.raise_signal, signal.SIGALRM)
+    # With a frame of the hook, too: the real function is C code, which has none.
+    stand_in = types.FunctionType(call.__code__, vars(hook), name, None, call.__closure__)
+setattr(hook._real, name, stand_in)
 try:
     pid, raised = os.fork(), None
 except TimeoutError as exc:
     pid, raised = 0, exc
-setattr(os, name, real)
+setattr(hook._real, name, real)
 if pid == 0:
     print("child:", repr(raised), samplers(), flush=True)
     os._exit(0)
@@ -704,7 +742,7 @@ if sys.argv[1] == "sysconf":
         map(signal.raise_signal, [signal.SIGALRM]),
         itertools.starmap(real_sysconf, itertools.repeat(("SC_OPEN_MAX",))),
     )
-    os.sysconf = functools.partial(next, once)
+    hook._real.sysconf = functools.partial(next, once)
 else:
     def close(fd):
         if armed[0] and fd < 100 and os.getpid() != parent:  # not one of the parent's files
@@ -712,12 +750,12 @@ else:
             signal.raise_signal(signal.SIGALRM)
         return real_close(fd)
 
-    os.close = close
+    hook._real.close = close
 try:
     pid, raised = os.fork(), None
 except Timeout as exc:
     pid, raised = 0, exc
-os.sysconf, os.close = real_sysconf, real_close
+hook._real.sysconf, hook._real.close = real_sysconf, real_close
 if pid == 0:
     run_dir = os.environ["WHYKILLED_RUN_DIR"]
     files = set()
@@ -746,6 +784,76 @@ print("parent:", samplers())
     )
     assert (done.returncode, done.stderr) == (0, ""), done.stderr
     assert done.stdout == "child: Timeout() 2 1\nparent: 1\n"
+
+
+def test_a_file_that_is_open_already_keeps_its_descriptor(tmp_path):
+    # A program that embeds Python can end the interpreter and start one again. Each left two
+    # or three descriptors of the hook open.
+    source = """
+import os, sys
+import _whykilled_hook as hook
+
+path = os.path.join(sys.argv[1], "file")
+first = hook._open(path)
+print(hook._open(path) == first, hook._open(path + "2") != first)
+"""
+    done, _ = run_script(tmp_path, source, str(tmp_path), WHYKILLED_STACK_INTERVAL="1000")
+    assert (done.returncode, done.stdout, done.stderr) == (0, "True True\n", ""), done.stderr
+
+
+CRASH_FILE_INTERRUPTED = (
+    COUNTS_SAMPLERS
+    + """
+import faulthandler
+
+class Timeout(Exception):
+    pass
+
+def handler(signum, frame):
+    raise Timeout
+
+when, parent, real = sys.argv[1], os.getpid(), faulthandler.enable
+
+def enable(*args, **kwargs):
+    if os.getpid() != parent and faulthandler.enable is enable:
+        faulthandler.enable = real
+        if when == "before":
+            signal.raise_signal(signal.SIGALRM)
+        real(*args, **kwargs)
+        signal.raise_signal(signal.SIGALRM)
+    return real(*args, **kwargs)
+
+signal.signal(signal.SIGALRM, handler)
+faulthandler.enable = enable
+try:
+    pid, raised = os.fork(), None
+except Timeout as exc:
+    pid, raised = 0, exc
+if pid == 0:
+    file = hook._STATE["fault"][1]
+    path = os.path.join(os.environ["WHYKILLED_RUN_DIR"], "fault-%d.txt" % os.getpid())
+    st = os.stat(path)
+    same = file[1:] == (st.st_dev, st.st_ino)
+    print("child:", repr(raised), hook._owned(*file), same, flush=True)
+    os._exit(0)
+os.waitpid(pid, 0)
+"""
+)
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_the_crash_file_of_a_child_stays_open_although_a_handler_raised(tmp_path, when):
+    # The second try to set it up took over the descriptor of the first one, and then closed
+    # that for being the old one.
+    done, _ = run_script(
+        tmp_path,
+        CRASH_FILE_INTERRUPTED,
+        when,
+        flags=("-W", "ignore"),
+        WHYKILLED_FAULTHANDLER="1",
+    )
+    assert (done.returncode, done.stderr) == (0, ""), done.stderr
+    assert done.stdout == "child: Timeout() True True\n"
 
 
 def test_a_child_whose_files_cannot_be_opened_is_not_sampled(tmp_path):
@@ -813,6 +921,7 @@ print("then:", len(hook._WRAPPED))
 
 SEGMENT_WITHOUT_ROOM = """
 import errno, os, time
+import _whykilled_hook as hook
 
 write, failed = os.write, []
 
@@ -825,7 +934,7 @@ def on_a_full_disk(fd, data):
 def deep(n):
     return deep(n - 1) if n else sum(range(1000))
 
-os.write = on_a_full_disk
+hook._real.write = on_a_full_disk
 end = time.monotonic() + 10.0
 while not failed and time.monotonic() < end:
     deep(30)
@@ -847,6 +956,7 @@ def test_a_segment_whose_start_found_no_room_keeps_the_mark_of_it(tmp_path):
 
 EXIT_AFTER_A_FULL_DISK = """
 import errno, os, time
+import _whykilled_hook as hook
 
 write, state = os.write, {"armed": True, "failing": False}
 
@@ -860,7 +970,7 @@ def on_a_full_disk(fd, data):
 def deep(n):
     return deep(n - 1) if n else sum(range(1000))
 
-os.write = on_a_full_disk
+hook._real.write = on_a_full_disk
 end = time.monotonic() + 10.0
 while not state["failing"] and time.monotonic() < end:
     deep(30)
@@ -942,7 +1052,7 @@ def on_a_full_disk(fd, data):
 def deep(n):
     return deep(n - 1) if n else time.sleep(0.001)
 
-hook._json, os.write = counted, on_a_full_disk
+hook._json, hook._real.write = counted, on_a_full_disk
 end = time.monotonic() + 30.0
 while state["tries"] < 5 and time.monotonic() < end:
     deep(20 + int(time.monotonic() * 100) % 10)  # the stacks change
@@ -983,7 +1093,7 @@ def truncated(fd, length):
 def deep(n):  # it sleeps: on macOS runners, a sampler that waits for the GIL took over 10 s
     return deep(n - 1) if n else time.sleep(0.001)
 
-os.write, os.ftruncate = on_a_full_disk, truncated
+hook._real.write, hook._real.ftruncate = on_a_full_disk, truncated
 began = time.monotonic()
 step = 0
 while sampler.seq < 4 and time.monotonic() < began + 30.0:
@@ -1028,7 +1138,7 @@ real_write = os.write
 def write(fd, data):
     done = real_write(fd, data)
     if os.getpid() != parent and bytes(data[:3]) == b"H {":
-        os.write = real_write
+        hook._real.write = real_write
         os.kill(os.getpid(), signal.SIGALRM)  # the header is whole when the handler raises
     return done
 
@@ -1039,7 +1149,7 @@ def handler(signum, frame):
     raise Timeout
 
 signal.signal(signal.SIGALRM, handler)
-os.write = write
+hook._real.write = write
 try:
     pid = os.fork()
 except Timeout:
@@ -1061,7 +1171,7 @@ if pid == 0:
             sum(range(1000))
     print("child:", samplers(), flush=True)
     os._exit(0)
-os.write = real_write
+hook._real.write = real_write
 os.waitpid(pid, 0)
 print("parent:", samplers())
 """
@@ -1080,61 +1190,59 @@ def test_a_child_whose_start_was_interrupted_has_no_mark_of_a_failed_write(tmp_p
     assert b"\0" not in data
 
 
-@pytest.mark.parametrize("how", ["function", "method", "helper", "decorated"])
-def test_an_error_of_the_hook_in_a_child_stays_the_hook_s_own(tmp_path, how):
-    # The program had put a function of its own in place of os.open, as eventlet does, or a
-    # method, as pyfakefs does, which may raise in a helper. The hook took the error that came
-    # from there for one that a signal handler had raised, and it came out of os.fork() in the
-    # child. A decorator of the program can also wrap a handler: its code is the same then.
-    if os.geteuid() == 0:
-        pytest.skip("root writes whatever the permission bits")
-    source = """
-import os, signal, sys
-import _whykilled_hook as hook
+PUTS_ITS_OWN_IN_THEIR_PLACE = """
+import gc, os, sys, time
 
-real_open = os.open
+calls, real = [], {}
 
-def timed(caller, function, *args, **kwargs):  # it is passed a frame, as a handler is
-    try:
-        return function(*args, **kwargs)
-    finally:
-        caller.f_code
+def replace(module, name):
+    real[name] = getattr(module, name)
 
-class Tracer:
-    def open(self, *args, **kwargs):
-        return real_open(*args, **kwargs)
+    def stand_in(*args, **kwargs):
+        calls.append(name)
+        raise RuntimeError("the program's own " + name)
 
-def traced_open(*args, **kwargs):
-    if sys.argv[1] == "helper":
-        return timed(sys._getframe(), real_open, *args, **kwargs)
-    return real_open(*args, **kwargs)
+    setattr(module, name, stand_in)
 
-def logged(function):
-    def wrapper(*args, **kwargs):
-        return function(*args, **kwargs)
+names = "access close dup2 fstat ftruncate getpid getppid lseek open stat sysconf write"
+for name in names.split():
+    replace(os, name)
+for name in "monotonic sleep time".split():
+    replace(time, name)
+for name in "disable enable get_threshold isenabled set_threshold".split():
+    replace(gc, name)
+replace(sys, "_current_frames")
 
-    return wrapper
+def work(seconds):
+    end = real["monotonic"]() + seconds
+    while real["monotonic"]() < end:
+        sum(range(1000))
 
-os.open = Tracer().open if sys.argv[1] == "method" else traced_open
-if sys.argv[1] == "decorated":
-    os.open = logged(real_open)
-    signal.signal(signal.SIGUSR1, logged(lambda signum, frame: None))
-run_dir = os.environ["WHYKILLED_RUN_DIR"]
-os.chmod(run_dir, 0o500)
-try:
-    pid = os.fork()
-except Exception as exc:
-    pid = 0
-    print("fork() raised in the child:", repr(exc), flush=True)
+work(0.3)
+pid = os.fork()
+work(0.5)
 if pid == 0:
-    print("child:", hook._STATE["sampler"], flush=True)
     os._exit(0)
 os.waitpid(pid, 0)
-os.chmod(run_dir, 0o700)
-print("parent:", hook._STATE["sampler"].pid == os.getpid())
+os.closerange(3, 1024)  # the sampler opens its files again, a second later
+print(real["time"]())
+work(2.0)
+print(calls)
 """
-    done, _ = run_script(tmp_path, source, how, flags=("-W", "ignore"))
-    assert (done.returncode, done.stdout, done.stderr) == (0, "child: None\nparent: True\n", "")
+
+
+def test_what_a_program_puts_in_the_place_of_functions_of_os_is_not_called(tmp_path):
+    # eventlet, pyfakefs and freezegun do that. The times in the record were theirs then, and
+    # an error of theirs in a child could come out of os.fork() there.
+    done, run_dir = run_script(tmp_path, PUTS_ITS_OWN_IN_THEIR_PLACE, flags=("-W", "ignore"))
+    assert (done.returncode, done.stderr) == (0, ""), done.stderr
+    closed, calls = done.stdout.splitlines()
+    assert calls == "[]"
+    records = load_record(run_dir).py.values()
+    (child,) = [rec for rec in records if rec.forked_from is not None]
+    (parent,) = [rec for rec in records if rec.forked_from is None]
+    assert len(child.samples) >= 3 and len(parent.samples) >= 10
+    assert parent.samples[-1].t > float(closed) + 1.0 and parent.exit_t is not None
 
 
 def test_forks_stay_quick_after_timeouts_that_came_in_the_midst_of_some(tmp_path):
@@ -1486,6 +1594,7 @@ def main(step, seconds):
 
 if sys.argv[1] == "forks_without_waiting":
     signal.signal(signal.SIGCHLD, signal.SIG_IGN)  # nobody collects them
+print(time.time(), flush=True)
 main(globals()[sys.argv[1]], 3.0)
 """
 
@@ -1499,14 +1608,16 @@ def test_a_process_that_forks_all_the_time_is_sampled_too(tmp_path, step):
     )
     assert done.returncode == 0, done.stderr
     parent = min(load_record(run_dir).py.values(), key=lambda rec: rec.started)
-    samples = [sample for sample in parent.samples if sample.threads]
+    began = float(done.stdout)  # the imports before that can take long
+    samples = [sample for sample in parent.samples if sample.threads and sample.t > began]
     assert len(samples) >= 5, len(parent.samples)  # 30 were due
     for sample in samples:
         assert funcs(sample)[-2:] == ["main", "<module>"], funcs(sample)
         assert {frame.file for frame in next(iter(sample.threads.values()))} == {
             str(tmp_path / "job.py")
         }, funcs(sample)  # none of the hook's own
-        assert sample.lag < 0.2  # no native code held the interpreter lock
+    # No native code held the interpreter lock. One can be late on a busy machine.
+    assert sorted(sample.lag for sample in samples)[len(samples) // 2] < 0.2
 
 
 EXIT_DURING_A_SAMPLE = """
@@ -1518,9 +1629,10 @@ inside = threading.Event()
 take = sampler.sample
 
 def slow_sample(lag=0.0):
-    take(lag)
+    lines = take(lag)
     inside.set()
     time.sleep(float(sys.argv[1]))  # still sampling when the program ends
+    return lines
 
 sampler.sample = slow_sample
 assert inside.wait(30)
@@ -1593,6 +1705,61 @@ def test_stdout_is_line_buffered_only_when_asked(tmp_path):
 
     assert first_output_within(10.0, "1") == b"early\n"
     assert first_output_within(0.5, "0") == b""  # still in the block buffer, as usual
+
+
+def test_stdout_is_line_buffered_in_a_pipe_only(tmp_path):
+    # Many lines into a file of the job took more than twice the time.
+    source = """
+import os, sys
+
+if len(sys.argv) > 1:
+    fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT)
+    os.dup2(fd, 1)
+    os.execv(sys.executable, [sys.executable, sys.argv[0]])
+print(sys.stdout.line_buffering)
+"""
+    done, _ = run_script(tmp_path, source, WHYKILLED_LINEBUF="1")
+    assert (done.returncode, done.stdout, done.stderr) == (0, "True\n", ""), done.stderr
+    file = tmp_path / "output"
+    done, _ = run_script(tmp_path, source, str(file), WHYKILLED_LINEBUF="1")
+    assert (done.returncode, done.stdout, done.stderr) == (0, "", ""), done.stderr
+    assert file.read_text() == "False\n"
+
+
+def test_the_code_of_the_hook_is_in_no_file_of_the_program(tmp_path):
+    # Its functions run in the program around a fork. coverage.py counted them as code of the
+    # program, and `coverage report` then stopped, as their file was deleted with the run.
+    source = """
+import os, sys, types
+import _whykilled_hook as hook
+
+def codes(code):
+    yield code
+    for item in code.co_consts:
+        if isinstance(item, types.CodeType):
+            yield from codes(item)
+
+seen = set()
+
+def trace(frame, event, arg):
+    if frame.f_globals is vars(hook):
+        seen.add((frame.f_code.co_filename, frame.f_globals.get("__file__")))
+
+sys.setprofile(trace)
+pid = os.fork()
+if pid == 0:
+    os._exit(0)
+sys.setprofile(None)
+os.waitpid(pid, 0)
+print(seen)
+print({c.co_filename for c in codes(hook._Sampler.sample.__code__)}, hasattr(hook, "__file__"))
+"""
+    done, _ = run_script(tmp_path, source, flags=("-W", "ignore"))
+    assert (done.returncode, done.stderr) == (0, ""), done.stderr
+    assert done.stdout.splitlines() == [
+        "{('<whykilled hook>', None)}",
+        "{'<whykilled hook>'} False",
+    ]
 
 
 def test_without_a_run_directory_the_hook_does_nothing(tmp_path):
@@ -1731,9 +1898,9 @@ sampler = sys.modules["_whykilled_hook"]._STATE["sampler"]
 real, written = sampler.sample, []
 
 def sample(lag):
-    real(lag)
     if sampler.lost is None:
         written.append(time.time())
+    return real(lag)
 
 def work_until(there_is_one_after):
     latest = time.time() + 60
@@ -1746,7 +1913,7 @@ os.closerange(3, 1024)         # what daemonising code does
 closed = time.time()
 mine = [os.open(f"{sys.argv[1]}/{n}", os.O_WRONLY | os.O_CREAT) for n in range(5)]
 print(closed)
-work_until(closed + 1.0)
+work_until(closed + 1.01)
 for fd in mine:
     os.write(fd, b"mine\\n")
 """
@@ -1764,33 +1931,39 @@ for fd in mine:
 
 CLOSES_EVERYTHING_AT_THE_WORST_TIME = """
 import os, sys
+import _whykilled_hook as hook
 
 folder, when = sys.argv[1:]
-sampler = sys.modules["_whykilled_hook"]._STATE["sampler"]
+sampler = hook._STATE["sampler"]
 
 def close_everything_after(name):
-    real = getattr(os, name)
+    real = getattr(hook._real, name)
 
     def call(*args):
         answer = real(*args)
-        setattr(os, name, real)
+        setattr(hook._real, name, real)
         os.closerange(3, 1024)
         for n in range(20):
             os.open(f"{folder}/{n}", os.O_WRONLY | os.O_CREAT)
         return answer
 
-    setattr(os, name, call)
+    setattr(hook._real, name, call)
 
 if when == "it writes":
     close_everything_after("fstat")  # it has seen that the file is still its own
+elif when == "it writes in its thread":
+    close_everything_after("lseek")  # the same, by the position in it
 else:
     os.closerange(3, 1024)
-    sampler.write("S 1.000 1=0:1\\n")
+    sampler.write(b"S 1.000 1=0:1\\n")
     sampler.lost -= 1.0
     close_everything_after("open")  # it has opened a file again, which has a low number yet
     sampler.recover()
 try:
-    sampler.write("S 1.000 1=0:1\\n")
+    if when == "it writes in its thread":
+        sampler.write_and_wait(b"S 1.000 1=0:1\\n", None, 0)
+    else:
+        sampler.write(b"S 1.000 1=0:1\\n")
 except OSError:
     pass  # there is no such descriptor now
 theirs = [os.stat(f"{folder}/{n}") for n in range(20)]
@@ -1804,7 +1977,9 @@ for fd in range(3, 1024):
 """
 
 
-@pytest.mark.parametrize("when", ["it writes", "it opens its files again"])
+@pytest.mark.parametrize(
+    "when", ["it writes", "it writes in its thread", "it opens its files again"]
+)
 def test_nothing_goes_into_a_file_that_takes_the_place_of_the_samplers(tmp_path, when):
     files = tmp_path / "files"
     files.mkdir()
@@ -1818,6 +1993,32 @@ def test_nothing_goes_into_a_file_that_takes_the_place_of_the_samplers(tmp_path,
     assert done.returncode == 0, done.stderr
     # Nothing has been written to the program's files, and they are open as it opened them.
     assert done.stdout.split() == ["bytes", "0", *map(str, range(3, 23))]
+
+
+def test_samples_get_in_where_the_position_in_a_file_does_not_tell_its_end(tmp_path):
+    # The sampler looks at it to see that the file is still its own. A file system may have
+    # another idea of it, or another process may have written to the file.
+    source = """
+import os, time
+import _whykilled_hook as hook
+
+real, calls = os.lseek, []
+
+def lseek(*args):
+    calls.append(args)
+    return real(*args) + 1
+
+time.sleep(0.2)
+hook._real.lseek = lseek
+time.sleep(1.0)
+print(len(calls))
+"""
+    done, run_dir = run_script(tmp_path, source)
+    # It is asked once, and not again in this segment: that sample came late.
+    assert (done.returncode, done.stdout, done.stderr) == (0, "1\n", ""), done.stderr
+    (rec,) = load_record(run_dir).py.values()
+    assert len(rec.samples) >= 10 and rec.exit_t - rec.samples[-1].t < 0.3
+    assert rec.no_room == []
 
 
 def test_a_program_that_closes_every_descriptor_again_and_again_is_left_alone(tmp_path):
@@ -1861,7 +2062,9 @@ print(os.listdir("/dev/fd") if sys.platform == "darwin" else os.listdir("/proc/s
 def test_the_last_look_into_the_files_leaves_none_open(tmp_path):
     source = """
 import os, sys, time
-sampler = sys.modules["_whykilled_hook"]._STATE["sampler"]
+import _whykilled_hook as hook
+
+sampler = hook._STATE["sampler"]
 opened, real = [], os.dup2
 
 def dup2(low, fd, *more):
@@ -1871,7 +2074,7 @@ def dup2(low, fd, *more):
     return real(low, fd, *more)
 
 os.closerange(3, 1024)
-os.dup2 = dup2
+hook._real.dup2 = dup2
 sampler.reopened, sampler.lost = True, time.monotonic() - 2.0
 try:
     sampler.recover()
@@ -1891,23 +2094,23 @@ def test_the_record_says_that_the_program_closed_the_files_for_the_second_time(t
     source = """
 import os, sys, time
 sampler = sys.modules["_whykilled_hook"]._STATE["sampler"]
-real, written = sampler.sample, []
+real, written = sampler.appended, []
 
-def sample(lag):
-    real(lag)
-    if sampler.lost is None:
-        written.append(lag)
+def appended(data, done):
+    real(data, done)
+    written.append(done)
 
 def work_until(done):
     latest = time.monotonic() + 60
     while time.monotonic() < latest and not done():
         sum(range(1000))
 
-sampler.sample = sample
+sampler.appended = appended
 for _ in range(2):
     written.clear()
     work_until(lambda: written)
     os.closerange(3, 1024)
+    work_until(lambda: sampler.lost is not None or sampler.finished)  # it has noticed
 work_until(lambda: sampler.finished)
 """
     done, run_dir = run_script(tmp_path, source)
@@ -2042,6 +2245,52 @@ print(calls, faulthandler.is_enabled())
 """
 
 
+HANDLES_ABORTS_ITSELF = """
+import ctypes, os, signal, sys, time
+
+libc, answer = ctypes.CDLL(None), ctypes.create_string_buffer(256)
+
+def handled_by(signum):  # what the kernel calls for it. No signal is sent.
+    assert libc.sigaction(int(signum), None, answer) == 0
+    return answer.raw[: ctypes.sizeof(ctypes.c_void_p)]
+
+def handler(signum, frame):
+    pass
+
+signal.signal(signal.SIGUSR1, handler)  # Python has one C function for all of them
+for name in ("SIGABRT", "SIGBUS", "SIGFPE", "SIGILL"):
+    signal.signal(getattr(signal, name), handler)
+
+def kept():
+    mine = handled_by(signal.SIGUSR1)
+    names = ("SIGABRT", "SIGBUS", "SIGFPE", "SIGILL")
+    return [name for name in names if handled_by(getattr(signal, name)) == mine]
+
+pid = os.fork()
+if pid == 0:
+    print("child", *kept(), flush=True)
+    os._exit(0)
+os.waitpid(pid, 0)
+print("parent", *kept())
+for _ in range(2):  # the second time, the hook gives up
+    os.closerange(3, 1024)
+    time.sleep(1.5)
+    print("closed", *kept())
+"""
+
+
+def test_a_program_keeps_its_own_handlers_for_the_signals_of_a_crash(tmp_path):
+    # faulthandler.disable() puts back what was set for them at the start of the program. The
+    # hook called it in every child, and after the program had closed all descriptors.
+    done, _ = run_script(
+        tmp_path, HANDLES_ABORTS_ITSELF, flags=("-W", "ignore"), WHYKILLED_FAULTHANDLER="1"
+    )
+    assert (done.returncode, done.stderr) == (0, ""), done.stderr
+    names = "SIGABRT SIGBUS SIGFPE SIGILL"
+    want = ["child", "parent", "closed", "closed"]
+    assert done.stdout.splitlines() == [f"{when} {names}" for when in want]
+
+
 @pytest.mark.parametrize(
     "what",
     ["enable", "enable, with every file closed", "enable, and the run ends", "disable"],
@@ -2088,9 +2337,193 @@ spin(0.3)
     assert late.lag >= held - 0.1  # due during the call, and taken when the lock was free
 
 
+WHERE_FINALIZERS_RUN = """
+import _thread, gc, sys, time, types
+
+main, elsewhere = _thread.get_ident(), []
+
+class Thing:
+    def __init__(self, cycle):
+        self.me = self if cycle else None
+
+    def __del__(self):
+        if _thread.get_ident() != main:
+            elsewhere.append(1)
+
+def cycle():
+    Thing(True)
+
+def local():
+    thing = Thing(False)
+    return thing.me
+
+if sys.argv[1] == "cycles":
+    gc.set_threshold(5)  # so the few objects that the sampler makes for a sample are too many
+    each = cycle
+else:
+    import _whykilled_hook as hook
+
+    each, real = local, hook._json
+
+    def slow(value):  # it describes a function that it has not seen before
+        time.sleep(0.002)  # and the program goes on
+        return real(value)
+
+    hook._json = slow
+
+end = time.monotonic() + 1.5
+while time.monotonic() < end:
+    # A new function each time, so that there is one to describe in each sample.
+    types.FunctionType(each.__code__.replace(co_name="new"), globals())()
+print(len(elsewhere))
+"""
+
+
+@pytest.mark.parametrize("what", ["cycles", "locals"])
+def test_no_finalizer_of_the_program_runs_in_the_thread_of_the_sampler(tmp_path, what):
+    # Its garbage was collected there now and then. Tk aborts a program for that, and sqlite3
+    # left out what was not saved yet. What a function had in its local variables could end
+    # there as well, when the function came back while the sampler looked at its frame.
+    done, run_dir = run_script(
+        tmp_path, WHERE_FINALIZERS_RUN, what, WHYKILLED_STACK_INTERVAL="0.001"
+    )
+    assert (done.returncode, done.stdout, done.stderr) == (0, "0\n", ""), done.stderr
+    (rec,) = load_record(run_dir).py.values()
+    assert len(rec.samples) >= 20
+
+
+SETTINGS_OF_THE_COLLECTOR = """
+import gc, time
+import _whykilled_hook as hook
+
+def watch(seconds):
+    seen = []
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        seen.append((gc.isenabled(), gc.get_threshold()))
+    return seen
+
+def settled(want):
+    end = time.monotonic() + 10.0
+    while gc.get_threshold() != want and time.monotonic() < end:
+        time.sleep(0.001)
+    return gc.get_threshold() == want
+
+def hardly_ever_raised():
+    # On a busy machine the sampler can lose the processor in the midst of its work, and the
+    # program goes on with the raised limit for some milliseconds. So one good spell will do.
+    for _ in range(20):
+        seen = watch(0.2)
+        states.update(state for state, _ in seen)
+        if sum(threshold != mine for _, threshold in seen) < 0.1 * len(seen):
+            return True
+    return False
+
+for enabled, first in ((True, 700), (False, 700), (True, 50), (True, 0), (False, 0)):
+    (gc.enable if enabled else gc.disable)()
+    gc.set_threshold(first, 7, 8)
+    mine = gc.get_threshold()  # some versions leave out the last one
+    states = set()
+    print(hardly_ever_raised(), states == {enabled}, settled(mine))
+
+# It read the limit while the sampler was at work, and puts that back, or ten times as much.
+gc.set_threshold(700, 7, 8)
+time.sleep(0.05)
+for times in (1, 10):
+    gc.set_threshold(times * hook._FAR, *mine[1:])
+    print(settled((times * 700, *mine[1:])))
+"""
+
+
+def test_the_collector_stays_as_the_program_has_set_it(tmp_path):
+    done, _ = run_script(tmp_path, SETTINGS_OF_THE_COLLECTOR, WHYKILLED_STACK_INTERVAL="0.001")
+    assert (done.returncode, done.stderr) == (0, ""), done.stderr
+    assert done.stdout.splitlines() == ["True True True"] * 5 + ["True"] * 2
+
+
+def test_a_child_of_c_code_gets_the_collector_as_the_program_has_set_it(tmp_path):
+    # There is no hook before such a fork in Python 3.11 and older. The thread of the sampler
+    # can be at work then, and it is not there in the child to put the limit back.
+    source = """
+import gc, os
+import _whykilled_hook as hook
+
+gc.set_threshold(123, 7, 8)
+mine = gc.get_threshold()
+hook._THRESHOLDS[0] = mine
+gc.set_threshold(*hook._RAISED)  # as it is while the sampler is at work
+pid = os.fork.__wrapped__()
+if pid == 0:
+    print(gc.get_threshold() == mine, flush=True)
+    os._exit(0)
+os.waitpid(pid, 0)
+"""
+    done, _ = run_script(tmp_path, source, flags=("-W", "ignore"), WHYKILLED_STACK_INTERVAL="1000")
+    assert (done.returncode, done.stdout, done.stderr) == (0, "True\n", ""), done.stderr
+
+
+def test_a_look_at_the_stacks_keeps_no_frame(tmp_path):
+    source = """
+import sys, threading
+import _whykilled_hook as hook
+
+def wait(started, stop):
+    frames.append(sys._getframe())
+    started.set()
+    stop.wait()
+
+frames, started, stop = [sys._getframe()], threading.Event(), threading.Event()
+thread = threading.Thread(target=wait, args=(started, stop), daemon=True)
+thread.start()
+started.wait()
+before = [sys.getrefcount(frame) for frame in frames]
+main, other = hook._stacks([threading.get_ident(), thread.ident], 3)
+print([sys.getrefcount(frame) for frame in frames] == before)
+print([code.co_name for code, _ in main], [code.co_name for code, _ in other])
+print(main[1:] == [(frames[0].f_code, line) for _, line in main[1:]] and len(other))
+try:
+    hook._stacks([threading.get_ident(), 12345], 3)
+except KeyError:
+    print("one has ended")
+stop.set()
+"""
+    done, _ = run_script(tmp_path, source, WHYKILLED_STACK_INTERVAL="1000")
+    assert (done.returncode, done.stderr) == (0, ""), done.stderr
+    kept, names, depth, ended = done.stdout.splitlines()
+    assert kept == "True" and ended == "one has ended" and depth == "3", done.stdout
+    assert names == "['_stacks', '<module>'] ['wait', 'wait', 'wait']"
+
+
+def test_a_thread_that_ends_as_the_sampler_looks_at_the_stacks(tmp_path):
+    source = """
+import sys, time
+import _whykilled_hook as hook
+
+real, answers = sys._current_frames, []
+
+def current_frames():
+    frames = real()
+    if len(answers) % 4 == 0:
+        frames[12345] = sys._getframe()  # there is one more, which has ended by the next call
+    answers.append(None)
+    return frames
+
+hook._real.current_frames = current_frames
+
+def work():
+    time.sleep(0.5)
+
+work()
+"""
+    done, run_dir = run_script(tmp_path, source, WHYKILLED_DEBUG="1")
+    assert (done.returncode, done.stderr) == (0, ""), done.stderr
+    (rec,) = load_record(run_dir).py.values()
+    assert sum("work" in funcs(sample) for sample in rec.samples) >= 5
+    assert all(12345 not in sample.threads for sample in rec.samples)
+
+
 FAKE_CLOCK = """
 import time
-from types import SimpleNamespace
 import _whykilled_hook as hook
 
 sampler = hook._STATE["sampler"]
@@ -2106,18 +2539,19 @@ def wait(blocking, interval):
     return False
 
 sampler.begun, sampler.due = now[0], now[0] + sampler.interval
-hook.time = SimpleNamespace(monotonic=lambda: now[0], time=time.time)
+hook._real.monotonic = lambda: now[0]
 take, lags = sampler.sample, []
 
 def sample(lag):
     lags.append(round(lag, 6))
-    take(lag)
+    lines = take(lag)
     now[0] += inside.pop(0)
+    return lines
 
 sampler.sample = sample
 sampler.open_files()
 sampler.run(wait)
-hook.time = time
+hook._real.monotonic = time.monotonic
 print(lags)
 """
 

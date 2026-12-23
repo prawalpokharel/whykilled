@@ -25,6 +25,10 @@ The job has to behave as it does without this module. So the thread
     hook runs, like the KeyboardInterrupt of a Ctrl-C, is printed and dropped by the
     interpreter;
   - has ended before the interpreter finalizes at a normal exit;
+  - runs no finalizers of the program. No garbage collection happens in it (see _FAR), and
+    what it looks at, like a stack, it lets go before another thread can run (see _stacks).
+    Otherwise some objects of a program with one thread would end in another one. Tk aborts
+    the process for that, and sqlite3 refuses to save what is left to save;
   - takes no stacks where sys._current_frames() is not safe: without the GIL and, before
     Python 3.15, while the process has more than one interpreter.
 
@@ -55,17 +59,22 @@ A full disk can cut a line short. It gets a zero byte at its end before anything
 written: a line with one is not a whole line. No other line has any.
 """
 
+import _imp
 import _signal
 import _thread
 import _weakref
+import gc
 import os
 import sys
 import time
 from _functools import partial
-from itertools import filterfalse, starmap
+from _operator import attrgetter, itemgetter
+from itertools import accumulate, chain, compress, filterfalse, repeat, starmap, takewhile
 
 RUN_CHECK = 5.0  # seconds between looks whether the run has ended
 HIGH_FD = 250  # bash uses 255, and macOS allows no number above that by default
+NO_FD = 2147483646  # no file ever has this number, and faulthandler takes it for one
+UNKNOWN = float("-inf")  # it stays that, whatever is added
 REOPEN = 1.0  # seconds after which a program that closed our files is done with that
 _STATE = {}
 
@@ -77,13 +86,58 @@ _start_new_thread = _thread.start_new_thread
 _start_joinable_thread = getattr(_thread, "start_joinable_thread", None)  # Python 3.13
 _ThreadHandle = getattr(_thread, "_ThreadHandle", None)  # 3.13
 _set_sentinel = getattr(_thread, "_set_sentinel", None)  # before 3.13
-_sleep = time.sleep
+
+
+class _real(object):
+    """More of what this module calls, as it is before the program runs.
+
+    Programs put functions of their own in the place of these, as eventlet, pyfakefs and
+    freezegun do, for their own calls. The last two also do that to the names which a module
+    has for them, but not to those in a class.
+    """
+
+    access = os.access
+    close = os.close
+    dup2 = os.dup2
+    fstat = os.fstat
+    ftruncate = os.ftruncate
+    getpid = os.getpid
+    getppid = os.getppid
+    lseek = os.lseek
+    open = os.open
+    read = os.read
+    stat = os.stat
+    sysconf = os.sysconf
+    write = os.write
+    sleep = time.sleep
+    monotonic = time.monotonic
+    time = time.time
+    current_frames = getattr(sys, "_current_frames", None)
+    isenabled = gc.isenabled
+    disable = gc.disable
+    enable = gc.enable
+    get_threshold = getattr(gc, "get_threshold", None)  # PyPy has none
+    set_threshold = getattr(gc, "set_threshold", None)
+
+
+_ONCE = ((),)  # starmap(function, _ONCE) calls it once, with no arguments
+_FIRST = itemgetter(0)
+_PLACE = attrgetter("f_code", "f_lineno")
+
+# A garbage collection starts in the thread that makes one object too many, or in Python 3.12
+# in the one that runs next, and there it calls the finalizers of what it finds. None may
+# start in the sampler's thread. So while that is at work, this is how many objects are too
+# many. gc.disable() would not do: programs ask gc.isenabled(), to put back later what they
+# found, and one that asked at the wrong moment would leave its collector off for good.
+_FAR = 20000003
+_RAISED = (_FAR, _FAR, _FAR) if sys.version_info[:2] == (3, 12) else (_FAR,)
+_THRESHOLDS = [_real.get_threshold() if _real.get_threshold else None]  # the program's
 
 
 def _debug(message):
     if os.environ.get("WHYKILLED_DEBUG"):
         try:
-            os.write(2, ("whykilled hook: %s\n" % (message,)).encode("utf-8", "replace"))
+            _real.write(2, ("whykilled hook: %s\n" % (message,)).encode("utf-8", "replace"))
         except OSError:
             pass
 
@@ -91,7 +145,7 @@ def _debug(message):
 def _chain(hook_dir):
     """Import the sitecustomize that this module shadowed, if there is one."""
     me = sys.modules.get("sitecustomize")
-    if me is None or getattr(me, "__file__", None) != __file__:
+    if me is None or vars(me) is not globals():
         return
     sys.path[:] = [
         p for p in sys.path if not (isinstance(p, str) and os.path.abspath(p) == hook_dir)
@@ -115,24 +169,28 @@ def _open(path, more=0):
     its own file a moment ago. A program can also run without stdout, for example (`>&-`),
     and what it prints all the same, to the number 1, must not end up in the record.
     """
-    low = fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | more, 0o644)
+    low = fd = _real.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | more, 0o644)
     st = None
     try:
         # Not of the descriptor: by now `low` can be a file of the program, if that runs.
-        st = os.stat(path)
+        st = _real.stat(path)
         for number in range(_highest(), low, -1):
             try:
-                os.fstat(number)
+                there = _real.fstat(number)
             except OSError as exc:
                 if _from_program(exc):  # a handler's, which says nothing about the number
                     raise
-                fd = number  # it is free
-                os.dup2(low, fd, False)
-                break
+            else:
+                if (there.st_dev, there.st_ino) != (st.st_dev, st.st_ino):
+                    continue
+                # A program that embeds Python has ended an interpreter, which left this open.
+            fd = number
+            _real.dup2(low, fd, False)
+            break
         if fd != low:
             _close([(low, st.st_dev, st.st_ino)])
             if not _owned(fd, st.st_dev, st.st_ino):
-                os.close(fd)
+                _real.close(fd)
     except BaseException as exc:
         # A signal handler of the program raised, say. What was opened here is not left open.
         try:
@@ -141,7 +199,7 @@ def _open(path, more=0):
             elif _from_program(exc) or not isinstance(exc, Exception):
                 # Handlers run in the main thread, where this module opens files only as the
                 # program starts and in a child just after fork(): `low` is still ours.
-                os.close(low)
+                _real.close(low)
         except Exception:
             pass  # what the program gets is what was raised first
         raise
@@ -151,7 +209,7 @@ def _open(path, more=0):
 def _highest():
     """The highest number to use. A process may have fewer files open than that."""
     try:
-        most = os.sysconf("SC_OPEN_MAX")
+        most = _real.sysconf("SC_OPEN_MAX")
     except (OSError, ValueError) as exc:
         if _from_program(exc):
             raise
@@ -164,7 +222,7 @@ def _owned(fd, dev, ino):
     if fd < 0:
         return False
     try:
-        st = os.fstat(fd)
+        st = _real.fstat(fd)
     except OSError as exc:
         if _from_program(exc):
             raise
@@ -176,7 +234,25 @@ def _close(files):
     """Close those of these files, as _open() returned them, that are still ours."""
     for file in files:
         if _owned(*file):
-            os.close(file[0])
+            _real.close(file[0])
+
+
+def _start_ticks():
+    """Linux: when this process started, in clock ticks since the machine did. That tells it
+    from a later one with the same pid, whatever happens to the clock."""
+    if sys.platform != "linux":
+        return None
+    fd = None
+    try:
+        fd = _real.open("/proc/self/stat", os.O_RDONLY)
+        return int(_real.read(fd, 4096).rpartition(b")")[2].split()[19])  # field 22
+    except (OSError, ValueError, IndexError) as exc:
+        if _from_program(exc):
+            raise
+        return None
+    finally:
+        if fd is not None:
+            _real.close(fd)
 
 
 def _json(value):
@@ -225,8 +301,87 @@ def _crowded():
     for name in ("_interpreters", "_xxsubinterpreters"):
         module = sys.modules.get(name)
         if module is not None:
-            return len(module.list_all()) > 1
+            # In one go: in Python 3.12 an interpreter ends with the last reference to its id.
+            return sum(map(len, starmap(module.list_all, _ONCE))) > 1
     return False
+
+
+def _lower():
+    """An iterator. Running through it gives the program the threshold back that is raised."""
+    if _THRESHOLDS[0] is None:
+        return iter(())
+    raised = map(_FAR.__eq__, map(_FIRST, starmap(_real.get_threshold, _ONCE)))
+    return starmap(_real.set_threshold, compress(_THRESHOLDS, raised))
+
+
+def _raise(found):
+    """An iterator. Running through it raises the threshold, and adds the old ones to `found`."""
+    if _THRESHOLDS[0] is None:
+        return iter(())
+    enabled = []
+    return chain(
+        map(enabled.append, starmap(_real.isenabled, _ONCE)),
+        starmap(_real.disable, _ONCE),  # because the next step makes an object
+        map(found.append, starmap(_real.get_threshold, _ONCE)),
+        starmap(_real.set_threshold, (_RAISED,)),
+        starmap(_real.enable, compress(_ONCE, enabled)),
+    )
+
+
+def _raised(found):
+    """The rest of that, in lines of Python, which may start a collection only after it."""
+    if not found:
+        return
+    known = _THRESHOLDS[0]
+    if found[0] != known:
+        # A program can also have read the raised one, and set that or a multiple of it later.
+        _THRESHOLDS[0] = known = tuple(
+            [
+                old * (now // _FAR) if now and now % _FAR == 0 else now
+                for old, now in zip(known, found[0])  # noqa: B905 (for Python 3.7)
+            ]
+        )
+    if len(_RAISED) > 1:
+        # Python 3.12 has just dropped the collection that another thread had made due. It
+        # looks at all three for that. From here on the first is enough, and what a program
+        # reads is as close to the truth as it can be.
+        _real.set_threshold(_FAR, *known[1:])
+
+
+def _meanwhile(*calls):
+    """Run through these iterators in the sampler's thread. Returns a list of what each gave.
+
+    They call C functions that wait, read or write, and other threads run while those do. The
+    program gets its threshold back for that time. C code does all of this in one go: a
+    collection could start in this thread at any line of Python in between.
+    """
+    found, results = [], [[] for _ in calls]
+    taken = list(map(map, [result.append for result in results], calls))
+    after = _raise(found)
+    try:
+        any(chain(_lower(), chain.from_iterable(taken), after))  # each step gives None
+    except BaseException:
+        any(after)
+        raise
+    finally:
+        _raised(found)
+    return results
+
+
+def _stacks(idents, depth):
+    """The stacks of these threads, two or more, each as a list of (code object, line number)
+    with the innermost first and no more than `depth` of them. KeyError if one has ended.
+
+    While this thread refers to the frame of a function that returns, the local variables of
+    that function stay, and they would go in this thread when it lets the frame go. So C code
+    takes the frames, goes through them and drops them, all while list() runs.
+    """
+    taken = map(itemgetter(*idents), starmap(_real.current_frames, _ONCE))
+    first = map(repeat, chain.from_iterable(taken), repeat(1))
+    # For each of them: the frame, getattr(frame, "f_back") and so on, up to the None.
+    steps = map(chain, first, map(repeat, repeat("f_back"), repeat(depth - 1)))
+    frames = map(takewhile, repeat(bool), map(accumulate, steps, repeat(getattr)))
+    return list(map(list, map(map, repeat(_PLACE), frames)))
 
 
 def _passed(lock, timeout):
@@ -256,14 +411,24 @@ class _Thread(object):
         self.handle = _ThreadHandle() if _ThreadHandle is not None else None  # since then
 
     def start(self):
+        # The thread runs through this in C code, and _main() is the one part in Python.
+        found = []
+        whole = chain(_raise(found), starmap(self._main, ((found,),)), _lower())
         if self.handle is not None:
-            begin = map(partial(_start_joinable_thread, handle=self.handle), (self._main,))
+            begin = map(partial(_start_joinable_thread, handle=self.handle), (partial(any, whole),))
         else:
-            begin = map(_start_new_thread, (self._main,), ((),))
+            begin = map(_start_new_thread, (any,), ((whole,),))
         # In one go as well: either there is a thread and it is known, or there is none.
         self.started.extend(begin)
 
-    def _main(self):
+    def _main(self, found):
+        try:
+            _raised(found)
+            self._run()
+        except BaseException as exc:  # what comes after this in the thread has to happen
+            _debug("the thread failed: %r" % (exc,))
+
+    def _run(self):
         _signal.pthread_sigmask(_signal.SIG_BLOCK, _every_signal())
         self.native_id = _get_native_id()
         if self.handle is None:
@@ -311,14 +476,16 @@ class _Sampler(object):
         self.forked_from = forked_from
         # Made in a child: what is left to do before it samples there (see _start_in_child).
         self.steps_left = 3 if forked_from is not None else 0
-        self.pid = os.getpid()
-        self.born = round(time.time(), 3)  # tells it from one before an os.execv()
+        self.pid = _real.getpid()
+        self.born = round(_real.time(), 3)  # tells it from one before an os.execv()
+        self.start_ticks = _start_ticks()
         self.files = ()  # both files of the ring, as _open() returns them
         self.file = None  # the one that is written to now
         self.lost = None  # when it turned out that the program has closed them
         self.reopened = False  # after that
         self.seq = 0
-        self.nbytes = 0
+        self.nbytes = 0  # written to it since the start of the segment
+        self.size = 0  # and with that, or UNKNOWN when it is not what the position says
         self.torn = False  # the last line in the file lacks its end
         # The end of the last segment start, from the command line on, as JSON text, and
         # what it was made from.
@@ -374,19 +541,21 @@ class _Sampler(object):
         again = self.file is self.files[self.seq & 1]  # its start found no room
         self.file = self.files[self.seq & 1]
         if not _owned(*self.file):
-            self.lost = time.monotonic()
+            self.lost = _real.monotonic()
             return
         failed = self.torn or again  # a write after the last whole line found no room
-        os.ftruncate(self.file[0], 0)
+        _real.ftruncate(self.file[0], 0)
+        self.size = 0
         self.forget()
         self.torn = failed  # so the start begins with the mark of that: it came before
         head = {
             "v": 1,
             "pid": self.pid,
-            "ppid": os.getppid(),
+            "ppid": _real.getppid(),
             "seq": self.seq,
             "born": self.born,
-            "t": round(time.time(), 3),
+            "start": self.start_ticks,
+            "t": round(_real.time(), 3),
             "interval": self.interval,
         }
         if self.forked_from is not None:
@@ -410,9 +579,12 @@ class _Sampler(object):
         self.seq += 1
 
     def begin(self):
-        """Try the start of this file again if it found no room. That comes before a line is
-        made for the file, which then has a later time and refers to what is noted for it."""
-        if self.lost is None and len(self.files) == 2 and self.file is self.files[self.seq & 1]:
+        """Go on in the other file when this one is full, and try its start again when that
+        found no room. This comes before a line is made for the file, which then has a later
+        time and refers to what is noted for it."""
+        if self.lost is not None or len(self.files) < 2:
+            return
+        if self.nbytes > self.seg_bytes or self.file is self.files[self.seq & 1]:
             self.next_segment()
 
     def append(self, data):
@@ -420,22 +592,56 @@ class _Sampler(object):
         if self.torn:
             data = b"\0\n" + data
         self.torn = True
-        done = os.write(self.file[0], data)
-        self.nbytes += done
-        if done < len(data):
-            raise OSError("no room for a whole line")
-        self.torn = False
+        self.appended(data, _real.write(self.file[0], data))
 
-    def write(self, text):
-        if self.lost is not None:
-            return
-        data = text.encode("ascii", "backslashreplace")
-        if not _owned(*self.file):
-            self.lost = time.monotonic()
-            return
-        self.append(data)
-        if self.nbytes > self.seg_bytes:
-            self.next_segment()
+    def appended(self, data, done):
+        self.nbytes += done
+        self.size += done
+        self.torn = done < len(data)
+        if self.torn:
+            raise OSError("no room for a whole line")
+
+    def write(self, data):
+        if self.lost is None:
+            if not _owned(*self.file):
+                self.lost = _real.monotonic()
+                return
+            self.append(data)
+
+    def write_and_wait(self, data, stopped, wait):
+        """In the sampler's thread: write the lines of a sample, if there are any, and wait
+        until the next one is due. Returns what `stopped` says.
+
+        The program has its collector as it is during both, and one go for the two costs less.
+        No object may be made before _raise() has run, and fstat() makes one. So what shows
+        that the file is still ours is that its position is the end of what was written. An
+        error makes objects as well. That is why it goes another way after one.
+        """
+        fd = self.file[0]
+        waits = starmap(stopped, ((True, wait),) if wait > 0 else ())
+        if data and (self.torn or self.size < 0):
+            self.write(data)
+            data = b""
+        ours = map(self.size.__eq__, starmap(_real.lseek, ((fd, 0, os.SEEK_CUR),)))
+        writes = starmap(_real.write, compress(((fd, data),), ours) if data else ())
+        try:
+            done, asked = _meanwhile(writes, waits)
+        except OSError:
+            if _owned(*self.file):
+                self.torn = True
+                raise
+            done, asked = [], []  # the program has closed it
+        asked = any(asked)
+        try:
+            if done:
+                self.appended(data, done[0])
+            elif data:
+                self.write(data)  # which looks whose file it is
+                self.size = UNKNOWN
+        except OSError:
+            if not asked:
+                raise
+        return asked
 
     def recover(self):
         """The program has closed our files. Open them again. False if there are none now.
@@ -444,7 +650,7 @@ class _Sampler(object):
         Nothing is opened while it may be at it. When it happens a second time, the files are
         opened only to say that there are no more samples.
         """
-        if time.monotonic() < self.lost + REOPEN:
+        if _real.monotonic() < self.lost + REOPEN:
             return False
         again = self.reopened
         if again:
@@ -469,51 +675,57 @@ class _Sampler(object):
         """Record once that no samples are taken from here on."""
         if self.noted != reason:
             self.begin()
-            self.write("N %.3f %s\n" % (time.time(), reason))
-            self.noted = reason  # after the write, which may start a new segment
+            self.write(b"N %.3f %s\n" % (_real.time(), reason.encode("ascii")))
+            self.noted = reason
 
-    def sample(self, lag=0.0):
-        self.begin()
-        now = time.time()
-        if sys.version_info < (3, 15) and _crowded():
-            self.note("interpreters")
-            return
-        frames = sys._current_frames()
-        self.noted = None
+    def look(self):
+        """The ids of the threads to show, the main thread first, and their stacks."""
         me = self.ident
         main = self.main
-        order = []
-        if main in frames and main != me:
-            order.append(main)
-        for tid in frames:
-            if tid != main and tid != me:
-                if len(order) >= self.max_threads:
-                    break
-                order.append(tid)
+        while True:
+            idents = list(chain.from_iterable(starmap(_real.current_frames, _ONCE)))
+            order = [main] if main in idents and main != me else []
+            order += [tid for tid in idents if tid != main and tid != me]
+            del order[self.max_threads :]
+            if not order:
+                return order, []
+            try:
+                # Some more than are shown, for those of this module that are left out.
+                return order, _stacks([me] + order, self.max_depth + 20)[1:]
+            except KeyError:
+                pass  # one of them has just ended
+
+    def sample(self, lag=0.0):
+        """The lines for the stacks as they are now."""
+        self.begin()
+        now = _real.time()
+        if sys.version_info < (3, 15) and _crowded():
+            self.note("interpreters")
+            return b""
+        order, stacks = self.look()
+        self.noted = None
+        main = self.main
         codes = self.codes
         names = self.names
         active = getattr(sys.modules.get("threading"), "_active", {})
+        # In one go: this thread may not be the last to refer to a thread object either.
+        titles = list(map(getattr, map(active.get, order), repeat("_name"), repeat(None)))
         max_depth = self.max_depth
         out = []
         parts = []
-        mine = globals()
-        for tid in order:
-            frame = frames[tid]
-            while frame is not None and frame.f_globals is mine:
-                frame = frame.f_back  # it waits in this module, for a fork or at the exit
-            if frame is None:
+        for tid, stack, name in zip(order, stacks, titles):  # noqa: B905
+            start = 0
+            while start < len(stack) and stack[start][0].co_filename == _NAME:
+                start += 1  # it waits in this module, for a fork or at the exit
+            if start == len(stack):
                 continue
-            thread = active.get(tid)
-            name = "MainThread" if tid == main else "?"
-            if thread is not None:
-                name = thread.name
+            if name is None:
+                name = "MainThread" if tid == main else "?"
             if names.get(tid) != name:
                 names[tid] = name
                 out.append("T " + _json([tid, name]) + "\n")
             segs = []
-            depth = 0
-            while frame is not None and depth < max_depth:
-                code = frame.f_code
+            for code, line in stack[start : start + max_depth]:
                 ent = codes.get(id(code))
                 if ent is None or ent[0] is not code:
                     cid = self.next_id
@@ -522,24 +734,19 @@ class _Sampler(object):
                     ent = codes[id(code)] = (code, str(cid))
                     where = [cid, code.co_filename, code.co_name, code.co_firstlineno]
                     out.append("C " + _json(where) + "\n")
-                segs.append(ent[1] + ":" + str(frame.f_lineno or 0))
-                frame = frame.f_back
-                depth += 1
-            if frame is not None:
+                segs.append(ent[1] + ":" + str(line or 0))
+            if len(stack) > start + max_depth:
                 segs.append("+")
             parts.append(str(tid) + "=" + ",".join(segs))
-        frame = None
-        frames = None
         body = " ".join(parts)
         if lag >= 0.05:
             out.insert(0, "L %.3f\n" % lag)
         if body == self.last_body and len(out) <= (lag >= 0.05):
             out.append("= %.3f\n" % now)
-            self.write("".join(out))
         else:
             self.last_body = body
             out.append("S %.3f %s\n" % (now, body))
-            self.write("".join(out))
+        return "".join(out).encode("ascii", "backslashreplace")
 
     def run(self, stopped):
         """Take a sample whenever one is due, until asked to stop.
@@ -549,44 +756,46 @@ class _Sampler(object):
         """
         self.ident = _get_ident()
         interval = self.interval
-        clock = time.monotonic
+        clock = _real.monotonic
         due = max(self.due, self.begun)  # not late before this thread was started
         wait = due - clock()
         look = clock() + RUN_CHECK
+        data = b""  # the lines of the last sample
         while True:
-            if (wait > 0 and stopped(True, wait)) or self.finished:
-                return
-            now = clock()
-            if now >= look:
-                look = now + RUN_CHECK
-                try:
-                    over = _run_over()
-                except Exception:  # of a function of the program in place of os.stat
-                    over = False
-                if over:
-                    self.finished = True
-                    return
-            lag = now - due
-            # Set before the sample: while that writes, native code may take the lock.
-            due = self.due = now + interval
             try:
+                asked = self.write_and_wait(data, stopped, wait)
+                if data:
+                    self.errors = 0
+                data, wait = b"", interval
+                if asked or self.finished:
+                    return
+                now = clock()
+                if now >= look:
+                    look = now + RUN_CHECK
+                    # access() makes no object, as stat() does, but it does not say why it failed.
+                    there = _meanwhile(starmap(_real.access, ((_STATE["home"], os.F_OK),)))
+                    if there == [[False]] and _run_over():
+                        self.finished = True
+                        return
+                lag = now - due
+                # Counted from here: native code may take the lock while the sample is written.
+                due = self.due = now + interval
                 if self.lost is None or self.recover():
-                    self.sample(lag)
-                self.errors = 0
+                    data = self.sample(lag)
             except Exception as exc:  # the sampler must never disturb the program
+                data, wait = b"", interval
                 self.forget()
                 self.errors += 1
                 if self.errors == 1:
                     _debug("sample failed: %r" % (exc,))
                 if self.errors >= 50 and not isinstance(exc, OSError):
                     return  # else the disk is full, and can have room again
-            wait = interval
 
     def start(self):
         if self.blind:
             self.note("no-gil")
             return
-        self.begun = time.monotonic()  # the thread itself may have to wait for the lock
+        self.begun = _real.monotonic()  # the thread itself may have to wait for the lock
         if self.due is None:
             self.due = self.begun + self.interval
         thread = _Thread(self.run)
@@ -655,7 +864,7 @@ class _Sampler(object):
             return
         try:
             self.begin()
-            self.write("X %.3f\n" % time.time())
+            self.write(b"X %.3f\n" % _real.time())
         except Exception:
             pass
 
@@ -669,20 +878,20 @@ def _wait_gone(tid, patience=1.0):
     """
     if sys.version_info < (3, 12):
         return
-    if os.path.isdir("/proc/self/task"):
+    if _real.access("/proc/self/task", os.F_OK):
         task = "/proc/self/task/%s" % (tid,)
-        deadline = time.monotonic() + patience  # it only has to be scheduled once more
-        while tid and os.path.exists(task) and time.monotonic() < deadline:
-            _sleep(0.0001)
+        deadline = _real.monotonic() + patience  # it only has to be scheduled once more
+        while tid and _real.access(task, os.F_OK) and _real.monotonic() < deadline:
+            _real.sleep(0.0001)
     elif sys.version_info < (3, 13):
-        _sleep(0.002)  # no /proc to look at, and join() does not wait for the OS thread
+        _real.sleep(0.002)  # no /proc to look at, and join() does not wait for the OS thread
 
 
 def _run_over():
     """Has the run ended that this process was started in? whykilled then deletes the folder
     of this module's copy."""
     try:
-        os.stat(_STATE["home"])
+        _real.stat(_STATE["home"])
     except OSError as exc:
         if _from_program(exc):
             raise
@@ -691,64 +900,13 @@ def _run_over():
     return False
 
 
-# The functions of os that this module calls in the midst of the program's work. A program
-# can put functions of its own in their place, as eventlet and pyfakefs do.
-_OS_CALLS = (
-    "getpid",
-    "open",
-    "stat",
-    "fstat",
-    "dup2",
-    "close",
-    "write",
-    "ftruncate",
-    "getppid",
-    "sysconf",
-)
-
-
-def _code_of(function):
-    """The code that a call of `function` runs first, if that is Python code."""
-    for _ in range(4):  # a method in a partial, say
-        code = getattr(function, "__code__", None)
-        if code is not None or not callable(function):
-            return code
-        if isinstance(function, partial):
-            function = function.func
-        else:  # a method, or an object of a class with a __call__ method
-            method = getattr(type(function), "__call__", None)  # noqa: B004 (not a test)
-            function = getattr(function, "__func__", None) or method
-    return None
-
-
 def _from_program(exc):
     """Was it raised by a signal handler of the program that ran in the midst of this
-    module's code? Such an exception is the program's, and must get there.
-
-    It comes from a frame of the program then. But this module also calls functions of
-    the program, those in place of ones of os, and what they raise is this module's,
-    unless a handler of the program ran in them.
-    """
+    module's code? Such an exception is the program's, and must get there."""
     trace = exc.__traceback__
     while trace is not None and trace.tb_frame.f_globals is globals():
         trace = trace.tb_next
-    if trace is None:
-        return False  # raised here, or by C code that was called from here
-    if trace.tb_frame.f_code not in set(_code_of(getattr(os, name, None)) for name in _OS_CALLS):
-        return True
-    handlers = set()
-    valid = getattr(_signal, "valid_signals", None)
-    for signum in valid() if valid else range(1, _signal.NSIG):
-        try:
-            handlers.add(_code_of(_signal.getsignal(signum)))
-        except (OSError, ValueError):
-            pass
-    trace = trace.tb_next  # one that ran in there; the code of a decorator can be both
-    while trace is not None:
-        if trace.tb_frame.f_code in handlers:
-            return True
-        trace = trace.tb_next
-    return False
+    return trace is not None  # else it was raised here, or by C code that was called from here
 
 
 def _resume(sampler):
@@ -767,9 +925,10 @@ def _start_in_child(old):
     A signal handler of the program can raise in here, and then this runs once more. Each
     step is marked as done in one go, so the second run goes on where the first one stopped.
     """
+    any(_lower())  # the thread of the parent may have been at work
     try:
         new = _STATE.get("sampler")
-        if new is None or new.pid != os.getpid():
+        if new is None or new.pid != _real.getpid():
             if old is None:
                 return
             _STATE["sampler"] = None  # the old one writes to the record of the parent
@@ -804,7 +963,7 @@ def _start_in_child(old):
             raise
         _debug("could not start in forked child: %r" % (exc,))
         new = _STATE.get("sampler")
-        if new is not None and new.pid == os.getpid() and new.steps_left == 3:
+        if new is not None and new.pid == _real.getpid() and new.steps_left == 3:
             _STATE["sampler"] = None  # it has no files to write to: as if there were none
             try:
                 _close(new.files)
@@ -835,7 +994,7 @@ def _forked(sampler):
     """A wrapped function has come back, in the parent or in the child. Doing this twice does
     no harm."""
     _WRAPPED.pop(_get_ident(), None)
-    if os.getpid() == sampler.pid:
+    if _real.getpid() == sampler.pid:
         _resume(sampler)
     else:
         _WRAPPED.clear()  # the other threads are not in this process
@@ -961,7 +1120,7 @@ def _after_c_fork_child(_):
 
 def _at_exit():
     sampler = _STATE.get("sampler")
-    if sampler is not None and sampler.pid == os.getpid():
+    if sampler is not None and sampler.pid == _real.getpid():
         sampler.mark_exit()
 
 
@@ -995,13 +1154,16 @@ def _fault_setup(run_dir, forked=False):
             _STATE["fault_wanted"] = False  # it stays as the program wants it
             _fault_end()
             return
-        if stream is not None:
-            # Ours, but closed by the program or inherited through fork: point it elsewhere.
-            _fault_end()
-        file = _open(os.path.join(run_dir, "fault-%d.txt" % os.getpid()))
+        # There is none yet, or it is closed by the program, or inherited through a fork. When
+        # it is enabled already, enable() only changes the file. A disable() before that would
+        # put back what SIGABRT and the like did at the start of the program, which may have
+        # set a handler of its own since.
+        old, file = file, _open(os.path.join(run_dir, "fault-%d.txt" % _real.getpid()))
         stream = _FaultFile(file[0])
         _STATE["fault"] = (_weakref.ref(stream), file)
         faulthandler.enable(file=stream, all_threads=True)
+        if old not in (None, file):  # the same if this was interrupted after _open() before
+            _close([old])
     except Exception as exc:
         if _from_program(exc):
             raise
@@ -1016,14 +1178,19 @@ def _fault_end():
     if stream() is not None:
         import faulthandler
 
-        faulthandler.disable()
+        # disable() would undo more than that, see _fault_setup().
+        faulthandler.enable(file=_FaultFile(NO_FD), all_threads=True)
     _close([file])
 
 
 def _line_buffer():
+    """Make stdout line-buffered if it is a pipe, so that a kill does not lose the last lines.
+    That can be a pipe to another program of the job, such as tee. A file is left as it is."""
     stream = getattr(sys, "stdout", None)
     try:
-        if stream is not None and not stream.line_buffering:
+        if stream is None or stream.line_buffering:
+            return
+        if _real.fstat(stream.fileno()).st_mode & 0o170000 == 0o010000:  # S_IFIFO
             stream.reconfigure(line_buffering=True)
     except Exception as exc:
         _debug("stdout left as it was: %r" % (exc,))
@@ -1052,7 +1219,7 @@ def _main_interpreter():
     return True
 
 
-def _start(run_dir):
+def _start(run_dir, home):
     if _STATE.get("started"):
         return
     _STATE["started"] = True
@@ -1061,11 +1228,11 @@ def _start(run_dir):
         _line_buffer()
     if not _main_interpreter():
         return
-    _STATE["home"] = os.path.dirname(os.path.abspath(__file__))
+    _STATE["home"] = home
     _STATE["fault_wanted"] = env.get("WHYKILLED_FAULTHANDLER") == "1"
     _fault_setup(run_dir)
     interval = _number("WHYKILLED_STACK_INTERVAL", "0.1", 0.0)
-    if interval <= 0 or not hasattr(sys, "_current_frames"):
+    if interval <= 0 or _real.current_frames is None:
         return
     import atexit
 
@@ -1094,8 +1261,7 @@ def _start(run_dir):
                 setattr(os, name, _wrap_fork(getattr(os, name), patience=patience))
 
 
-def _boot():
-    hook_dir = os.path.dirname(os.path.abspath(__file__))
+def _boot(hook_dir):
     # Keep this module alive under a private name once the real sitecustomize replaces it.
     sys.modules.setdefault("_whykilled_hook", sys.modules.get(__name__))
     try:
@@ -1104,9 +1270,16 @@ def _boot():
         run_dir = os.environ.get("WHYKILLED_RUN_DIR")
         if run_dir:
             try:
-                _start(run_dir)
+                _start(run_dir, hook_dir)
             except Exception as exc:
                 _debug("not started: %r" % (exc,))
 
 
-_boot()
+# Its functions run in the program now and then, around a fork. For a tool like coverage.py
+# they would be a part of the program, in a file that it finds deleted later. Such tools leave
+# out what is in no file, and they know that by a name like this one, as "<string>" is.
+_NAME = "<whykilled hook>"
+_HOME = os.path.dirname(os.path.abspath(__file__))
+del __file__
+_imp._fix_co_filename(sys._getframe().f_code, _NAME)
+_boot(_HOME)
