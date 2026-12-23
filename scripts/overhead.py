@@ -46,7 +46,7 @@ from pathlib import Path
 
 from whykilled.probes import Probe
 from whykilled.record import RunWriter, list_runs, load_record
-from whykilled.supervisor import HOOK_DIR
+from whykilled.supervisor import HOOK_DIR, pipe_ids
 
 CPU_LOOP = """
 import sys, time
@@ -214,6 +214,7 @@ print((time.perf_counter() - start) / count, file=sys.stderr)
 """
 
 Timing = tuple[float, float, int]  # CPU of the job, CPU of every process, stack samples
+LINE_BUFFER = "the pipe that is made for the run"
 
 
 def plain_env() -> dict[str, str]:
@@ -228,8 +229,30 @@ def hook_env(run_dir: str, interval: str, line_buffer: bool = False) -> dict[str
     env = plain_env()
     env.update(PYTHONPATH=HOOK_DIR, WHYKILLED_RUN_DIR=run_dir, WHYKILLED_STACK_INTERVAL=interval)
     if line_buffer:
-        env["WHYKILLED_LINEBUF"] = "1"
+        env["WHYKILLED_LINEBUF"] = LINE_BUFFER
     return env
+
+
+def run_captured(command: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """Like subprocess.run() with capture_output, and with the pipe's number for the hook."""
+    if env.get("WHYKILLED_LINEBUF") != LINE_BUFFER:
+        return subprocess.run(command, env=env, capture_output=True, text=True, check=True)
+    reader, writer = os.pipe()
+    env = {**env, "WHYKILLED_LINEBUF": pipe_ids([writer])}
+    with (
+        tempfile.TemporaryFile("w+") as errors,
+        subprocess.Popen(command, env=env, stdout=writer, stderr=errors) as proc,
+    ):
+        os.close(writer)
+        while os.read(reader, 32768):
+            pass
+        os.close(reader)
+        code = proc.wait()
+        errors.seek(0)
+        text = errors.read()
+    if code != 0:
+        raise subprocess.CalledProcessError(code, command, stderr=text)
+    return subprocess.CompletedProcess(command, code, "", text)
 
 
 def children_cpu() -> float:
@@ -257,7 +280,7 @@ class Bench:
 
     def timed(self, command: list[str], env: dict[str, str]) -> Timing:
         before = children_cpu()
-        done = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
+        done = run_captured(command, env)
         every = children_cpu() - before
         _wall, cpu = done.stderr.split()[-2:]
         samples = count_samples(self.hook_dir) + count_samples(self.records)

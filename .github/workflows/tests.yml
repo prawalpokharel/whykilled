@@ -98,16 +98,16 @@ jobs:
         with:
           name: docker-cases
           path: docker_cases.log
-      - name: An OOM kill in a systemd scope, outside of containers, with the kernel log, 20 times
+      - name: OOM kills in systemd scopes, outside of containers, with the kernel log, 20 of each of three jobs
         run: sudo "$(command -v python)" scripts/systemd_scope.py 20
 
-  # The same 150 times on each version of Ubuntu, for recorded/systemd_scope.log. Only when a
+  # The same with 150 of each on each version of Ubuntu, for recorded/systemd_scope.log. Only when a
   # run by hand asks for it.
   systemd-scope:
     if: inputs.real_oom
     name: systemd-scope (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
