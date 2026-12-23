@@ -183,6 +183,7 @@ def _run(args: argparse.Namespace, title: list[str]) -> int:
         quiet=args.quiet,
         keep=args.keep,
         title=title,
+        leaving=bool(title),
     )
     supervisor = Supervisor(options)
     code = supervisor.run()

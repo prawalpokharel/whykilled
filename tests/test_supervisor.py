@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import mmap
 import os
 import signal
 import sys
@@ -15,7 +16,7 @@ from whykilled.classify import lost_output
 from whykilled.process import end_process, spawn
 from whykilled.record import RunWriter, load_record
 from whykilled.sink import Sink
-from whykilled.supervisor import Options, Supervisor, _Source
+from whykilled.supervisor import SPARE, Options, Supervisor, _Source
 
 
 def fill(fd: int, data: bytes) -> bytes:
@@ -281,3 +282,32 @@ def test_a_burst_of_signals_to_the_group_is_answered_as_one(tmp_path, monkeypatc
 def test_without_witnesses_the_command_gets_the_signal(tmp_path, monkeypatch):
     result, passed = passing_on(tmp_path, monkeypatch, None, True)
     assert (result, passed["scope"]) == ([TO_COMMAND], None)
+
+
+def anonymous_memory() -> int:
+    """Bytes of memory of this process that are in use and belong to no file."""
+    with open("/proc/self/smaps_rollup") as fh:
+        return sum(int(line.split()[1]) << 10 for line in fh if line.startswith("Anonymous:"))
+
+
+def test_a_stop_signal_gives_back_the_memory_that_was_set_aside():
+    # systemd stops a unit when the kernel kills one of its processes for memory. whykilled
+    # must not ask for more just then, or the kernel kills it as well: before this, that was
+    # the end of 1 in 5 records of a job in a systemd scope.
+    sup = Supervisor(Options(argv=["true"]))
+    counted = os.path.exists("/proc/self/smaps_rollup")
+    handler = signal.getsignal(signal.SIGURG)
+    before = anonymous_memory() if counted else 0
+    sup._set_aside()
+    assert not sup.arrived and signal.getsignal(signal.SIGURG) == handler  # after the rehearsal
+    if counted:
+        assert anonymous_memory() - before >= SPARE
+    assert set(sup.spare[:: mmap.PAGESIZE]) == {1}
+    sup._on_signal(signal.SIGUSR1, None)  # no request to stop
+    assert set(sup.spare[:: mmap.PAGESIZE]) == {1}
+    sup._on_signal(signal.SIGTERM, None)
+    if counted:
+        assert anonymous_memory() - before < SPARE / 2
+        assert set(sup.spare[:: mmap.PAGESIZE]) == {0}
+    sup._on_signal(signal.SIGTERM, None)  # and a second one finds nothing to give back
+    assert [arrival.sig for arrival in sup.arrived] == [signal.SIGUSR1, *2 * [signal.SIGTERM]]

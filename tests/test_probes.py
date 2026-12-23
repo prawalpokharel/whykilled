@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,8 @@ from whykilled.probes import (
     KernelLog,
     Probe,
     cgroup_from_dir,
+    exit_readings,
+    libc_version,
     locate_cgroup,
     parse_kmsg,
     parse_mountinfo,
@@ -29,6 +32,9 @@ from whykilled.probes import (
     read_host_linux,
     read_tree_linux,
 )
+
+LINUX = sys.platform.startswith("linux")
+OOM_LINE = "Memory cgroup out of memory: Killed process 9 (python) total-vm:1kB"
 
 # mountinfo lines as the kernel prints them (fields shortened only in the device numbers)
 V2_HOST_MOUNT = (
@@ -538,6 +544,23 @@ def test_a_tree_with_more_processes_than_are_counted_says_so(tmp_path):
     assert (some["n"], some["child"], some["more"]) == (4, 7 * page, True)
 
 
+@pytest.mark.skipif(not LINUX, reason="other systems do not show the limits of a process")
+def test_exit_readings_hold_the_limits_of_the_process():
+    proc = subprocess.Popen(["sh", "-c", "ulimit -s 4096; ulimit -v 9000000; ulimit -t 77; exit 3"])
+    # Not waited for: it stays there as a zombie, as it does for whykilled.
+    os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+    found = exit_readings(proc.pid)
+    assert found.pop("cpu") < 5
+    assert found == {"cpu_limit": 77, "as_limit": 9000000 << 10, "stack_limit": 4096 << 10}
+    assert proc.wait() == 3
+
+
+def test_libc_version_is_that_of_glibc_or_none():
+    version = libc_version()
+    assert version is None or re.fullmatch(r"glibc \d+\.\d+.*", version)
+    assert version is None or LINUX
+
+
 # ---------------------------------------------------------------------------- kernel log
 
 
@@ -547,15 +570,25 @@ def test_kernel_log_reads_only_oom_lines(tmp_path):
     path.write_bytes(b"")
     log = KernelLog(str(path))
     assert log.readable and log.read_new() == []
-    with open(path, "ab") as fh:
-        fh.write(b"6,1,1,-;Memory cgroup out of memory: Killed process 9 (python) total-vm:1kB\n")
-    lines = log.read_new()
-    assert lines == ["Memory cgroup out of memory: Killed process 9 (python) total-vm:1kB"]
-    with open(path, "ab") as fh:
-        fh.write(b"6,2,2,-;eth0: link up\n")
+    with open(path, "a") as fh:
+        fh.write(f"6,1,1,-;{OOM_LINE}\n")
+    assert log.read_new() == [OOM_LINE]
+    with open(path, "a") as fh:
+        fh.write("6,2,2,-;eth0: link up\n")
     assert log.read_new() == []
     log.close()
     assert not log.readable
+
+
+def test_kernel_log_can_start_in_the_past(tmp_path):
+    path = tmp_path / "kmsg"
+    path.write_text(f"6,1,1,-;{OOM_LINE}\n")
+    log = KernelLog(str(path))
+    assert log.read_new() == []
+    log.close()
+    log = KernelLog(str(path), past=True)
+    assert log.read_new() == [OOM_LINE]
+    log.close()
 
 
 def test_kernel_log_that_cannot_be_opened(tmp_path):

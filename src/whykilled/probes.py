@@ -487,14 +487,16 @@ def parse_kmsg(raw: bytes) -> str | None:
 
 
 class KernelLog:
-    """Reads kernel log lines about the OOM killer that appear after it was opened."""
+    """Reads kernel log lines about the OOM killer: those that appear after it was opened
+    and, with `past`, those that the log still has from before."""
 
-    def __init__(self, path: str = "/dev/kmsg") -> None:
+    def __init__(self, path: str = "/dev/kmsg", past: bool = False) -> None:
         self.fd = -1
         self.error: str | None = None
         try:
             self.fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-            os.lseek(self.fd, 0, os.SEEK_END)
+            if not past:
+                os.lseek(self.fd, 0, os.SEEK_END)
         except OSError as exc:
             self.error = exc.strerror or str(exc)
             self.close()
@@ -507,7 +509,7 @@ class KernelLog:
         lines: list[str] = []
         if self.fd < 0:
             return lines
-        for _ in range(20000):
+        for _ in range(1000000):  # more than any log has
             try:
                 raw = os.read(self.fd, 8192)
             except BlockingIOError:
@@ -702,7 +704,8 @@ def exit_readings(pid: int, root: str = "/") -> dict:
     """Linux: what there is to read about a process that has ended, until it is waited for.
 
     cpu: seconds of CPU time that its threads used. cpu_limit: its hard RLIMIT_CPU in
-    seconds. as_limit: its RLIMIT_AS in bytes. A limit that is not set is left out.
+    seconds. as_limit, stack_limit: its RLIMIT_AS and RLIMIT_STACK in bytes. A limit that is
+    not set is left out.
     """
     out: dict = {}
     stat = _read_text(_join(root, f"/proc/{pid}/stat"))
@@ -716,6 +719,7 @@ def exit_readings(pid: int, root: str = "/") -> dict:
     for key, which, limit in (
         ("cpu_limit", resource.RLIMIT_CPU, 1),
         ("as_limit", resource.RLIMIT_AS, 0),
+        ("stack_limit", resource.RLIMIT_STACK, 0),
     ):
         try:
             value = resource.prlimit(pid, which)[limit]
@@ -724,6 +728,14 @@ def exit_readings(pid: int, root: str = "/") -> dict:
         if value != resource.RLIM_INFINITY:
             out[key] = value
     return out
+
+
+def libc_version() -> str | None:
+    """Such as "glibc 2.41", or None where the C library is another one, as on Alpine."""
+    try:
+        return os.confstr("CS_GNU_LIBC_VERSION")
+    except (OSError, ValueError):
+        return None
 
 
 # ------------------------------------------------------------------ where a pid is valid

@@ -865,6 +865,7 @@ _EVENT_FIELDS = {
     "cpu_all": _number,
     "cpu_limit": _int,
     "as_limit": _int,
+    "stack_limit": _int,
     "core": lambda v: v if isinstance(v, bool) else None,
     "tty": lambda v: v if isinstance(v, bool) else None,
     "running": lambda v: v if isinstance(v, bool) else None,
@@ -927,6 +928,12 @@ def _sample(row: dict) -> dict | None:
     return out
 
 
+_META_TEXTS = (
+    *("id", "cwd", "host", "platform", "kernel", "machine", "libc", "python", "whykilled"),
+    *("boot_id", "pid_ns", "mem_kind", "kernel_log", "gpu_tool", "job_group", "no_hook"),
+)
+
+
 def _meta(raw: dict | None) -> dict:
     if not raw:
         return {}
@@ -934,10 +941,7 @@ def _meta(raw: dict | None) -> dict:
     argv = raw.get("argv")
     if isinstance(argv, list):
         out["argv"] = [a for a in argv if isinstance(a, str)]  # shown through fmt_command
-    for key in ("id", "cwd", "host", "platform", "kernel", "machine", "python", "whykilled"):
-        if isinstance(raw.get(key), str):
-            out[key] = clean_text(raw[key])
-    for key in ("boot_id", "pid_ns", "mem_kind", "kernel_log", "gpu_tool", "job_group", "no_hook"):
+    for key in _META_TEXTS:
         if isinstance(raw.get(key), str):
             out[key] = clean_text(raw[key])
     for key in ("format", "supervisor_pid", "supervisor_start", "pid_ns_start"):

@@ -33,6 +33,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import mmap
 import os
 import platform
 import re
@@ -50,6 +51,7 @@ from . import __version__
 from .probes import (
     Probe,
     exit_readings,
+    libc_version,
     nvidia_smi_command,
     parse_nvidia_line,
     pid_space,
@@ -93,6 +95,13 @@ STALL = 2.0  # seconds a reader may take nothing before a stopped job stops wait
 PIPE_MAX = 1 << 20  # bytes: the most that a pipe holds
 OUTPUT_LOST = 125  # exit code when all went well but for output that could not be written
 FILES = 21  # more than whykilled ever has open beside stdin, stdout and stderr
+# Bytes of memory that are given back when a stop signal comes, before anything else. systemd
+# sends one to all processes of a unit when the kernel has killed one of them for memory. The
+# memory of that process is not free yet, and when whykilled asks for some at that moment, the
+# kernel may kill it as well.
+SPARE = 1 << 20
+REHEARSAL = signal.SIGURG  # what nobody sends to whykilled, and does nothing by default
+GIVE_BACK = (*STOP_REQUESTS, REHEARSAL)
 
 
 @dataclass
@@ -109,6 +118,7 @@ class Options:
     quiet: bool = False
     keep: int = 20
     title: list[str] = field(default_factory=list)  # for `ps`, without the command
+    leaving: bool = False  # the process ends right after the run
 
 
 @dataclass
@@ -257,6 +267,7 @@ class Supervisor:
         self.arrived: list[_Arrival] = []  # signals still to be recorded or passed on
         self.received = 0
         self.stop_asked = False
+        self.spare: mmap.mmap | None = None  # see SPARE
         self.interrupted = False  # the command was ended by SIGINT, as after Ctrl-C
         self.gpu_tool: str | None = None
         self.started: float | None = None
@@ -378,11 +389,17 @@ class Supervisor:
         self.old_wakeup = signal.set_wakeup_fd(self.wake_w, warn_on_full_buffer=False)
 
     def _restore_signals(self) -> None:
+        """Undo _install_signals. When the process ends now, it ignores signals until then:
+        the command has ended, and its exit code is what counts. systemd's SIGTERM after an
+        OOM kill can come this late."""
         try:
             signal.set_wakeup_fd(self.old_wakeup)
         except (ValueError, OSError):
             pass
+        late = {getattr(signal, name) for name in FORWARDED} if self.opts.leaving else set()
         for sig, handler in self.previous.items():
+            if sig in late:
+                handler = signal.SIG_IGN
             try:
                 signal.signal(sig, handler)  # type: ignore[arg-type]
             except (ValueError, OSError, TypeError):
@@ -452,9 +469,31 @@ class Supervisor:
             return False
         return signum in (signal.SIGINT, signal.SIGQUIT)
 
+    def _set_aside(self) -> None:
+        """Take the memory that is given back when a stop signal comes.
+
+        It is given back once to try it. That takes memory by itself the first time: the
+        pages that are written to on the way are still shared with the witnesses, which are
+        forks, and the pipe of the wakeup descriptor has no page yet.
+        """
+        try:
+            self.spare = mmap.mmap(-1, SPARE, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+        except OSError:
+            return
+        before = signal.signal(REHEARSAL, self._on_signal)
+        signal.raise_signal(REHEARSAL)
+        signal.signal(REHEARSAL, before)
+        for at in range(0, SPARE, mmap.PAGESIZE):
+            self.spare[at] = 1  # it does not count before it has been written to
+
     def _on_signal(self, signum: int, frame: object) -> None:
         """Only take note of the signal. The wakeup descriptor ends select(), and the loop
         deals with it, also with one that came before the command was started."""
+        if self.spare is not None and signum in GIVE_BACK:
+            # The mapping stays: to take it away can take memory, and this never does.
+            self.spare.madvise(mmap.MADV_DONTNEED)
+            if signum == REHEARSAL:
+                return
         self.received += 1
         self.arrived.append(
             _Arrival(
@@ -1255,6 +1294,7 @@ class Supervisor:
             "kernel": platform.release(),
             "machine": platform.machine(),
             "python": platform.python_version(),
+            "libc": libc_version(),
             "pid1": os.getpid() == 1,
             "interval": opts.interval,
             "stack_interval": opts.stack_interval if stacks else 0,
@@ -1311,6 +1351,8 @@ class Supervisor:
                 retitle([*opts.title, f"(pid {self.child_pid})"])
             if guarded and self.witnesses is not None:
                 self.witnesses.guard(self.child_pid)
+            if self.probe.cgroup is not None:
+                self._set_aside()
             self._loop()
             self._reclaim_terminal()
             code = self._finish()
@@ -1319,6 +1361,7 @@ class Supervisor:
             # Before the signal handlers go: a second Ctrl-C does not cut the report off.
             self._report(code)
         finally:
+            self.spare = None
             self._reclaim_terminal()
             self._stop_gpu()
             self._dismiss_witnesses()

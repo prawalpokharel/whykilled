@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import pty
+import resource
 import select
 import shutil
 import signal
@@ -28,6 +29,7 @@ from conftest import (
     why_json,
     write_tree,
 )
+from whykilled.probes import libc_version
 from whykilled.record import list_runs, load_record
 from whykilled.supervisor import HOOK_DIR
 
@@ -800,7 +802,13 @@ def test_a_memory_error_under_an_address_space_limit(base):
     evidence = "\n".join(report["evidence"])
     assert "a Python MemoryError: an allocation failed inside the process" in evidence
     assert "the command could use at most 1.9 GiB of address space (`ulimit -v`)" in evidence
-    assert "whykilled's sampler thread takes about 74 MiB of that" in evidence
+    told = "whykilled's sampler thread takes about {} MiB of that"
+    stack = resource.getrlimit(resource.RLIMIT_STACK)[0]
+    taken = 64 + (2 if stack == resource.RLIM_INFINITY else stack >> 20)
+    if libc_version() is None:  # musl, where it takes little
+        assert "sampler thread" not in evidence
+    else:
+        assert told.format(taken) in evidence
 
 
 # ------------------------------------------------------------------------ why and list
