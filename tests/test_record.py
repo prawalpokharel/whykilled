@@ -696,6 +696,14 @@ def test_a_mark_in_front_of_a_segment_start_is_placed_after_the_segment_before(t
         assert load_record(tmp_path).py[4242].no_room == [(None, 60.0)]
 
 
+def test_a_process_began_no_later_than_its_sampler_was_made(tmp_path):
+    # On a full disk, the only start that gets in can be the one before the exit mark, and the
+    # report said that a process which ran for seconds ended before its first sample.
+    _segment(tmp_path / "py-4242.0", 0, ["X 63.000"], before="\0\n", t=63.0, born=60.0)
+    rec = load_record(tmp_path).py[4242]
+    assert (rec.started, rec.exit_t, rec.no_room) == (60.0, 63.0, [(None, 63.0)])
+
+
 def test_a_stack_record_that_a_full_disk_has_ended_is_noticed(tmp_path):
     path = tmp_path / "py-4242.0"
     stacks = ['C [0, "/app/a.py", "f", 1]', "S 61.000 7=0:3"]

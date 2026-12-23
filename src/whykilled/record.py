@@ -1117,7 +1117,9 @@ def _read_py(run_dir: Path) -> dict[int, PyRecord]:
         parts = [part for part in parts if part[0] == parts[-1][0]]
         newest = parts[-1][2]
         argv = newest.get("argv")
-        starts = [t for t in (_time(p[2].get("t")) for p in parts) if t is not None]
+        # A segment can begin long after the process: on a full disk, with its exit.
+        times = [_time(p[2].get(key)) for p in parts for key in ("t", "born")]
+        starts = [t for t in times if t is not None]
         interval = _number(newest.get("interval"))
         rec = PyRecord(
             pid=pid,

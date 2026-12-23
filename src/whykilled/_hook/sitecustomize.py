@@ -116,22 +116,35 @@ def _open(path, more=0):
     and what it prints all the same, to the number 1, must not end up in the record.
     """
     low = fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | more, 0o644)
-    # Not of the descriptor: by now `low` can be a file of the program, if that runs.
-    st = os.stat(path)
-    for number in range(_highest(), low, -1):
+    st = None
+    try:
+        # Not of the descriptor: by now `low` can be a file of the program, if that runs.
+        st = os.stat(path)
+        for number in range(_highest(), low, -1):
+            try:
+                os.fstat(number)
+            except OSError as exc:
+                if _from_program(exc):  # a handler's, which says nothing about the number
+                    raise
+                fd = number  # it is free
+                os.dup2(low, fd, False)
+                break
+        if fd != low:
+            _close([(low, st.st_dev, st.st_ino)])
+            if not _owned(fd, st.st_dev, st.st_ino):
+                os.close(fd)
+    except BaseException as exc:
+        # A signal handler of the program raised, say. What was opened here is not left open.
         try:
-            os.fstat(number)
-        except OSError as exc:
-            if _from_program(exc):  # a handler's, which says nothing about the number
-                _close([(low, st.st_dev, st.st_ino)])
-                raise
-            fd = number  # it is free
-            os.dup2(low, fd, False)
-            break
-    if fd != low:
-        _close([(low, st.st_dev, st.st_ino)])
-        if not _owned(fd, st.st_dev, st.st_ino):
-            os.close(fd)
+            if st is not None:
+                _close([(fd, st.st_dev, st.st_ino), (low, st.st_dev, st.st_ino)])
+            elif _from_program(exc) or not isinstance(exc, Exception):
+                # Handlers run in the main thread, where this module opens files only as the
+                # program starts and in a child just after fork(): `low` is still ours.
+                os.close(low)
+        except Exception:
+            pass  # what the program gets is what was raised first
+        raise
     return fd, st.st_dev, st.st_ino
 
 
@@ -307,6 +320,9 @@ class _Sampler(object):
         self.seq = 0
         self.nbytes = 0
         self.torn = False  # the last line in the file lacks its end
+        # The end of the last segment start, from the command line on, as JSON text, and
+        # what it was made from.
+        self.rest = (None, "")
         self.errors = 0
         self.forget()
         # These three change in single steps only, because threads of the program that fork
@@ -372,13 +388,21 @@ class _Sampler(object):
             "born": self.born,
             "t": round(time.time(), 3),
             "interval": self.interval,
-            "argv": [str(a) for a in getattr(sys, "orig_argv", getattr(sys, "argv", None)) or []],
-            "exe": sys.executable,
-            "py": "%d.%d.%d" % tuple(sys.version_info[:3]),
         }
         if self.forked_from is not None:
             head["forked_from"] = self.forked_from
-        data = ("H " + _json(head) + "\n").encode("ascii", "backslashreplace")
+        argv = [str(a) for a in getattr(sys, "orig_argv", getattr(sys, "argv", None)) or []]
+        if self.rest[0] != (argv, sys.executable):
+            # Made again only when the program has changed them. A long command line takes
+            # milliseconds, and a start that found no room is tried again at each sample.
+            rest = {
+                "argv": argv,
+                "exe": sys.executable,
+                "py": "%d.%d.%d" % tuple(sys.version_info[:3]),
+            }
+            self.rest = ((argv, sys.executable), _json(rest)[1:])
+        text = "H " + _json(head)[:-1] + ", " + self.rest[1] + "\n"
+        data = text.encode("ascii", "backslashreplace")
         self.append(data)
         # The start does not count. One with a long command line, as xargs makes them, would
         # leave no room in the segment, and the start of the next one would come at each line.
@@ -719,6 +743,7 @@ def _from_program(exc):
             handlers.add(_code_of(_signal.getsignal(signum)))
         except (OSError, ValueError):
             pass
+    trace = trace.tb_next  # one that ran in there; the code of a decorator can be both
     while trace is not None:
         if trace.tb_frame.f_code in handlers:
             return True

@@ -673,6 +673,74 @@ def test_a_timeout_error_of_a_handler_in_the_midst_of_the_hook_is_the_program_s(
     assert done.stdout == 'child: TimeoutError("the program\'s own time limit") 1\nparent: 1\n'
 
 
+@pytest.mark.parametrize("where", ["sysconf", "close"])
+def test_a_handler_that_raises_as_the_files_of_a_child_are_opened_leaves_none_open(tmp_path, where):
+    # The descriptor that os.open() had given the hook was left open when a signal handler
+    # raised while the hook moved the file to a high number (as it asked for the highest
+    # number), or as it closed the first descriptor after that.
+    source = (
+        COUNTS_SAMPLERS
+        + """
+import functools, itertools
+
+class Timeout(Exception):
+    pass
+
+def handler(signum, frame):
+    raise Timeout
+
+signal.signal(signal.SIGALRM, handler)
+parent, real_sysconf, real_close, armed = os.getpid(), os.sysconf, os.close, [True]
+if sys.argv[1] == "sysconf":
+    # C code only, which the hook calls as it opens the first file of the child.
+    once = itertools.chain(
+        map(signal.raise_signal, [signal.SIGALRM]),
+        itertools.starmap(real_sysconf, itertools.repeat(("SC_OPEN_MAX",))),
+    )
+    os.sysconf = functools.partial(next, once)
+else:
+    def close(fd):
+        if armed[0] and fd < 100 and os.getpid() != parent:  # not one of the parent's files
+            armed[0] = False
+            signal.raise_signal(signal.SIGALRM)
+        return real_close(fd)
+
+    os.close = close
+try:
+    pid, raised = os.fork(), None
+except Timeout as exc:
+    pid, raised = 0, exc
+os.sysconf, os.close = real_sysconf, real_close
+if pid == 0:
+    run_dir = os.environ["WHYKILLED_RUN_DIR"]
+    files = set()
+    for which in (0, 1):
+        st = os.stat(os.path.join(run_dir, "py-%d.%d" % (os.getpid(), which)))
+        files.add((st.st_dev, st.st_ino))
+    on_them = 0
+    for fd in range(256):
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            continue
+        on_them += (st.st_dev, st.st_ino) in files
+    print("child:", repr(raised), on_them, samplers(), flush=True)
+    os._exit(0)
+os.waitpid(pid, 0)
+print("parent:", samplers())
+"""
+    )
+    done, _ = run_script(
+        tmp_path,
+        source,
+        where,
+        flags=("-W", "ignore"),
+        WHYKILLED_STACK_BYTES="10000000",  # no segment begins in the parent
+    )
+    assert (done.returncode, done.stderr) == (0, ""), done.stderr
+    assert done.stdout == "child: Timeout() 2 1\nparent: 1\n"
+
+
 def test_a_child_whose_files_cannot_be_opened_is_not_sampled(tmp_path):
     if os.geteuid() == 0:
         pytest.skip("root writes whatever the permission bits")
@@ -841,21 +909,54 @@ while time.monotonic() < end:
     assert starts == [1], starts
 
 
+def test_a_start_that_finds_no_room_is_not_made_anew_at_each_try(tmp_path):
+    # Its command line, written out as JSON text, took milliseconds when it was long, and a
+    # start that finds no room is tried again at each sample.
+    source = """
+import errno, os, time
+import _whykilled_hook as hook
+
+real_json, write = hook._json, os.write
+state = {"full": False, "made": 0, "tries": 0}
+
+def counted(value):
+    if state["full"] and isinstance(value, dict) and "argv" in value:
+        state["made"] += 1
+    return real_json(value)
+
+def on_a_full_disk(fd, data):
+    start = fd > 2 and bytes(data).lstrip(b"\\0\\n")[:3] == b"H {"
+    state["full"] = state["full"] or start  # it fills as the next segment begins
+    if fd > 2 and state["full"]:
+        state["tries"] += start
+        raise OSError(errno.ENOSPC, "No space left on device")
+    return write(fd, data)
+
+def deep(n):
+    return deep(n - 1) if n else time.sleep(0.001)
+
+hook._json, os.write = counted, on_a_full_disk
+end = time.monotonic() + 30.0
+while state["tries"] < 5 and time.monotonic() < end:
+    deep(20 + int(time.monotonic() * 100) % 10)  # the stacks change
+print(state["tries"] >= 5, state["made"])
+"""
+    done, _ = run_script(
+        tmp_path, source, WHYKILLED_STACK_BYTES="4096", WHYKILLED_STACK_INTERVAL="0.01"
+    )
+    assert (done.returncode, done.stdout, done.stderr) == (0, "True 0\n", ""), done.stderr
+
+
 LITTLE_ROOM_AT_A_TIME = """
 import errno, os, time
 import _whykilled_hook as hook
 
-run_dir = os.environ["WHYKILLED_RUN_DIR"]
+sampler = hook._STATE["sampler"]
 write, ftruncate, fstat = os.write, os.ftruncate, os.fstat
 disk = {"on": True, "free": 0}  # for the stack files, which have filled it
 
 def stack_file(fd):
-    st = fstat(fd)
-    for which in (0, 1):
-        path = os.path.join(run_dir, "py-%d.%d" % (os.getpid(), which))
-        if os.path.exists(path) and os.path.samestat(os.stat(path), st):
-            return True
-    return False
+    return fd in [file[0] for file in sampler.files]
 
 def on_a_full_disk(fd, data):
     if not (disk["on"] and stack_file(fd)):
@@ -872,14 +973,13 @@ def truncated(fd, length):
     if disk["on"] and stack_file(fd):
         disk["free"] += max(0, before - length)
 
-def deep(n):
-    return deep(n - 1) if n else sum(range(1000))
+def deep(n):  # it sleeps: on macOS runners, a sampler that waits for the GIL took over 10 s
+    return deep(n - 1) if n else time.sleep(0.001)
 
-sampler = hook._STATE["sampler"]
 os.write, os.ftruncate = on_a_full_disk, truncated
 began = time.monotonic()
 step = 0
-while sampler.seq < 4 and time.monotonic() < began + 10.0:
+while sampler.seq < 4 and time.monotonic() < began + 30.0:
     step += 1
     while time.monotonic() < began + 0.1 * step:  # the stacks change
         deep(20 + int(time.monotonic() * 100) % 10)
@@ -973,16 +1073,16 @@ def test_a_child_whose_start_was_interrupted_has_no_mark_of_a_failed_write(tmp_p
     assert b"\0" not in data
 
 
-@pytest.mark.parametrize("how", ["function", "method", "helper"])
+@pytest.mark.parametrize("how", ["function", "method", "helper", "decorated"])
 def test_an_error_of_the_hook_in_a_child_stays_the_hook_s_own(tmp_path, how):
     # The program had put a function of its own in place of os.open, as eventlet does, or a
     # method, as pyfakefs does, which may raise in a helper. The hook took the error that came
     # from there for one that a signal handler had raised, and it came out of os.fork() in the
-    # child.
+    # child. A decorator of the program can also wrap a handler: its code is the same then.
     if os.geteuid() == 0:
         pytest.skip("root writes whatever the permission bits")
     source = """
-import os, sys
+import os, signal, sys
 import _whykilled_hook as hook
 
 real_open = os.open
@@ -1002,7 +1102,16 @@ def traced_open(*args, **kwargs):
         return timed(sys._getframe(), real_open, *args, **kwargs)
     return real_open(*args, **kwargs)
 
+def logged(function):
+    def wrapper(*args, **kwargs):
+        return function(*args, **kwargs)
+
+    return wrapper
+
 os.open = Tracer().open if sys.argv[1] == "method" else traced_open
+if sys.argv[1] == "decorated":
+    os.open = logged(real_open)
+    signal.signal(signal.SIGUSR1, logged(lambda signum, frame: None))
 run_dir = os.environ["WHYKILLED_RUN_DIR"]
 os.chmod(run_dir, 0o500)
 try:
