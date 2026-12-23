@@ -1,44 +1,69 @@
-Linux-6.5.11-linuxkit-aarch64-with-glibc2.41, Python 3.12.16, 8 CPUs
-load average at the start: 1.2
+Linux-7.0.0-1024-azure-x86_64-with-glibc2.43, Python 3.12.16, 4 CPUs
+CPU: AMD EPYC 9V45 96-Core Processor
+load average at the start: 0.4
 
 one stack sample, built and written to the record (best of 5 runs of 10000 samples)
-  main thread  22 frames deep:    9.6 microseconds, 0.010% of one core at 10 samples per second
-  main thread 100 frames deep:   30.5 microseconds, 0.030% of one core at 10 samples per second
+  main thread  22 frames deep:   10.0 microseconds, 0.010% of one core at 10 samples per second
+  main thread 100 frames deep:   26.6 microseconds, 0.027% of one core at 10 samples per second
 
 CPU-bound loop with the sampler switched on and off in turn, inside one job
   400 pairs of 0.25 s slices, a stack every 0.001 s while it is on
   medians over the pairs, with a 95% interval for each median
-  CPU time per unit of work with the sampler on: +2.40% [+1.71%, +3.80%] at 96 samples per CPU second
-  per sample, with everything included: 258 microseconds [171, 382]
-  at the default 10 samples per second: 0.258% of one core [0.171%, 0.382%]
+  CPU time per unit of work with the sampler on: +1.19% [+0.85%, +1.49%] at 136 samples per CPU second
+  per sample, with everything included: 89 microseconds [64, 111]
+  at the default 10 samples per second: 0.089% of one core [0.064%, 0.111%]
 
-CPU-bound loop as whole runs (5062 calls, each 22 frames deep)
+CPU-bound loop as whole runs (6011 calls, each 22 frames deep)
   30 runs of each configuration, each next to a run of `python alone`,
-  which took 0.430 s of CPU (median)
+  which took 0.412 s of CPU (median)
   change in the CPU time of the job against its partner: median, 95% interval
-  python alone, a second time       +0.06% [-2.40%, +1.74%]
-  sampler, a stack every 0.1 s      +1.19% [-0.07%, +1.36%]   3 samples per run
-  sampler, a stack every 0.01 s     +1.16% [+0.54%, +2.19%]   21 samples per run
-  sampler, a stack every 0.001 s    +0.89% [-0.09%, +1.25%]   47 samples per run
-  whykilled run (defaults)          +1.47% [-0.35%, +2.33%]   3 samples per run
+  python alone, a second time       -0.96% [-3.12%, +0.02%]
+  sampler, a stack every 0.1 s      +0.01% [-0.93%, +1.32%]   3 samples per run
+  sampler, a stack every 0.01 s     +1.89% [-0.12%, +4.09%]   20 samples per run
+  sampler, a stack every 0.001 s    +1.01% [-0.40%, +1.90%]   56 samples per run
+  whykilled run (defaults)          +0.15% [-0.71%, +0.84%]   3 samples per run
   the first row is the same job twice: its interval is what this comparison
   cannot resolve
 
 printing lines to a pipe: CPU per extra line, from the best of 10 runs
 at 100000 and at 300000 lines
   configuration                           in the job  all processes
-  python alone                               1.18 us        1.20 us
-  line-buffered stdout, no supervisor        2.91 us        2.90 us
-  whykilled run (defaults)                   2.15 us        4.30 us
-  whykilled run --keep-buffering             1.28 us        1.70 us
+  python alone                               1.23 us        1.15 us
+  line-buffered stdout, no supervisor        3.17 us        3.25 us
+  whykilled run (defaults)                   2.58 us        5.25 us
+  whykilled run --keep-buffering             1.29 us        1.55 us
+
+stack samples beside busy Python threads, with a stack due every 0.1 s
+  10 runs of 5 s each, and as many without the sampler
+  1 busy thread
+    44 samples per run, longest time without one: 0.12 s (median), 0.12 s (worst)
+    work done, against none beside: -0.35% [-3.29%, +1.52%]
+  2 busy threads
+    8 samples per run, longest time without one: 1.18 s (median), 1.29 s (worst)
+    work done, against none beside: +0.23% [-0.86%, +1.56%]
+  3 busy threads
+    8 samples per run, longest time without one: 1.18 s (median), 1.80 s (worst)
+    work done, against none beside: -4.08% [-14.72%, +0.60%]
+  1 busy thread, a system call every 58 us
+    6 samples per run, longest time without one: 1.60 s (median), 2.00 s (worst)
+    work done, against none beside: -6.93% [-8.54%, -5.43%]
+  1 busy thread, a system call every 6 us
+    49 samples per run, longest time without one: 0.10 s (median), 0.10 s (worst)
+    work done, against none beside: +0.95% [-1.28%, +2.97%]
+
+one os.fork(), until its child has ended and is collected: wall clock,
+best of 30 runs of 200 forks
+  without the sampler     0.38 ms
+  beside the sampler      1.15 ms
 
 start-up of `python -c pass`, wall clock, best of 25
-  python alone             5.6 ms
-  with the sampler        11.0 ms
-  under whykilled run     48.4 ms
+  python alone             7.1 ms
+  with the sampler         8.3 ms
+  under whykilled run     61.4 ms
 
 supervisor
-  one memory sample: 142 microseconds of CPU, 0.028% of one core at the default 2 samples per second
-  its own resident memory: 15.1 MiB
+  one memory sample: 287 microseconds of CPU, 0.057% of one core at the default 2 samples per second
+  its own resident memory: 16.9 MiB
+  private memory of its witness processes: 2.3 MiB
 
-load average at the end: 1.3
+load average at the end: 1.0

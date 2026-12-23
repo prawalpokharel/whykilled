@@ -1,0 +1,44 @@
+
+whykilled: `python examples/killed_from_outside.py` was killed by SIGKILL after 2.10 s (exit status 137)
+
+Likely cause: SIGKILL sent by a process, with no memory pressure  [confidence: medium]
+  A process sent SIGKILL to the command: any with the right to do that, the job itself included. The
+  record shows no out-of-memory kill, no sign of memory running out and no stop request before it.
+
+Evidence
+  - macOS memory pressure level was normal at the last sample, 0.54 s before the end (83% of memory
+    free by the kernel's count)
+  - process tree memory footprint was 10.0 MiB at the last sample, 0.54 s before the end
+  - no signal reached whykilled before the kill
+
+Last Python stack (most recent call last)
+  pid 9671, thread MainThread, sampled 0.12 s before the end
+    File "/Users/runner/work/whykilled/whykilled/examples/killed_from_outside.py", line 34, in <module>
+      work()
+    File "/Users/runner/work/whykilled/whykilled/examples/killed_from_outside.py", line 22, in work
+      crunch(300_000)
+    File "/Users/runner/work/whykilled/whykilled/examples/killed_from_outside.py", line 15, in crunch
+      total += i * i
+
+Last stdout (last line 0.07 s before the end)
+  | step 60
+  | step 80
+  | step 100
+  | step 120
+  | step 140
+
+Not observable
+  - who sent the SIGKILL: the kernel does not tell the target or its parent
+  - cgroup limits and OOM-kill counters: macOS has none
+  - the kernel log: whykilled does not read it on macOS
+  - signals sent straight to the command that it caught or ignored: only signals that passed through
+    whykilled, or that ended the command, are recorded
+  - GPU memory: nvidia-smi was not found
+
+Check next
+  - Something sent SIGKILL without a warning: `kill -9`, `docker kill`, a watchdog or job runner
+    timeout, a platform limit on time or spend, or the job's own code. The platform's event log or
+    the parent process's log is where the sender shows up.
+
+Record: /Users/runner/.local/state/whykilled/whykilled-runs/20261223-084909-288-9669
+`whykilled why` prints this report again; add `--lines N` for more output.

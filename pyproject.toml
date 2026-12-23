@@ -55,6 +55,7 @@ include = [
     "examples",
     "scripts",
     "recorded",
+    "docs",
     "Dockerfile",
     "README.md",
     "LICENSE",
