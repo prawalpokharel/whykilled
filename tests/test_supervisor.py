@@ -311,3 +311,27 @@ def test_a_stop_signal_gives_back_the_memory_that_was_set_aside():
         assert set(sup.spare[:: mmap.PAGESIZE]) == {0}
     sup._on_signal(signal.SIGTERM, None)  # and a second one finds nothing to give back
     assert [arrival.sig for arrival in sup.arrived] == [signal.SIGUSR1, *2 * [signal.SIGTERM]]
+
+
+def test_samples_that_take_much_time_come_less_often():
+    sup = Supervisor(Options(argv=["true"], interval=0.5))
+    assert sup._next_interval() == 0.5
+    sup.last = {"cg": {"cur": 95, "max": 100}}
+    assert sup._next_interval() == 0.1  # close to the limit
+    sup.sampling = 0.001
+    assert sup._next_interval() == 0.1
+    # Hundreds of processes: 0.03 s of CPU time for one sample. That is 5% of a CPU at most.
+    sup.sampling = 0.03
+    assert sup._next_interval() == pytest.approx(0.6)
+    # While the kernel looks for memory that it can free, a sample can take seconds of CPU time.
+    sup.sampling = 1.5
+    assert sup._next_interval() == 1.0
+
+
+def test_the_memory_is_set_aside_without_a_rehearsal_beside_a_handler_of_c_code(monkeypatch):
+    # In a program that runs whykilled in itself, beside a library written in Go for example.
+    sup = Supervisor(Options(argv=["true"]))
+    monkeypatch.setattr(signal, "getsignal", lambda sig: None)
+    monkeypatch.setattr(signal, "signal", lambda *args: pytest.fail("the handler was replaced"))
+    sup._set_aside()
+    assert set(sup.spare[:: mmap.PAGESIZE]) == {1}

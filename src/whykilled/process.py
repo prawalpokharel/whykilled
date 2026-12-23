@@ -62,13 +62,16 @@ def _retitle_linux(words: Sequence[str], name: str) -> bool:
 
 
 def _fit_mac(words: Sequence[str], count: int, room: int) -> bytes | None:
-    """The words as `count` arguments in `room` bytes, or None when they do not fit.
+    """The words as `count` arguments in `room` bytes, or None when there is no room at all.
 
     macOS keeps the number of arguments that a process was started with. `pgrep -f` and
     `pkill -f` read until they have found that many that are not empty, and that would take
     them on into the environment. So the arguments that are left over become a space each.
+
+    When there is little room, the last word is left out, and then the text is cut. What the
+    process shows now has the command in it, so a signal to the command would reach it too.
     """
-    for given in (words, words[:-1]):  # the last one is left out when it does not fit
+    for given in (words, words[:-1]):
         parts = [os.fsencode(word) or b" " for word in given]
         if not parts:
             break
@@ -78,7 +81,10 @@ def _fit_mac(words: Sequence[str], count: int, room: int) -> bytes | None:
         block = b"".join(part + b"\0" for part in parts)
         if len(block) <= room:
             return block.ljust(room, b"\0")
-    return None
+    left = room - 2 * (count - 1) - 1
+    if left < 1:
+        return None
+    return os.fsencode(" ".join(words))[:left].ljust(left) + b"\0" + b" \0" * (count - 1)
 
 
 def _retitle_mac(words: Sequence[str]) -> bool:

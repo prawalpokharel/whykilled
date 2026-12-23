@@ -320,6 +320,20 @@ def test_the_event_log_drops_the_oldest_of_very_many_signals_and_nothing_else(tm
     assert not (tmp_path / "events.tmp").exists()
 
 
+def test_the_event_log_keeps_the_last_of_very_many_lines_of_the_kernel_log(tmp_path):
+    # A job whose workers are OOM-killed again and again: what counts is the last one.
+    log = EventLog(tmp_path / "events.jsonl", max_rows=100)
+    log.append({"t": 0.0, "k": "signal", "n": 1, "name": "SIGHUP"})
+    for n in range(1000):
+        log.append({"t": float(n), "k": "kmsg", "line": str(n)})
+    log.append({"t": 1000.0, "k": "counted", "n": 2, "kills": [1000, 1000]})
+    log.close()
+    rows = [json.loads(line) for line in log.path.read_text().splitlines()]
+    assert [row["k"] for row in rows if row["k"] != "kmsg"] == ["signal", "counted"]
+    lines = [int(row["line"]) for row in rows if row["k"] == "kmsg"]
+    assert 50 <= len(lines) <= 100 and lines == list(range(lines[0], 1000))
+
+
 def test_sample_log_thins_old_samples_and_stays_bounded(tmp_path):
     path = tmp_path / "samples.jsonl"
     log = SampleLog(path, max_rows=100)

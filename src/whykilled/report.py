@@ -41,6 +41,8 @@ NO_STACKS = {
     "cannot be read safely there",
     "interpreters": "the process had more than one interpreter, or on Python 3.12 the module "
     "that makes them, and before Python 3.15 stacks cannot be read safely then",
+    "profiler": "a profiler such as cProfile was on. Since Python 3.12 that gets the calls of "
+    "every thread, and the sampler's own would make its numbers wrong",
     "closed": "the program closed every open file for the second time, the files for the "
     "stacks among them",
 }

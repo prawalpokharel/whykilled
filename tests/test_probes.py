@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -28,6 +29,7 @@ from whykilled.probes import (
     parse_proc_cgroup,
     read_cgroup,
     read_cgroup_static,
+    read_clocks,
     read_dying,
     read_host_linux,
     read_tree_linux,
@@ -99,13 +101,14 @@ def test_parse_kmsg_and_kill_line():
     raw = (
         b"4,1234,5678901,-;Memory cgroup out of memory: Killed process 4242 (python) total-vm:1kB\n"
     )
-    message = parse_kmsg(raw)
-    assert message.startswith("Memory cgroup out of memory")
+    t, message = parse_kmsg(raw)
+    assert t == 5.678901 and message.startswith("Memory cgroup out of memory")
     match = KMSG_KILL.search(message)
     assert match.group(1, 2, 3) == ("Memory cgroup out of memory", "4242", "python")
     host_line = "Out of memory: Killed process 77 (leak.py) total-vm:9kB, anon-rss:8kB"
     assert KMSG_KILL.search(host_line).group(1, 2, 3) == ("Out of memory", "77", "leak.py")
     assert parse_kmsg(b"no separator here") is None
+    assert parse_kmsg(b"4,12;no time") is None and parse_kmsg(b"4,12,a,-;no time") is None
 
 
 def test_parse_nvidia_line():
@@ -320,6 +323,176 @@ def test_locate_refuses_a_path_that_climbs_out_of_the_mount(tmp_path):
     assert locate_cgroup("self", str(tmp_path)).dir == str(root)
 
 
+@pytest.mark.parametrize(
+    "version, top, path, covered",
+    [
+        (2, "/user.slice/a.scope", "/user.slice/a.scope", True),
+        (2, "/user.slice/a.scope", "/user.slice/a.scope/below", True),
+        (2, "/user.slice/a.scope", "/user.slice/a.scope2", False),
+        (2, "/user.slice/a.scope", "/system.slice/run-r1.scope", False),
+        (2, "/user.slice/a.scope", "/user.slice", False),
+        # In a cgroup namespace, the own cgroup is the top, and what is outside has a "..".
+        (2, "/", "/", True),
+        (2, "/", "/below", True),
+        (2, "/", "/../other", False),
+        (2, "/../other", "/../other/below", True),
+        (1, "/docker/abc", "/docker/abc", True),
+        (1, "/docker/abc", "/docker/abc/below", False),  # v1 counts one cgroup alone
+    ],
+)
+def test_which_cgroups_the_numbers_of_one_include(version, top, path, covered):
+    assert Cgroup(version, top, "/somewhere").covers(path) is covered
+
+
+def test_a_cgroup_whose_numbers_come_from_its_parent_covers_that_one(tmp_path):
+    write_tree(tmp_path, {"proc/self/cgroup": "0::/a/b/c\n", "proc/self/mountinfo": V2_HOST_MOUNT})
+    (tmp_path / "sys/fs/cgroup/a/b/c").mkdir(parents=True)
+    write_tree(tmp_path / "sys/fs/cgroup/a", v2_files())
+    found = locate_cgroup("self", str(tmp_path))
+    assert found.top == "/a" and found.path == "/a/b/c"
+    assert found.covers("/a/other") and not found.covers("/b")
+
+
+@pytest.mark.parametrize(
+    "own, shown, apart",
+    [
+        ("0::/a.scope\n", "0::/a.scope\n", None),
+        ("0::/a.scope\n", "0::/a.scope/below\n", None),
+        ("0::/a.scope\n", "0::/system.slice/run-r1.scope\n", "/system.slice/run-r1.scope"),
+        # A process that has just ended is still in its cgroup, and that can be gone by then.
+        ("0::/a.scope\n", "0::/run-r1.scope (deleted)\n", "/run-r1.scope"),
+        ("0::/a.scope\n", None, None),
+        ("9:memory:/a\n0::/\n", "9:memory:/b\n0::/\n", "/b"),
+        ("9:memory:/a\n0::/\n", "9:memory:/\n0::/\n", None),  # v1 shows the root at the end
+    ],
+)
+def test_the_cgroup_of_a_command_that_has_moved_to_another_one(
+    tmp_path, monkeypatch, own, shown, apart
+):
+    write_tree(tmp_path, {"proc/self/cgroup": own, "proc/self/mountinfo": ""})
+    if own.startswith("0"):
+        write_tree(tmp_path / "sys/fs/cgroup", {"cgroup.controllers": "memory\n"})
+        write_tree(tmp_path / "sys/fs/cgroup/a.scope", {**v2_files(), "cgroup.procs": ME})
+    else:
+        files = {"memory.usage_in_bytes": "5\n", "cgroup.procs": ME}
+        write_tree(tmp_path / "sys/fs/cgroup/memory/a", files)
+    if shown is not None:
+        write_tree(tmp_path / "proc/100", {"cgroup": shown})
+    monkeypatch.setattr(sys, "platform", "linux")
+    probe = Probe(root=str(tmp_path))
+    assert probe.sample(100).get("apart") == apart
+    assert probe.apart_at_the_end(100) == apart
+    probe.close()
+
+
+@pytest.fixture
+def command_100(tmp_path, monkeypatch):
+    """A Linux machine with whykilled and its command, process 100, in the cgroup /a.scope."""
+    write_tree(
+        tmp_path,
+        {
+            "proc/self/cgroup": "0::/a.scope\n",
+            "proc/100/cgroup": "0::/a.scope\n",
+            "proc/vmstat": "oom_kill 7\n",
+            "sys/fs/cgroup/cgroup.controllers": "memory\n",
+        },
+    )
+    files = {**v2_files(), "cgroup.procs": f"{ME}100\n", "memory.events": "oom_kill 2\n"}
+    write_tree(tmp_path / "sys/fs/cgroup/a.scope", files)
+    monkeypatch.setattr(sys, "platform", "linux")
+    probe = Probe(root=str(tmp_path))
+    yield tmp_path, probe
+    probe.close()
+
+
+def moves(root: Path) -> None:
+    write_tree(root, {"proc/100/cgroup": "0::/b.scope\n"})
+    write_tree(root / "sys/fs/cgroup/a.scope", {"cgroup.procs": ME})
+
+
+def test_a_command_that_moves_is_looked_for_less_and_less_often(command_100, monkeypatch):
+    root, probe = command_100
+    now, looks = 0.0, []
+    monkeypatch.setattr(probes.time, "monotonic", lambda: now)
+    listed = probes._listed
+    monkeypatch.setattr(probes, "_listed", lambda *a: looks.append(now) or listed(*a))
+    # While the command is in whykilled's cgroup, this file is not read at all. The kernel can
+    # take many seconds for it, and until then whykilled passed no signal on.
+    (root / "proc/100/cgroup").unlink()
+    (root / "proc/100/cgroup").mkdir()
+    while now < 40:
+        assert "apart" not in probe.sample(100)
+        now += 0.5
+    assert looks == [0, 0.5, 1.5, 3.5, 7.5, 15.5, 31.5]
+    (root / "proc/100/cgroup").rmdir()
+    moves(root)
+    while "apart" not in (sample := probe.sample(100)):
+        now += 0.5
+    assert (sample["apart"], now) == ("/b.scope", 63.5)
+
+
+@pytest.mark.parametrize(
+    "machine, job, seen, apart",
+    [
+        (8, 2, False, "/b.scope"),  # an OOM kill somewhere else, perhaps of the command
+        (8, 2, True, "/b.scope"),  # the last sample has it already
+        (8, 3, False, None),  # one of whykilled's own cgroup
+        (9, 3, False, "/b.scope"),  # one of each
+        (7, 2, False, None),  # none: it does not matter where the command was
+    ],
+)
+def test_the_cgroup_of_a_command_that_has_ended_is_read_after_a_foreign_oom_kill(
+    command_100, machine, job, seen, apart
+):
+    root, probe = command_100
+    probe.sample(100)
+    moves(root)
+    write_tree(root, {"proc/vmstat": f"oom_kill {machine}\n"})
+    write_tree(root / "sys/fs/cgroup/a.scope", {"memory.events": f"oom_kill {job}\n"})
+    if seen:
+        probe.sample(100)
+    assert probe.apart_at_the_end(100) == apart
+
+
+def test_a_cgroup_that_the_user_has_named_is_the_one_to_go_by(tmp_path, monkeypatch):
+    write_tree(tmp_path / "job", v2_files())
+    write_tree(tmp_path, {"proc/self/cgroup": "0::/a\n", "proc/100/cgroup": "0::/b\n"})
+    monkeypatch.setattr(sys, "platform", "linux")
+    probe = Probe(cgroup_dir=str(tmp_path / "job"), root=str(tmp_path))
+    assert probe.cgroup.source == "override" and "apart" not in probe.sample(100)
+    assert probe.apart_at_the_end(100) is None
+    probe.close()
+
+
+def test_the_counts_of_oom_kills_at_one_moment(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    write_tree(tmp_path, {"proc/vmstat": "nr_free_pages 5\noom_kill 7\n"})
+    write_tree(tmp_path / "two", v2_files(oom_kill=3))
+    write_tree(tmp_path / "one", {"memory.usage_in_bytes": "5\n"})
+    write_tree(tmp_path / "one", {"memory.oom_control": "oom_kill_disable 0\nunder_oom 0\n"})
+    for name, count in (("two", 3), ("one", None), ("none", None)):  # one: Linux before 4.13
+        probe = Probe(cgroup_dir=str(tmp_path / name), root=str(tmp_path))
+        assert probe.oom_counts() == [count, 7]
+        probe.close()
+    write_tree(tmp_path / "one", {"memory.oom_control": "under_oom 0\noom_kill 2\n"})
+    probe = Probe(cgroup_dir=str(tmp_path / "one"), root=str(tmp_path))
+    assert probe.oom_counts() == [2, 7]
+    monkeypatch.setattr(sys, "platform", "freebsd14")
+    assert Probe(root=str(tmp_path)).oom_counts() == [None, None]
+
+
+def test_the_clocks_to_compare_the_kernel_log_with(monkeypatch):
+    clocks = {1: 5000.1234, 7: 5000.1235}
+    monkeypatch.setattr(probes.time, "CLOCK_MONOTONIC", 1, raising=False)
+    monkeypatch.setattr(probes.time, "CLOCK_BOOTTIME", 7, raising=False)
+    monkeypatch.setattr(probes.time, "clock_gettime", clocks.__getitem__)
+    assert read_clocks() == {"mono": 5000.123}
+    clocks[7] += 3600.0
+    assert read_clocks() == {"mono": 5000.123, "slept": 3600.0}
+    monkeypatch.delattr(probes.time, "CLOCK_BOOTTIME")  # as on macOS, or with an old Python
+    assert read_clocks() == {}
+
+
 def test_cgroup_from_dir(tmp_path):
     assert cgroup_from_dir(str(tmp_path)) is None
     write_tree(tmp_path / "two", v2_files())
@@ -396,18 +569,23 @@ def test_read_cgroup_static_v2(tmp_path):
     assert static == {"high": None, "swap_max": 0, "oom_group": 0}
 
 
-def test_read_cgroup_static_v2_parents_with_and_without_the_cgroups_below_them(tmp_path):
+@pytest.mark.parametrize("alone, hits", [(1, 1), (0, 3)])
+def test_a_parent_cgroup_is_read_without_the_cgroups_below_it_if_it_can_be(
+    tmp_path, monkeypatch, alone, hits
+):
     pod, job = tmp_path / "pod", tmp_path / "pod" / "job"
     write_tree(pod, {**v2_files(limit=512 * MIB, oom=3, oom_kill=3), "memory.oom.group": "1\n"})
-    write_tree(pod, {"memory.events.local": "low 0\nhigh 0\nmax 9\noom 1\noom_kill 0\n"})
+    if alone:  # from Linux 5.2 on
+        write_tree(pod, {"memory.events.local": "low 0\nhigh 0\nmax 9\noom 1\noom_kill 0\n"})
     write_tree(job, v2_files())
-    (row,) = read_cgroup_static(Cgroup(2, "/pod/job", str(job), ancestors=[str(pod)]))["parents"]
-    assert row["ev"]["oom"] == 3 and row["ev"]["oom_kill"] == 3
-    assert row["local"] == {"low": 0, "high": 0, "max": 9, "oom": 1, "oom_kill": 0}
-    assert row["max"] == 512 * MIB and row["oom_group"] == 1
-    os.unlink(pod / "memory.events.local")  # Linux before 5.2
-    (row,) = read_cgroup_static(Cgroup(2, "/pod/job", str(job), ancestors=[str(pod)]))["parents"]
-    assert "local" not in row and row["ev"]["oom"] == 3
+    cgroup = Cgroup(2, "/pod/job", str(job), ancestors=[str(pod)])
+    monkeypatch.setattr("whykilled.probes.locate_cgroup", lambda pid, root: cgroup)
+    monkeypatch.setattr(sys, "platform", "linux")
+    probe = Probe(root=str(tmp_path))
+    (row,) = probe.static()["parents"]
+    assert row == {"dir": str(pod), "alone": alone, "max": 512 * MIB, "oom_group": 1}
+    assert probe.environment()["above"] == [hits]
+    probe.close()
 
 
 # /proc/PID/status as Linux 6.5 showed it: alive, just sent SIGKILL, and killed but not
@@ -571,8 +749,8 @@ def test_kernel_log_reads_only_oom_lines(tmp_path):
     log = KernelLog(str(path))
     assert log.readable and log.read_new() == []
     with open(path, "a") as fh:
-        fh.write(f"6,1,1,-;{OOM_LINE}\n")
-    assert log.read_new() == [OOM_LINE]
+        fh.write(f"6,1,2500000,-;{OOM_LINE}\n")
+    assert log.read_new() == [(2.5, OOM_LINE)]
     with open(path, "a") as fh:
         fh.write("6,2,2,-;eth0: link up\n")
     assert log.read_new() == []
@@ -587,7 +765,7 @@ def test_kernel_log_can_start_in_the_past(tmp_path):
     assert log.read_new() == []
     log.close()
     log = KernelLog(str(path), past=True)
-    assert log.read_new() == [OOM_LINE]
+    assert log.read_new() == [(1e-06, OOM_LINE)]
     log.close()
 
 

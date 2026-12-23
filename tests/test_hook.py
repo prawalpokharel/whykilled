@@ -15,7 +15,7 @@ import pytest
 
 from conftest import wait_for
 from whykilled.record import load_record
-from whykilled.supervisor import HOOK_DIR
+from whykilled.supervisor import HOOK_DIR, pipe_ids
 
 SPIN = """
 import time
@@ -376,6 +376,54 @@ def test_many_forks_stay_quiet_on_a_busy_machine_too(tmp_path):
             process.wait()
     assert done.returncode == 0 and done.stdout == "forked\n", done.stderr
     assert done.stderr.count("is multi-threaded") == 0, done.stderr
+
+
+FORKS_AT_A_BAD_TIME = """
+import os, sys, threading, time
+import _whykilled_hook as hook
+
+def fork():
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0)
+    os.waitpid(pid, 0)
+
+sampler, inside, pauses = hook._STATE["sampler"], threading.Event(), [1.5]
+take = sampler.sample
+
+def slow_sample(lag=0.0):
+    lines = take(lag)
+    inside.set()
+    time.sleep(pauses.pop() if pauses else 0.0)
+    return lines
+"""
+
+
+def test_a_fork_waits_for_a_sampler_that_is_slow_to_stop(tmp_path):
+    # With far more to run than processors, a new thread took two seconds before it ran at
+    # all. A fork gave up on it after one, and Python 3.12 warned about two threads.
+    source = f"""{FORKS_AT_A_BAD_TIME}
+sampler.sample = slow_sample
+assert inside.wait(30)
+fork()
+inside.clear()
+print(inside.wait(30))  # and the samples go on
+"""
+    done, _ = run_script(tmp_path, source, flags=("-W", "always"), timeout=120)
+    assert (done.returncode, done.stdout, done.stderr) == (0, "True\n", "")
+
+
+def test_only_one_fork_waits_long_for_a_sampler_that_is_stuck(tmp_path):
+    source = f"""{FORKS_AT_A_BAD_TIME}
+waits, [thread] = [], sampler.threads
+thread.join = waits.append  # it has not ended after that time
+fork()
+fork()
+print(waits)
+"""
+    done, _ = run_script(tmp_path, source, flags=("-W", "ignore"), timeout=120)
+    # Each fork waits before, and looks again after that whether it can start a new one.
+    assert (done.returncode, done.stdout) == (0, "[10.0, 0.5, 0.5, 0.5]\n"), done.stderr
 
 
 @pytest.mark.skipif(
@@ -1542,16 +1590,17 @@ print("done")
 
 
 @pytest.mark.skipif(not hasattr(os, "unshare"), reason="Python 3.12 and later on Linux have it")
-def test_unshare_waits_longer_than_a_fork_for_the_thread_to_be_gone(tmp_path):
+def test_a_call_that_forks_has_patience_until_the_kernel_has_dropped_the_thread(tmp_path):
     # Where a Python process took ten seconds to start, the kernel still counted the thread
-    # after one second, and unshare(CLONE_NEWUSER) failed. A fork only warns then.
+    # after one second. Then unshare(CLONE_NEWUSER) failed, and a fork warned.
     source = """
 import os, sys, time
 
-def took(call, seconds):
+def took(call, seconds, speed=1):
     began = time.monotonic()
     real = sys.modules["_whykilled_hook"]._real
     real.access = lambda path, mode: time.monotonic() - began < seconds  # the thread is there
+    real.monotonic = lambda: speed * time.monotonic()
     call()
     return round(time.monotonic() - began, 1)
 
@@ -1567,10 +1616,10 @@ def fork():
         os._exit(0)
     os.waitpid(pid, 0)
 
-print(took(unshare, 1.6) >= 1.6, took(fork, 600) < 60)
+print(took(unshare, 1.6) >= 1.6, took(fork, 1.6) >= 1.6, took(fork, 600, 10) < 60)
 """
     done, _ = run_script(tmp_path, source, flags=("-W", "ignore"), timeout=120)
-    assert (done.returncode, done.stdout, done.stderr) == (0, "True True\n", "")
+    assert (done.returncode, done.stdout, done.stderr) == (0, "True True True\n", "")
 
 
 FORKS_ALL_THE_TIME = """
@@ -1638,6 +1687,7 @@ def slow_sample(lag=0.0):
 sampler.sample = slow_sample
 assert inside.wait(30)
 [thread] = sampler.threads
+thread.patience = float(sys.argv[2])
 started = time.monotonic()
 hook._at_exit()  # what atexit runs, last of all the exit handlers
 waited = time.monotonic() - started
@@ -1649,7 +1699,7 @@ def test_the_sampler_has_ended_before_the_interpreter_finalizes(tmp_path):
     # A daemon thread that wakes up while the interpreter finalizes can crash it: Python
     # 3.12.16 on macOS died with SIGSEGV in take_gil that way after `python -c pass`,
     # because the exit handler had just woken the sampler. It now waits for the thread.
-    done, run_dir = run_script(tmp_path, EXIT_DURING_A_SAMPLE, "0.2")
+    done, run_dir = run_script(tmp_path, EXIT_DURING_A_SAMPLE, "0.2", "10")
     assert done.returncode == 0, done.stderr
     ended, _waited = done.stdout.split()
     assert ended == "True"
@@ -1658,8 +1708,8 @@ def test_the_sampler_has_ended_before_the_interpreter_finalizes(tmp_path):
     assert all(s.t <= rec.exit_t for s in rec.samples)  # the exit is noted after the last one
 
 
-def test_a_stuck_sampler_holds_up_the_exit_for_a_second_at_most(tmp_path):
-    done, run_dir = run_script(tmp_path, EXIT_DURING_A_SAMPLE, "30")
+def test_a_stuck_sampler_holds_up_the_exit_only_for_some_time(tmp_path):
+    done, run_dir = run_script(tmp_path, EXIT_DURING_A_SAMPLE, "30", "1")
     assert done.returncode == 0, done.stderr
     ended, waited = done.stdout.split()
     assert ended == "False" and 0.9 <= float(waited) < 5.0
@@ -1687,44 +1737,54 @@ def test_stdout_is_line_buffered_only_when_asked(tmp_path):
     run_dir = tmp_path / "run"
     run_dir.mkdir()
 
-    def first_output_within(seconds, linebuf):
+    def first_output_within(seconds, asked):
+        reader, writer = os.pipe()
         proc = subprocess.Popen(
             [sys.executable, str(script)],
-            env=hook_env(run_dir, WHYKILLED_LINEBUF=linebuf),
-            stdout=subprocess.PIPE,
+            env=hook_env(run_dir, WHYKILLED_LINEBUF=pipe_ids([writer]) if asked else ""),
+            stdout=writer,
         )
+        os.close(writer)
         try:
             # Wait until the interpreter is past the print, shown by its first stack sample.
             wait_for(lambda: load_record(run_dir).py.get(proc.pid, None) is not None)
             wait_for(lambda: load_record(run_dir).py[proc.pid].samples)
-            ready, _, _ = select.select([proc.stdout], [], [], seconds)
-            return os.read(proc.stdout.fileno(), 100) if ready else b""
+            ready, _, _ = select.select([reader], [], [], seconds)
+            return os.read(reader, 100) if ready else b""
         finally:
             proc.kill()
             proc.wait()
-            proc.stdout.close()
+            os.close(reader)
 
-    assert first_output_within(10.0, "1") == b"early\n"
-    assert first_output_within(0.5, "0") == b""  # still in the block buffer, as usual
+    assert first_output_within(10.0, True) == b"early\n"
+    assert first_output_within(0.5, False) == b""  # still in the block buffer, as usual
 
 
-def test_stdout_is_line_buffered_in_a_pipe_only(tmp_path):
-    # Many lines into a file of the job took more than twice the time.
-    source = """
-import os, sys
+def test_stdout_is_line_buffered_only_in_the_pipes_that_whykilled_reads(tmp_path):
+    # Many lines into a file of the job took more than twice the time, and one program of the
+    # job met a broken pipe because another one had stopped reading.
+    script = tmp_path / "job.py"
+    script.write_text("import sys\nprint(sys.stdout.line_buffering, file=sys.stderr)\n")
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    out, err = os.pipe(), os.pipe()
+    env = hook_env(run_dir, WHYKILLED_LINEBUF=pipe_ids([out[1], err[1]]))
 
-if len(sys.argv) > 1:
-    fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT)
-    os.dup2(fd, 1)
-    os.execv(sys.executable, [sys.executable, sys.argv[0]])
-print(sys.stdout.line_buffering)
-"""
-    done, _ = run_script(tmp_path, source, WHYKILLED_LINEBUF="1")
-    assert (done.returncode, done.stdout, done.stderr) == (0, "True\n", ""), done.stderr
-    file = tmp_path / "output"
-    done, _ = run_script(tmp_path, source, str(file), WHYKILLED_LINEBUF="1")
-    assert (done.returncode, done.stdout, done.stderr) == (0, "", ""), done.stderr
-    assert file.read_text() == "False\n"
+    def line_buffering(stdout):
+        done = subprocess.run(
+            [sys.executable, script], env=env, stdout=stdout, stderr=-1, text=True
+        )
+        assert done.returncode == 0, done.stderr
+        return done.stderr
+
+    try:
+        assert [line_buffering(end) for _, end in (out, err)] == ["True\n"] * 2
+        with open(tmp_path / "output", "w") as file:
+            assert line_buffering(file) == "False\n"
+        assert line_buffering(subprocess.PIPE) == "False\n"  # not one of whykilled's
+    finally:
+        for fd in (*out, *err):
+            os.close(fd)
 
 
 def test_the_code_of_the_hook_is_in_no_file_of_the_program(tmp_path):
@@ -1797,9 +1857,9 @@ def spin(seconds):
         sum(range(1000))
 
 hook.RUN_CHECK = 0.1
-hook._STATE["sampler"].forking[0] = True  # start the thread anew, so that it knows that
+hook._STATE["sampler"].holds[0] = True  # start the thread anew, so that it knows that
 hook._STATE["sampler"].pause()
-hook._STATE["sampler"].forking.clear()
+hook._STATE["sampler"].holds.clear()
 hook._STATE["sampler"].resume()
 spin(0.5)
 shutil.rmtree(hook._STATE["home"])  # as whykilled does when the command has ended
@@ -2450,6 +2510,23 @@ def test_the_collector_stays_as_the_program_has_set_it(tmp_path):
     assert done.stdout.splitlines() == ["True True True"] * 5 + ["True"] * 2
 
 
+def test_a_limit_that_the_program_sets_just_as_the_sampler_begins_stays(tmp_path):
+    # Another thread can set it between any two steps of the sampler that are in Python.
+    source = """
+import gc
+import _whykilled_hook as hook
+
+gc.set_threshold(700, 7, 8)
+was = gc.get_threshold()
+gc.set_threshold(*hook._RAISED)
+gc.set_threshold(5000)  # the program, in the midst of _meanwhile()
+hook._raised([was])
+print(gc.get_threshold()[0])
+"""
+    done, _ = run_script(tmp_path, source, WHYKILLED_STACK_INTERVAL="1000")
+    assert (done.returncode, done.stdout, done.stderr) == (0, "5000\n", "")
+
+
 def test_a_child_of_c_code_gets_the_collector_as_the_program_has_set_it(tmp_path):
     # There is no hook before such a fork in Python 3.11 and older. The thread of the sampler
     # can be at work then, and it is not there in the child to put the limit back.
@@ -2469,6 +2546,176 @@ os.waitpid(pid, 0)
 """
     done, _ = run_script(tmp_path, source, flags=("-W", "ignore"), WHYKILLED_STACK_INTERVAL="1000")
     assert (done.returncode, done.stdout, done.stderr) == (0, "True\n", ""), done.stderr
+
+
+HOOKS_FOR_TOOLS = pytest.mark.skipif(
+    sys.version_info < (3, 12), reason="a profiler gets the calls of its own thread only"
+)
+
+PROFILES = """
+import cProfile, os, pstats, time
+
+def leaf():
+    time.sleep(0.002)
+
+def fork():
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0)
+    os.waitpid(pid, 0)
+
+def work(step):
+    begin = time.perf_counter()
+    for _ in range(5):
+        leaf()
+        step()
+    return time.perf_counter() - begin
+
+for step, count in ((leaf, 40), (fork, 10)):
+    wrong = 0
+    for _ in range(count):
+        profile = cProfile.Profile()
+        took = profile.runcall(work, step)
+        lines = {f.__name__: f.__code__.co_firstlineno for f in (leaf, fork, work)}
+        rows = pstats.Stats(profile).stats
+        rows = {name: row for (_, line, name), row in rows.items() if lines.get(name) == line}
+        # The time of the function has what it measured itself in it.
+        right = rows["work"][3] >= took and rows["leaf"][3] >= 0.002 * rows["leaf"][0]
+        wrong += not right or rows["work"][0] != 1 or rows[step.__name__][0] < 5
+    print(step.__name__, wrong)
+"""
+
+
+def test_the_numbers_of_a_profile_are_right(tmp_path):
+    # Since Python 3.12, cProfile takes the calls of all threads for those of one.
+    done, _ = run_script(tmp_path, PROFILES, WHYKILLED_STACK_INTERVAL="0.001")
+    assert (done.returncode, done.stderr) == (0, ""), done.stderr
+    assert done.stdout.splitlines() == ["leaf 0", "fork 0"]
+
+
+PROFILED = """
+import cProfile, os, signal, sys, time
+
+def spin(seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        sum(range(1000))
+
+def before():
+    spin(0.2)
+
+def during():
+    spin(0.2)
+    pid = os.fork()
+    if pid == 0 and sys.argv[1] == "goes on":
+        profile.disable()
+        after()
+        os._exit(0)
+    if pid == 0:
+        os.kill(os.getpid(), signal.SIGKILL)
+    print(pid, flush=True)
+    os.waitpid(pid, 0)
+
+def after():
+    spin(0.2)
+
+profile = cProfile.Profile()
+before()
+profile.enable()
+during()
+if sys.argv[1] == "is killed":
+    os.kill(os.getpid(), signal.SIGKILL)
+profile.disable()
+try:
+    sys.monitoring.use_tool_id(2, 5)  # not a name
+except (TypeError, ValueError):
+    pass
+after()
+"""
+
+
+@HOOKS_FOR_TOOLS
+@pytest.mark.parametrize("what", ["goes on", "is killed"])
+def test_the_record_says_that_there_are_no_stacks_beside_a_profiler(tmp_path, what):
+    done, run_dir = run_script(tmp_path, PROFILED, what)
+    assert (done.returncode, done.stderr) == (0 if what == "goes on" else -9, ""), done.stderr
+    records = load_record(run_dir).py
+    child = records.pop(int(done.stdout))
+    (parent,) = records.values()
+    seen = {func for sample in parent.samples for func in funcs(sample)}
+    assert "before" in seen and "during" not in seen
+    of_child = {func for sample in child.samples for func in funcs(sample)}
+    if what == "goes on":
+        assert "after" in seen and "after" in of_child
+        assert parent.blind is None and child.blind is None
+    else:
+        assert parent.blind[1] == child.blind[1] == "profiler" and not child.samples
+        assert parent.samples[-1].t <= parent.blind[0]
+
+
+SIGNALS_BESIDE_PROFILES = """
+import cProfile, random, signal, sys, time
+import _whykilled_hook as hook
+
+class Timeout(Exception):
+    pass
+
+def handler(*_):
+    raise Timeout
+
+signal.signal(signal.SIGALRM, handler)
+sampler = hook._STATE["sampler"]
+chance = random.Random(7)
+# What Python makes of it, also without this module. The last one while enable() runs, up to 3.13.
+expected = (Timeout, MemoryError, ValueError)
+end = time.monotonic() + 1.5
+while time.monotonic() < end:
+    profile = cProfile.Profile()
+    enabled = False
+    try:
+        try:
+            signal.setitimer(signal.ITIMER_REAL, chance.uniform(5e-6, 6e-4))
+            profile.enable()
+            enabled = True
+            profile.disable()
+            time.sleep(0.001)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+    except expected as exc:
+        assert not (enabled and isinstance(exc, ValueError)), exc
+    profile.disable()
+    assert sys.monitoring.get_tool(2) is None
+    assert hook.PROFILER not in sampler.holds
+    assert [thread.asked for thread in sampler.threads] == [False]
+"""
+
+
+@HOOKS_FOR_TOOLS
+def test_signals_that_come_as_a_profile_starts_or_stops(tmp_path):
+    done, _ = run_script(tmp_path, SIGNALS_BESIDE_PROFILES)
+    assert (done.returncode, done.stderr) == (0, ""), done.stderr
+
+
+@HOOKS_FOR_TOOLS
+def test_a_tool_that_is_no_profiler_does_not_stop_the_stacks(tmp_path):
+    source = """
+import sys, time
+
+def covered():
+    end = time.monotonic() + 0.3
+    while time.monotonic() < end:
+        sum(range(1000))
+
+sys.monitoring.use_tool_id(sys.monitoring.COVERAGE_ID, "coverage")
+covered()
+sys.monitoring.free_tool_id(sys.monitoring.COVERAGE_ID)
+print(sys.monitoring.use_tool_id.__name__, sys.monitoring.free_tool_id.__name__)
+"""
+    done, run_dir = run_script(tmp_path, source)
+    assert (done.returncode, done.stderr) == (0, ""), done.stderr
+    assert done.stdout == "use_tool_id free_tool_id\n"
+    (rec,) = load_record(run_dir).py.values()
+    assert any("covered" in funcs(sample) for sample in rec.samples)
 
 
 def test_a_look_at_the_stacks_keeps_no_frame(tmp_path):

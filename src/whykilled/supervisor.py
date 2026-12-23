@@ -102,6 +102,11 @@ FILES = 21  # more than whykilled ever has open beside stdin, stdout and stderr
 SPARE = 1 << 20
 REHEARSAL = signal.SIGURG  # what nobody sends to whykilled, and does nothing by default
 GIVE_BACK = (*STOP_REQUESTS, REHEARSAL)
+# The most that whykilled takes of one CPU to look at the job. A sample of hundreds of
+# processes takes some hundredths of a second, so the next one then comes later, but after
+# twice the usual time at the latest: a sample also takes long while memory runs short, and
+# then the next one matters most.
+SAMPLING_SHARE = 0.05
 
 
 @dataclass
@@ -214,11 +219,15 @@ def _is_hook_entry(entry: str) -> bool:
 COERCED = ("C.UTF-8", "C.utf8", "UTF-8")
 
 
-def child_env(
-    opts: Options, run_dir: Path, line_buffer: bool, hook_dir: str | None
-) -> dict[str, str]:
+def pipe_ids(fds: list[int]) -> str:
+    """What tells these pipes from the others that a process of the job can have as its stdout."""
+    found = [os.fstat(fd) for fd in fds]
+    return " ".join(f"{pipe.st_dev}:{pipe.st_ino}" for pipe in found)
+
+
+def child_env(opts: Options, run_dir: Path, pipes: str, hook_dir: str | None) -> dict[str, str]:
     """The command's environment: the one that whykilled was started with, plus what makes
-    Python processes load the hook."""
+    Python processes load the hook. `pipes`: those in which Python is to write line by line."""
     env = dict(os.environ)
     if env.get("LC_CTYPE") in COERCED:
         with contextlib.suppress(OSError):
@@ -226,7 +235,7 @@ def child_env(
             del env["LC_CTYPE"]
             if first is not None:
                 env["LC_CTYPE"] = first
-    if opts.stack_interval <= 0 and not opts.faulthandler and not line_buffer:
+    if opts.stack_interval <= 0 and not opts.faulthandler and not pipes:
         return env
     if hook_dir is None:
         return env
@@ -237,7 +246,7 @@ def child_env(
     env["WHYKILLED_RUN_DIR"] = str(run_dir)
     env["WHYKILLED_STACK_INTERVAL"] = repr(max(0.0, float(opts.stack_interval)))
     env["WHYKILLED_FAULTHANDLER"] = "1" if opts.faulthandler else "0"
-    env["WHYKILLED_LINEBUF"] = "1" if line_buffer else "0"
+    env["WHYKILLED_LINEBUF"] = pipes
     return env
 
 
@@ -277,8 +286,8 @@ class Supervisor:
         self.wake_r = self.wake_w = -1
         self.old_wakeup = -1
         self.noted: set[str] = set()
-        self.kmsg_lines = 0
         self.last: dict = {}
+        self.sampling = 0.0  # seconds of CPU time that the last sample took
 
     # ------------------------------------------------------------------------- setup
 
@@ -480,9 +489,11 @@ class Supervisor:
             self.spare = mmap.mmap(-1, SPARE, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
         except OSError:
             return
-        before = signal.signal(REHEARSAL, self._on_signal)
-        signal.raise_signal(REHEARSAL)
-        signal.signal(REHEARSAL, before)
+        before = signal.getsignal(REHEARSAL)
+        if before is not None:  # None: C code set one, and Python could not put it back
+            signal.signal(REHEARSAL, self._on_signal)
+            signal.raise_signal(REHEARSAL)
+            signal.signal(REHEARSAL, before)
         for at in range(0, SPARE, mmap.PAGESIZE):
             self.spare[at] = 1  # it does not count before it has been written to
 
@@ -527,6 +538,9 @@ class Supervisor:
             if arrival.sig in STOP_REQUESTS:
                 self.stop_asked = True
                 self.writer.insist()
+                if self.status is None and self.probe is not None:
+                    # Did an OOM kill come first? systemd asks a unit to stop for that.
+                    self.writer.event("counted", n=arrival.number, kills=self.probe.oom_counts())
         if self.status is not None:
             self.arrived.clear()  # there is nobody left to pass them on to
         while self.arrived and self.arrived[0].due <= time.monotonic():
@@ -983,6 +997,9 @@ class Supervisor:
                 pid = info.si_pid
                 if pid == self.child_pid and info.si_code != os.CLD_STOPPED:
                     self.spent = exit_readings(pid)
+                    apart = None if self.probe is None else self.probe.apart_at_the_end(pid)
+                    if apart is not None:
+                        self.spent["apart"] = apart
             pid, status, usage = os.wait4(pid, os.WNOHANG | os.WUNTRACED)
         except OSError:
             return None
@@ -1009,14 +1026,12 @@ class Supervisor:
         log = self.probe.kernel_log
         if log is None or not log.readable:
             return
-        for line in log.read_new():
-            if self.kmsg_lines < 40:
-                self.kmsg_lines += 1
-                self.writer.event("kmsg", line=line)
+        for _, line in log.read_new():
+            self.writer.event("kmsg", line=line)
 
     def _sample(self) -> None:
         assert self.probe is not None and self.writer is not None and self.child_pid is not None
-        began = time.time()
+        began, spent = time.time(), time.process_time()
         sample: dict = {"t": round(began, 3)}
         try:
             sample.update(self.probe.sample(self.child_pid))
@@ -1030,9 +1045,11 @@ class Supervisor:
         self.writer.sample(sample)
         self.last = sample
         self._kernel_log()
+        self.sampling = time.process_time() - spent
 
     def _next_interval(self) -> float:
-        """Sample faster while memory is close to a limit, when the end may be near."""
+        """Sample faster while memory is close to a limit, when the end may be near, and
+        slower when samples take much CPU time."""
         interval = self.opts.interval
         cg = self.last.get("cg") or {}
         host = self.last.get("host") or {}
@@ -1041,7 +1058,8 @@ class Supervisor:
             near = cg["cur"] >= 0.9 * cg["max"]
         if not near and host.get("total") and host.get("avail") is not None:
             near = host["avail"] <= 0.1 * host["total"]
-        return min(interval, max(0.05, interval / 5)) if near else interval
+        soon = min(interval, max(0.05, interval / 5)) if near else interval
+        return max(soon, min(self.sampling / SAMPLING_SHARE, 2 * interval))
 
     def _holds_stacks(self, files: list[str]) -> bool:
         """Do the files of a Python process tell more than that it was started?"""
@@ -1276,8 +1294,8 @@ class Supervisor:
         for note in self.probe.notes:
             self._note(note)
         out_fd, err_fd, close_after, modes = self._setup_capture()
-        line_buffer = opts.line_buffer and modes["stdout"] == "pipe"
-        env = child_env(opts, self.run_dir, line_buffer, self.hook_dir)
+        pipes = pipe_ids(close_after) if opts.line_buffer else ""
+        env = child_env(opts, self.run_dir, pipes, self.hook_dir)
         stacks = "WHYKILLED_RUN_DIR" in env and opts.stack_interval > 0
         gpu_tool = self.gpu_tool = self._start_gpu()
         log = self.probe.kernel_log
@@ -1299,7 +1317,7 @@ class Supervisor:
             "interval": opts.interval,
             "stack_interval": opts.stack_interval if stacks else 0,
             "capture": modes,
-            "line_buffer": line_buffer,
+            "line_buffer": bool(pipes),
             "faulthandler": bool(opts.faulthandler and "WHYKILLED_RUN_DIR" in env),
             "no_hook": "colon" if colon else None,
             "mem_kind": self.probe.mem_kind,

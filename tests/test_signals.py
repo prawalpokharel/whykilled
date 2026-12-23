@@ -247,7 +247,9 @@ def test_a_signal_to_everything_called_whykilled_reaches_no_witness(base, tmp_pa
         ("/bin/python3 /bin/whykilled run -q", "whykilled|run|-q|(12)"),
         ("/bin/python3 /bin/whykilled ls", "whykilled|run|-q (12)"),
         ("python -m whykilled", "whykilled|run|-q"),  # the last word does not fit
-        ("p -m whykilled", None),
+        ("p -m whykilled", "whykilled | | "),  # and here the text is cut
+        ("p -m w ls", "why| | | "),
+        ("p", "w"),
     ],
 )
 def test_a_command_line_keeps_its_number_of_arguments(given, shown):
@@ -255,11 +257,38 @@ def test_a_command_line_keeps_its_number_of_arguments(given, shown):
     given = given.split()
     room = len(" ".join(given)) + 1
     block = _fit_mac(["whykilled", "run", "-q", "(12)"], len(given), room)
-    if shown is None:
-        assert block is None
-    else:
-        assert block == shown.replace("|", "\0").encode().ljust(room, b"\0")
-        assert block.endswith(b"\0") and shown.count("|") + 1 == len(given)
+    assert block == shown.replace("|", "\0").encode().ljust(room, b"\0")
+    assert block.endswith(b"\0") and shown.count("|") + 1 == len(given)
+    assert _fit_mac(["whykilled"], 3, 4) is None  # as when two of three arguments are empty
+
+
+def test_a_short_command_line_does_not_keep_the_job_in_it(base, tmp_path):
+    # `python -m whykilled run -- ./j` has too little room for what a witness shows on macOS.
+    # The witness kept the command line, and with that a signal to the group reached it twice.
+    job = tmp_path / "j"
+    job.write_text("#!/bin/sh\necho pid $$\nexec sleep 60\n")
+    job.chmod(0o755)
+    where, name = os.path.split(PY)
+    proc = subprocess.Popen(
+        [name, "-m", "whykilled", "run", "--", "./j"],
+        executable=PY,
+        cwd=tmp_path,
+        env=dict(os.environ, WHYKILLED_DIR=str(base), PATH=where + os.pathsep + os.environ["PATH"]),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    )
+    pid = int(read_line(proc, "pid "))
+    wait_for(lambda: any("sleep 60" in words for p, _, _, words in processes() if p == pid))
+    own = [member for member in family_of(proc.pid) if member != pid]
+    shown = {p: words for p, _, _, words in processes() if p in own}
+    assert len(shown) == 3 and not [words for words in shown.values() if "./j" in words]
+    os.killpg(proc.pid, signal.SIGTERM)
+    proc.communicate(timeout=60)
+    assert proc.returncode == 128 + signal.SIGTERM
+    (sent,) = load_record(list_runs(base)[-1]).all("passed")
+    assert sent["scope"] == "group"
 
 
 @pytest.mark.skipif(not shutil.which("pgrep"), reason="needs pgrep")
@@ -365,8 +394,13 @@ def test_a_signal_to_the_process_and_then_to_its_group_arrives_once(base, tmp_pa
     else:
         pytest.skip("this machine is too busy to send two signals in quick succession")
     assert shown["got"] == ["1"]
-    passed = load_record(list_runs(base)[-1]).all("passed")
-    assert {(ev["scope"], ev["to"]) for ev in passed} == {("group", "nobody")}
+    run = load_record(list_runs(base)[-1])
+    assert {(ev["scope"], ev["to"]) for ev in run.all("passed")} == {("group", "nobody")}
+    # The record has how many OOM kills there were by the time of each stop request.
+    counted = run.all("counted")
+    assert [ev["n"] for ev in counted] == [ev["n"] for ev in run.all("signal")] != []
+    kinds = {type(ev["kills"][1]) for ev in counted}  # those of the whole machine
+    assert kinds == {type(None) if sys.platform == "darwin" else int}
 
 
 @pytest.mark.skipif(shutil.which("timeout") is None, reason="no `timeout` command here")

@@ -60,6 +60,7 @@ class RecordBuilder:
     """Builds the Record that a run would have left, with times given as seconds after start."""
 
     START = 1_700_000_000.0
+    UP = 5000.0  # seconds that the machine had been running for then
 
     def __init__(self, platform="linux", argv=("python", "train.py"), cgroup=CG2, **meta):
         self.meta = {
@@ -93,29 +94,33 @@ class RecordBuilder:
         self.events.append({"t": self.START + t, "k": kind, **fields})
         return self
 
-    def baseline(self, cg=None, host=None, static=None):
-        fields = {"static": static or {}}
-        if cg is not None:
-            fields["cg"] = cg
-        if host is not None:
-            fields["host"] = host
-        self._event(0.0, "baseline", **fields)
+    def _reading(self, t, cg, host, more):
+        fields = {"cg": cg, "host": host, **more}
+        if host is not None and self.meta["platform"] == "linux":
+            fields.setdefault("mono", self.UP + t)
+        return {key: value for key, value in fields.items() if value is not None}
+
+    def baseline(self, cg=None, host=None, static=None, **more):
+        fields = self._reading(0.0, cg, host, more)
+        self._event(0.0, "baseline", static=static or {}, **fields)
         return self._event(0.01, "spawn", pid=self.child_pid, start=self.child_start)
 
     def sample(self, t, mem=None, cg=None, host=None, **more):
-        row = {"t": self.START + t}
-        for key, value in (("mem", mem), ("cg", cg), ("host", host)):
-            if value is not None:
-                row[key] = value
-        row.update(more)
-        self.samples.append(row)
+        self.samples.append(
+            {"t": self.START + t, **self._reading(t, cg, host, {"mem": mem, **more})}
+        )
         return self
 
-    def signal(self, t, name="SIGTERM", scope="process", to="command", tty=False, running=True):
-        """A signal that whykilled received, and what it did with it unless `to` is None."""
+    def signal(
+        self, t, name="SIGTERM", scope="process", to="command", tty=False, running=True, kills=None
+    ):
+        """A signal that whykilled received, and what it did with it unless `to` is None. With
+        `kills`, the OOM kills that the cgroup and the machine had counted by then."""
         sig = {"SIGTERM": 15, "SIGINT": 2, "SIGHUP": 1, "SIGQUIT": 3, "SIGUSR1": 10}[name]
         n = 1 + sum(ev["k"] == "signal" for ev in self.events)
         self._event(t, "signal", n=n, sig=sig, name=name, running=running)
+        if kills is not None:
+            self._event(t, "counted", n=n, kills=kills)
         if running and to is not None:
             self._event(t, "passed", n=n, scope=scope, to=to, tty=tty)
         return self
@@ -134,12 +139,7 @@ class RecordBuilder:
 
     def final(self, cg=None, host=None, static=None, t=None, **more):
         t = self._exit_t + 0.002 if t is None else t
-        fields = {"static": static or {}, **more}
-        if cg is not None:
-            fields["cg"] = cg
-        if host is not None:
-            fields["host"] = host
-        self._event(t, "final", **fields)
+        self._event(t, "final", static=static or {}, **self._reading(t, cg, host, more))
         return self._event(t + 0.01, "end")
 
     def out(self, t, text, stream="t"):

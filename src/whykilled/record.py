@@ -36,6 +36,7 @@ from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import ClassVar
 
 from .probes import pid_space
 
@@ -393,38 +394,41 @@ def _rewrite(path: Path, rows: Iterable[bytes]) -> _Appender:
 
 
 class EventLog:
-    """Append-only events, with a bound on the one kind that can come without end: signals.
+    """Append-only events, with a bound on the two kinds that can come without end: those
+    about signals, and lines of the kernel log.
 
-    When there are more than `max_rows` rows about signals, the older half of those is
-    dropped and the file is rewritten. Signals are numbered, so a reader sees how many came
-    before the first one that is left.
+    When there are more than `max_rows` rows of one kind, the older half of those is dropped
+    and the file is rewritten. Signals are numbered, so a reader sees how many came before
+    the first one that is left.
     """
+
+    KINDS: ClassVar[dict[str, int]] = {"signal": 1, "counted": 1, "passed": 1, "kmsg": 2}
 
     def __init__(self, path: Path, max_rows: int = 1000) -> None:
         self.path = path
         self.max_rows = max(8, max_rows)
-        self.rows: list[tuple[bool, bytes]] = []
-        self.signals = 0
+        self.rows: list[tuple[int, bytes]] = []
+        self.count = {0: 0, 1: 0, 2: 0}
         self.out = _Appender(path)
 
     def append(self, event: dict) -> None:
-        about_signal = event["k"] in ("signal", "passed")
+        kind = self.KINDS.get(event["k"], 0)
         data = _dumps(event)
-        self.rows.append((about_signal, data))
-        self.signals += about_signal
+        self.rows.append((kind, data))
+        self.count[kind] += 1
         try:
             self.out.write(data)
         finally:
-            if self.signals > self.max_rows:
-                self._compact()
+            if kind and self.count[kind] > self.max_rows:
+                self._compact(kind)
 
-    def _compact(self) -> None:
-        # "passed" comes after "signal", so no signal is left without what became of it.
-        drop = self.signals // 2
-        self.signals -= drop
+    def _compact(self, kind: int) -> None:
+        # "signal" comes first, so no signal is left without what became of it.
+        drop = self.count[kind] // 2
+        self.count[kind] -= drop
         kept = []
         for row in self.rows:
-            if row[0] and drop:
+            if row[0] == kind and drop:
                 drop -= 1
             else:
                 kept.append(row)
@@ -818,7 +822,7 @@ def _numbers(value: object, strings: tuple[str, ...] = ("dir", "path", "source")
     for key, item in value.items():
         if not isinstance(key, str):
             continue
-        if key in ("ev", "local"):
+        if key == "ev":
             counters = _numbers(item, ())
             if counters is not None:
                 out[key] = counters
@@ -851,7 +855,19 @@ def _static(value: object) -> dict | None:
     return out
 
 
-_READINGS = {"cg": _numbers, "host": _numbers, "static": _static}
+def _counts(value: object) -> list[int | None] | None:
+    """Counts in the order of the parent cgroups. None stands for one that was not read."""
+    return [_int(item) for item in value] if isinstance(value, list) else None
+
+
+# What a sample, the baseline and the reading after the end have in common.
+_READINGS = {
+    "cg": _numbers,
+    "host": _numbers,
+    "above": _counts,
+    "mono": _number,
+    "slept": _number,
+}
 _EVENT_FIELDS = {
     "pid": _int,
     "start": _int,
@@ -878,6 +894,9 @@ _EVENT_FIELDS = {
     "text": _text,
     "line": _text,
     "error": _text,
+    "apart": _text,
+    "kills": _counts,
+    "static": _static,
     **_READINGS,
 }
 
@@ -912,7 +931,7 @@ def _sample(row: dict) -> dict | None:
         value = _int(row.get(key))
         if value is not None:
             out[key] = value
-    for key, check in (("cg", _numbers), ("host", _numbers), ("top", _rows), ("gpu", _rows)):
+    for key, check in {**_READINGS, "top": _rows, "gpu": _rows, "apart": _text}.items():
         value = check(row.get(key))
         if value is not None:
             out[key] = value

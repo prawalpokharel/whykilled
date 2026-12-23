@@ -25,6 +25,8 @@ The job has to behave as it does without this module. So the thread
     hook runs, like the KeyboardInterrupt of a Ctrl-C, is printed and dropped by the
     interpreter;
   - has ended before the interpreter finalizes at a normal exit;
+  - does not run beside a profiler on Python 3.12 and later. cProfile gets the function calls
+    of every thread there, and its numbers were wrong (see _wrap_tool_ids);
   - runs no finalizers of the program. No garbage collection happens in it (see _FAR), and
     what it looks at, like a stack, it lets go before another thread can run (see _stacks).
     Otherwise some objects of a program with one thread would end in another one. Tk aborts
@@ -51,8 +53,8 @@ Record format, one record per line:
   = <time>                   a sample identical to the previous one
   L <seconds>                the next sample was taken this much later than it was due,
                              because the interpreter lock or the CPU was not available
-  N <time> <reason>          no samples from here on: "no-gil" or "interpreters" (see
-                             above), or "closed" (see _Sampler.recover)
+  N <time> <reason>          no samples from here on: "no-gil", "interpreters" or "profiler"
+                             (see above), or "closed" (see _Sampler.recover)
   X <time>                   the interpreter reached its normal exit
 
 A full disk can cut a line short. It gets a zero byte at its end before anything else is
@@ -76,6 +78,7 @@ HIGH_FD = 250  # bash uses 255, and macOS allows no number above that by default
 NO_FD = 2147483646  # no file ever has this number, and faulthandler takes it for one
 UNKNOWN = float("-inf")  # it stays that, whatever is added
 REOPEN = 1.0  # seconds after which a program that closed our files is done with that
+PROFILER = "profiler"
 _STATE = {}
 
 # Taken now, because a program may replace them later, as gevent's monkey patching does.
@@ -86,6 +89,7 @@ _start_new_thread = _thread.start_new_thread
 _start_joinable_thread = getattr(_thread, "start_joinable_thread", None)  # Python 3.13
 _ThreadHandle = getattr(_thread, "_ThreadHandle", None)  # 3.13
 _set_sentinel = getattr(_thread, "_set_sentinel", None)  # before 3.13
+_get_tool = getattr(getattr(sys, "monitoring", None), "get_tool", None)  # 3.12
 
 
 class _real(object):
@@ -303,6 +307,9 @@ def _frames():
     To be run through in one go: a program can make its first interpreter as soon as it gets
     the lock. In Python 3.12 not even counting them is safe, because one of them can end in
     another thread meanwhile. So there the module alone is enough to give nothing.
+
+    An audit hook of the program is called for sys._current_frames(). One that is written in
+    Python can let another thread have the lock, just between the two steps.
     """
     once = _ONCE
     if sys.version_info < (3, 15):
@@ -314,12 +321,17 @@ def _frames():
     return starmap(_real.current_frames, once)
 
 
+def _change(thresholds):
+    """An iterator. Running through it sets these thresholds, the one item, if there still are
+    the raised ones. A program may have set its own since: another thread can do that between
+    any two lines of Python."""
+    raised = map(_FAR.__eq__, map(_FIRST, starmap(_real.get_threshold, _ONCE)))
+    return starmap(_real.set_threshold, compress(thresholds, raised))
+
+
 def _lower():
     """An iterator. Running through it gives the program the threshold back that is raised."""
-    if _THRESHOLDS[0] is None:
-        return iter(())
-    raised = map(_FAR.__eq__, map(_FIRST, starmap(_real.get_threshold, _ONCE)))
-    return starmap(_real.set_threshold, compress(_THRESHOLDS, raised))
+    return iter(()) if _THRESHOLDS[0] is None else _change(_THRESHOLDS)
 
 
 def _raise(found):
@@ -353,7 +365,7 @@ def _raised(found):
         # Python 3.12 has just dropped the collection that another thread had made due. It
         # looks at all three for that. From here on the first is enough, and what a program
         # reads is as close to the truth as it can be.
-        _real.set_threshold(_FAR, *known[1:])
+        any(_change([(_FAR,) + known[1:]]))
 
 
 def _meanwhile(*calls):
@@ -416,6 +428,9 @@ class _Thread(object):
         self.stop = _allocate_lock()  # held until it has to stop
         self.stop.acquire()
         self.asked = False  # to stop
+        # How many seconds a caller waits for the end. On a machine with far more to run than
+        # processors a new thread took 2 s before it ran at all.
+        self.patience = 10.0
         self.alive = None  # before Python 3.13: held until the interpreter has dropped the thread
         self.handle = _ThreadHandle() if _ThreadHandle is not None else None  # since then
 
@@ -459,6 +474,14 @@ class _Thread(object):
         except RuntimeError:
             pass  # it was asked before
 
+    def ends(self):
+        """Wait until the thread has ended. False if it is stuck, as when the disk hangs. Nobody
+        waits that long for it again then."""
+        if self.join(self.patience):
+            return True
+        self.patience = 0.5
+        return False
+
     def join(self, timeout):
         """Wait until the thread has ended. False if it has not after `timeout` seconds."""
         if not self.started:
@@ -471,7 +494,7 @@ class _Thread(object):
                 return False
         elif not _passed(self.alive, timeout):
             return False
-        _wait_gone(self.native_id, max(timeout, 1.0))
+        _wait_gone(self.native_id)
         return True
 
 
@@ -504,7 +527,9 @@ class _Sampler(object):
         # These three change in single steps only, because threads of the program that fork
         # at the same time work on them, and a signal handler can raise between two steps.
         self.threads = {}  # the sampler's thread, as a key, until it is known to have ended
-        self.forking = {}  # the threads of the program that are in a fork right now
+        # What there may be no such thread beside, as keys: PROFILER, and the threads of the
+        # program that are in a fork right now.
+        self.holds = {}
         self.starter = {}  # the one of them that starts the sampler's thread after that
         self.begun = None
         self.due = None  # when to take the next sample: one thread hands it on to the next
@@ -687,6 +712,17 @@ class _Sampler(object):
             self.write(b"N %.3f %s\n" % (_real.time(), reason.encode("ascii")))
             self.noted = reason
 
+    def note_profiler(self):
+        """Once the thread has ended for a profiler. A full disk is not the program's concern."""
+        if self.threads or self.blind or self.finished:
+            return
+        try:
+            self.note(PROFILER)
+        except Exception as exc:
+            if _from_program(exc):
+                raise
+            _debug("no note about the profiler: %r" % (exc,))
+
     def look(self):
         """The ids of the threads to show, the main thread first, and their stacks. Or None
         while it is not safe to look."""
@@ -809,11 +845,18 @@ class _Sampler(object):
         if self.blind:
             self.note("no-gil")
             return
+        if _profiled():  # by another thread, or this is a child that a profiled program forked
+            self.holds[PROFILER] = True
+            self.note(PROFILER)
+            return
         self.begun = _real.monotonic()  # the thread itself may have to wait for the lock
         if self.due is None:
             self.due = self.begun + self.interval
         thread = _Thread(self.run)
         self.threads[thread] = None
+        if self.holds:  # since resume() has looked
+            self.threads.pop(thread, None)
+            return
         try:
             thread.start()
         finally:
@@ -824,30 +867,30 @@ class _Sampler(object):
         # program crashes while there is one that does not run yet.
         thread.wait_begun(1.0)
 
-    def pause(self, patience=1.0):
-        self.forking[_get_ident()] = True
+    def pause(self, hold=None):
+        self.holds[hold or _get_ident()] = True
         for thread in tuple(self.threads):
             thread.ask_stop()
-            if thread.join(patience):
+            if thread.ends():
                 self.threads.pop(thread, None)
             # else it is stuck, and resume() must not start a second one beside it
 
-    def resume(self):
+    def resume(self, hold=None):
         me = _get_ident()
-        self.forking.pop(me, None)
+        self.holds.pop(hold or me, None)
         for thread in tuple(self.threads):
             if not thread.asked:
                 # It is new already. Another thread of the program that forked has started it,
                 # or this one did when a signal handler raised.
                 thread.wait_begun(1.0)
                 return
-            if not thread.join(0.5):
+            if not thread.ends():
                 _debug("sampler did not stop for a fork; stack samples end here")
                 return
             self.threads.pop(thread, None)
         if self.blind:
             return  # there never is a thread
-        while not (self.threads or self.finished or self.forking):
+        while not (self.threads or self.finished or self.holds):
             # Two threads that have just forked can both get here. One of them goes on, and
             # looks again afterwards: the other may have forked once more in the meantime.
             if self.starter.setdefault(0, me) != me:
@@ -870,8 +913,7 @@ class _Sampler(object):
         for thread in tuple(self.threads):
             try:
                 thread.ask_stop()
-                # A sample takes microseconds, and a stuck one may not hold up the exit.
-                thread.join(1.0)
+                thread.ends()  # a sample takes microseconds
             except BaseException:  # Ctrl-C while waiting: not this module's to report
                 pass
         if over:
@@ -883,12 +925,13 @@ class _Sampler(object):
             pass
 
 
-def _wait_gone(tid, patience=1.0):
+def _wait_gone(tid, patience=10.0):
     """Wait until the kernel has dropped the OS thread `tid`, which the interpreter is done with.
 
     Since Python 3.12 a fork warns when the kernel counts more than one thread, and it
     counts one that has been joined for a moment longer: for microseconds as a rule, and for
-    0.2 s and more on a machine with far more to run than processors.
+    a second or more on a machine with far more to run than processors. Nothing but that
+    can keep the thread, so this has more patience than join().
     """
     if sys.version_info < (3, 12):
         return
@@ -923,14 +966,14 @@ def _from_program(exc):
     return trace is not None  # else it was raised here, or by C code that was called from here
 
 
-def _resume(sampler):
-    """Start the sampler after a fork."""
+def _resume(sampler, hold=None):
+    """Start the sampler after a fork or a profile."""
     try:
-        sampler.resume()
+        sampler.resume(hold)
     except Exception as exc:
         if _from_program(exc):
             raise
-        _debug("could not restart after fork: %r" % (exc,))
+        _debug("could not start again: %r" % (exc,))
 
 
 def _start_in_child(old):
@@ -1015,13 +1058,23 @@ def _forked(sampler):
         _start_in_child(sampler)
 
 
-def _wrap_fork(real, only_with_callable=False, patience=1.0):
+def _looks_like(wrapper, real):
+    for name in ("__module__", "__name__", "__qualname__", "__doc__"):
+        try:
+            setattr(wrapper, name, getattr(real, name))
+        except (AttributeError, TypeError):
+            pass
+    wrapper.__wrapped__ = real
+    return wrapper
+
+
+def _wrap_fork(real, only_with_callable=False):
     """A function that forks, with the sampler stopped before and started after.
 
     A fork from a process with one thread is the safe kind, and Python 3.12 and later warn
     about the other kind. The sampler must not change which kind the program's fork is.
     The same goes for os.unshare and os.setns, which refuse some of their work in a process
-    with several threads. `patience` is how many seconds the thread may take to be gone.
+    with several threads.
 
     A signal handler of the program can raise in here at any time. That comes out of the
     fork call, as it does without this module when the signal arrives during the call. The
@@ -1039,7 +1092,7 @@ def _wrap_fork(real, only_with_callable=False, patience=1.0):
         if sampler is None:
             return _call_from(caller, real, args, kwargs)
         try:
-            sampler.pause(patience)
+            sampler.pause()
             _WRAPPED[_get_ident()] = None
             return _call_from(caller, real, args, kwargs)
         finally:
@@ -1049,13 +1102,67 @@ def _wrap_fork(real, only_with_callable=False, patience=1.0):
                 _forked(sampler)
                 raise
 
-    for name in ("__module__", "__name__", "__qualname__", "__doc__"):
+    return _looks_like(fork, real)
+
+
+def _profiled():
+    """Is there a profiler that gets the function calls of every thread?"""
+    return _get_tool is not None and _get_tool(2) is not None
+
+
+def _wrap_tool_ids(tools):
+    """Python 3.12 and later: have the sampler's thread end before a profiler begins, and start
+    it again after that. `tools` is sys.monitoring.
+
+    cProfile gets the function calls of all threads, and takes them for those of one. When a
+    function of the sampler returned, it took the one that the program was in to be over. A
+    profiler claims the number 2 before it begins, and gives it back at its end.
+
+    A signal handler of the program can raise in here too. That comes out of the call by which
+    the program starts or stops the profiler. But cProfile of Python 3.12 and 3.13 makes a
+    ValueError of all that is raised while it claims the number.
+    """
+    use, free = tools.use_tool_id, tools.free_tool_id
+
+    def again(sampler):
         try:
-            setattr(fork, name, getattr(real, name))
-        except (AttributeError, TypeError):
-            pass
-    fork.__wrapped__ = real
-    return fork
+            _resume(sampler, PROFILER)
+        except BaseException:  # a handler raised before that was done
+            _resume(sampler, PROFILER)
+            raise
+
+    def use_tool_id(*args):
+        sampler = _STATE.get("sampler")
+        if sampler is None or args[:1] != (2,) or _profiled():
+            return use(*args)
+        claimed = []
+        try:
+            sampler.pause(hold=PROFILER)
+            sampler.note_profiler()
+            claimed.extend(starmap(use, (args,)))
+        except BaseException:  # a handler raised, or the call is wrong
+            if claimed:
+                free(2)
+            again(sampler)
+            raise
+
+    def free_tool_id(*args):
+        sampler = _STATE.get("sampler")
+        if sampler is None or args != (2,) or not _profiled():
+            return free(*args)
+        name = _get_tool(2)
+        try:
+            free(2)
+            again(sampler)
+        except BaseException:
+            # A handler raised. After an error here cProfile counts as running, and when it is
+            # stopped once more, it gives the number back once more.
+            if not _profiled():
+                use(2, name)
+            raise
+
+    tools.use_tool_id = _looks_like(use_tool_id, use)
+    tools.free_tool_id = _looks_like(free_tool_id, free)
 
 
 def _wrap_fork_exec(module):
@@ -1197,14 +1304,19 @@ def _fault_end():
     _close([file])
 
 
-def _line_buffer():
-    """Make stdout line-buffered if it is a pipe, so that a kill does not lose the last lines.
-    That can be a pipe to another program of the job, such as tee. A file is left as it is."""
+def _line_buffer(pipes):
+    """Make stdout line-buffered where it leads to whykilled, so that a kill does not lose the
+    last lines. `pipes` has the device and the inode of each pipe that whykilled reads.
+
+    A file is left as it is, and so is a pipe to another program of the job. That program may
+    stop reading early, as `grep -q` does. A program that writes line by line then meets a
+    broken pipe where one that writes everything as it ends does not."""
     stream = getattr(sys, "stdout", None)
     try:
         if stream is None or stream.line_buffering:
             return
-        if _real.fstat(stream.fileno()).st_mode & 0o170000 == 0o010000:  # S_IFIFO
+        found = _real.fstat(stream.fileno())
+        if "%d:%d" % (found.st_dev, found.st_ino) in pipes:
             stream.reconfigure(line_buffering=True)
     except Exception as exc:
         _debug("stdout left as it was: %r" % (exc,))
@@ -1238,8 +1350,9 @@ def _start(run_dir, home):
         return
     _STATE["started"] = True
     env = os.environ
-    if env.get("WHYKILLED_LINEBUF") == "1":
-        _line_buffer()
+    pipes = env.get("WHYKILLED_LINEBUF", "").split()
+    if pipes:
+        _line_buffer(pipes)
     if not _main_interpreter():
         return
     _STATE["home"] = home
@@ -1270,9 +1383,11 @@ def _start(run_dir, home):
             **{when: partial(min, _C_FORK, key=hooks[when], default=None) for when in hooks}
         )
         # Beside a thread that is still there, the first two warn and the others fail.
-        for name, patience in (("fork", 1.0), ("forkpty", 1.0), ("unshare", 10.0), ("setns", 10.0)):
+        for name in ("fork", "forkpty", "unshare", "setns"):
             if hasattr(os, name):
-                setattr(os, name, _wrap_fork(getattr(os, name), patience=patience))
+                setattr(os, name, _wrap_fork(getattr(os, name)))
+    if _get_tool is not None:
+        _wrap_tool_ids(sys.monitoring)
 
 
 def _boot(hook_dir):

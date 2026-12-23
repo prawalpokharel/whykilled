@@ -362,6 +362,7 @@ def test_a_process_without_a_sample_is_explained_by_how_long_it_ran():
     [
         ("no-gil", "this Python runs without the GIL"),
         ("interpreters", "the process had more than one interpreter"),
+        ("profiler", "a profiler such as cProfile was on. Since Python 3.12 that gets the calls"),
         ("closed", "the program closed every open file for the second time"),
     ],
 )

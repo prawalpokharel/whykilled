@@ -15,6 +15,7 @@ import shutil
 import signal
 import socket
 import sys
+import time
 from dataclasses import dataclass, field
 
 V1_UNLIMITED = 1 << 62  # cgroup v1 reports "no limit" as a huge page-rounded number
@@ -88,6 +89,18 @@ class Cgroup:
     ancestors: list[str] = field(default_factory=list)
     whole: bool = False  # cgroup v2: every parent is visible, up to the root of the tree
     source: str = "auto"
+    top: str = ""  # the path, as /proc/<pid>/cgroup has it, of the cgroup that `dir` stands for
+    leaf: str = ""  # the directory of the process's own cgroup, where that is not `dir`
+
+    def covers(self, path: str) -> bool:
+        """Do the numbers read here include a process that /proc shows in this cgroup? On
+        cgroup v2 they are those of a whole tree, and on v1 of one cgroup."""
+        top = self.top or self.path
+        if path == top or self.version == 1:
+            return path == top
+        if path.startswith("/..") and not top.startswith("/.."):
+            return False  # outside the part of the tree that this namespace shows
+        return path.startswith(top.rstrip("/") + "/")
 
     def describe(self) -> dict:
         return {
@@ -176,7 +189,11 @@ def _v2_cgroup(path: str, top: str, leaf: str) -> Cgroup | None:
     # Every cgroup but the root has a type. In a container the top is not the root as a rule.
     top_files = [os.path.exists(os.path.join(top, f"cgroup.{f}")) for f in ("controllers", "type")]
     whole = chain[-1] == top and top_files == [True, False]
-    return Cgroup(2, path, with_memory[0], with_memory[0] == leaf, with_memory[1:], whole)
+    shown = path
+    for _ in range(chain.index(with_memory[0])):
+        shown = os.path.dirname(shown)
+    own = with_memory[0] == leaf
+    return Cgroup(2, path, with_memory[0], own, with_memory[1:], whole, top=shown, leaf=leaf)
 
 
 def _at_standard_mounts(
@@ -282,6 +299,13 @@ def _read_limit(path: str, out: dict, key: str, unlimited_from: int | None = Non
 _EVENT_KEYS = ("low", "high", "max", "oom", "oom_kill", "oom_group_kill")
 
 
+def _events_file(directory: str) -> str:
+    """The file with the events of this cgroup alone, or before Linux 5.2 the one that has
+    those of the cgroups below it as well."""
+    alone = "memory.events.local"
+    return alone if os.path.exists(os.path.join(directory, alone)) else "memory.events"
+
+
 def _read_events(directory: str, name: str = "memory.events") -> dict[str, int]:
     events = _flat_keyed(_read_text(os.path.join(directory, name)))
     return {k: events[k] for k in _EVENT_KEYS if k in events}
@@ -344,8 +368,8 @@ def read_cgroup(cg: Cgroup) -> dict:
 def read_cgroup_static(cg: Cgroup) -> dict:
     """Settings that rarely change: read at start and again after the death.
 
-    parents: for each parent cgroup its limit, its event counters with those of the cgroups
-    below it (`ev`) and without them (`local`, from Linux 5.2 on), and memory.oom.group.
+    parents: for each parent cgroup its limit, memory.oom.group, and `alone`: 1 if its events
+    are read without those of the cgroups below it, which takes Linux 5.2.
     """
     out: dict = {}
     if cg.version == 2:
@@ -356,12 +380,8 @@ def read_cgroup_static(cg: Cgroup) -> dict:
             out["oom_group"] = group
         parents = []
         for path in cg.ancestors:
-            row: dict = {"dir": path}
+            row: dict = {"dir": path, "alone": int(_events_file(path).endswith(".local"))}
             _read_limit(os.path.join(path, "memory.max"), row, "max")
-            for key, name in (("ev", "memory.events"), ("local", "memory.events.local")):
-                ev = _read_events(path, name)
-                if ev:
-                    row[key] = ev
             group = _read_int(os.path.join(path, "memory.oom.group"))
             if group is not None:
                 row["oom_group"] = group
@@ -387,15 +407,24 @@ _MEMINFO_KEYS = {
 _VMSTAT_OOM = re.compile(rb"^oom_kill (\d+)", re.M)
 
 
+def _rise(before: int | None, now: int | None) -> int:
+    return 0 if before is None or now is None else now - before
+
+
+def _host_oom_kills(root: str) -> int | None:
+    match = _VMSTAT_OOM.search(_read_bytes(_join(root, "/proc/vmstat")) or b"")
+    return int(match.group(1)) if match else None
+
+
 def read_host_linux(root: str = "/") -> dict:
     """Host memory: total, avail, swap_total, swap_free (bytes), oom_kill (count), psi."""
     proc = _join(root, "/proc")
     out: dict = {}
     for name, kb in _MEMINFO.findall(_read_bytes(os.path.join(proc, "meminfo")) or b""):
         out[_MEMINFO_KEYS[name]] = int(kb) * 1024
-    match = _VMSTAT_OOM.search(_read_bytes(os.path.join(proc, "vmstat")) or b"")
-    if match:
-        out["oom_kill"] = int(match.group(1))
+    kills = _host_oom_kills(root)
+    if kills is not None:
+        out["oom_kill"] = kills
     psi = parse_pressure(_read_text(os.path.join(proc, "pressure", "memory")))
     if "some" in psi:
         out["psi"] = psi["some"]
@@ -479,11 +508,31 @@ KMSG_KILL = re.compile(
 )
 
 
-def parse_kmsg(raw: bytes) -> str | None:
-    """The message of one /dev/kmsg record ("prio,seq,usec,flags;message")."""
+def parse_kmsg(raw: bytes) -> tuple[float, str] | None:
+    """(time, message) of one /dev/kmsg record ("prio,seq,usec,flags;message"). See
+    `read_clocks` about that time, which is given in seconds here."""
     first = raw.split(b"\n", 1)[0].decode("utf-8", "replace")
-    _, sep, message = first.partition(";")
-    return message if sep else None
+    head, sep, message = first.partition(";")
+    fields = head.split(",")
+    if not sep or len(fields) < 3 or not fields[2].isdecimal():
+        return None
+    return int(fields[2]) / 1e6, message
+
+
+def read_clocks() -> dict:
+    """Linux: the clock to compare the times in the kernel log with.
+
+    mono: CLOCK_MONOTONIC, in seconds since the machine started. The log goes by a clock that
+    starts at the same moment, but which NTP does not correct. slept: seconds that the machine
+    was suspended for since then, when it was. They are not in `mono`, and it depends on the
+    kind of suspend whether the clock of the log has them.
+    """
+    try:
+        mono = time.clock_gettime(time.CLOCK_MONOTONIC)
+        slept = time.clock_gettime(time.CLOCK_BOOTTIME) - mono
+    except (AttributeError, OSError):
+        return {}
+    return {"mono": round(mono, 3), **({"slept": round(slept, 3)} if slept >= 0.01 else {})}
 
 
 class KernelLog:
@@ -505,8 +554,9 @@ class KernelLog:
     def readable(self) -> bool:
         return self.fd >= 0
 
-    def read_new(self) -> list[str]:
-        lines: list[str] = []
+    def read_new(self) -> list[tuple[float, str]]:
+        """(time, line) for each line about the OOM killer that has come since the last call."""
+        lines: list[tuple[float, str]] = []
         if self.fd < 0:
             return lines
         for _ in range(1000000):  # more than any log has
@@ -522,9 +572,9 @@ class KernelLog:
                 break
             if not raw:
                 break
-            message = parse_kmsg(raw)
-            if message and _KMSG_OOM.search(message):
-                lines.append(message[:500])
+            record = parse_kmsg(raw)
+            if record is not None and _KMSG_OOM.search(record[1]):
+                lines.append((record[0], record[1][:500]))
         return lines
 
     def close(self) -> None:
@@ -825,6 +875,8 @@ class Probe:
         self.kernel_log: KernelLog | None = None
         self.oom_kills: dict[str, int] = {}  # as counted by the cgroup and on the host
         self.oom_killed = False  # one of the two has risen with the last reading
+        self.elsewhere: str | None = None  # the cgroup that the command has moved to
+        self.looked: list[float] = []  # when that was looked up first, and when last
         self.mem_kind = "rss"
         if cgroup_dir:
             self.cgroup = cgroup_from_dir(cgroup_dir)
@@ -832,6 +884,8 @@ class Probe:
                 self.notes.append(f"no cgroup memory files in {cgroup_dir}")
         elif self.linux:
             self.cgroup = locate_cgroup("self", root)
+        parents = self.cgroup.ancestors if self.cgroup is not None else []
+        self.parents = [(path, _events_file(path)) for path in parents]
         if self.linux:
             self.kernel_log = KernelLog(_join(root, "/dev/kmsg"))
         elif sys.platform == "darwin":
@@ -849,24 +903,41 @@ class Probe:
         return {}
 
     def environment(self) -> dict:
-        """Readings that do not depend on the child: the cgroup and the host."""
+        """Readings that do not depend on the child: the cgroup, the host and the clocks.
+
+        above: how often each parent cgroup has hit its limit, nearest first.
+        """
         out: dict = {}
         if self.cgroup is not None:
             out["cg"] = read_cgroup(self.cgroup)
+            if self.parents:
+                out["above"] = [_read_events(*where).get("oom") for where in self.parents]
         host = self.host()
         if host:
             out["host"] = host
+        if self.linux:
+            out.update(read_clocks())
         before = self.oom_kills
         now = {"cg": (out.get("cg") or {}).get("ev") or {}, "host": host}
         self.oom_kills = {k: row["oom_kill"] for k, row in now.items() if "oom_kill" in row}
         self.oom_killed = any(self.oom_kills.get(k, 0) > count for k, count in before.items())
         return out
 
+    def oom_counts(self) -> list[int | None]:
+        """How many OOM kills the job's cgroup and the machine have counted by now."""
+        job = None
+        if self.cgroup is not None:
+            name = "memory.events" if self.cgroup.version == 2 else "memory.oom_control"
+            job = _flat_keyed(_read_text(os.path.join(self.cgroup.dir, name))).get("oom_kill")
+        return [job, _host_oom_kills(self.root) if self.linux else None]
+
     def sample(self, pid: int) -> dict:
         """One sample. The size of the job comes first and the counters come last.
 
         dying: when an OOM-kill counter has just risen, whether `pid` had been sent SIGKILL
         by then. The kernel counts first and sends the signal at once after that.
+        apart: the cgroup of `pid` when it was last looked up and these readings were not
+        about that one.
         """
         out: dict = {}
         if self.linux:
@@ -874,6 +945,9 @@ class Probe:
             shm = read_shm(self.root)
             if shm is not None:
                 out["shm"] = shm
+            self._look_for_a_move(pid)
+            if self.elsewhere is not None:
+                out["apart"] = self.elsewhere
         elif self.mac is not None:
             out.update(self.mac.tree(pid))
         out.update(self.environment())
@@ -882,6 +956,50 @@ class Probe:
             if dying is not None:
                 out["dying"] = dying
         return out
+
+    def _look_for_a_move(self, pid: int) -> None:
+        """Look up whether `pid` has left whykilled's cgroup, as the command of `systemd-run
+        --scope` does. The time between two looks doubles: most that move do so as they start.
+        """
+        cg = self.cgroup
+        if cg is None or cg.source == "override":
+            return
+        now = time.monotonic()
+        first, last = self.looked or (now, now)
+        if self.looked and now < last + (last - first) + 0.4:
+            return
+        self.looked = [first, now]
+        self.elsewhere = None if _listed(cg.leaf or cg.dir, pid) else self._apart(pid)
+
+    def apart_at_the_end(self, pid: int) -> str | None:
+        """The same for a command that has ended and that nobody has collected yet.
+
+        A move since the last look matters where an OOM kill may have ended the command: one
+        that the machine has counted and whykilled's cgroup has not.
+        """
+        if self.elsewhere is None:
+            job, machine = self.oom_counts()
+            was_job, was_machine = (self.oom_kills.get(key) for key in ("cg", "host"))
+            rise = _rise(was_machine, machine) - _rise(was_job, job)
+            if rise > 0 or self.oom_killed:
+                return self._apart(pid)
+        return self.elsewhere
+
+    def _apart(self, pid: int) -> str | None:
+        """The cgroup of process `pid`, when the numbers read here do not include it.
+
+        This file is not one to read with every sample. The kernel took up to 13 s for it on a
+        machine where other containers came and went, and whykilled can pass no signal on then.
+        """
+        cg = self.cgroup
+        if cg is None or cg.source == "override":
+            return None
+        text = _read_text(_join(self.root, f"/proc/{pid}/cgroup"))
+        path = parse_proc_cgroup(text)[cg.version - 1] if text else None
+        if path is None or (cg.version == 1 and path == "/"):
+            return None  # on v1 a process that has ended is shown in the root
+        path = path.removesuffix(" (deleted)")
+        return None if cg.covers(path) else path
 
     def static(self) -> dict:
         return read_cgroup_static(self.cgroup) if self.cgroup is not None else {}
