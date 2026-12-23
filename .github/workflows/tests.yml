@@ -110,19 +110,30 @@ jobs:
       - run: python -m pip install .
       - name: Fill the memory
         run: |
-          sudo swapoff --all
+          cat > case.sh <<'END'
+          uname -sr
+          free -m
+          echo
+          echo '$ whykilled run -- python examples/leak.py 256 0.05 1000000'
+          code=0
+          whykilled run -- python examples/leak.py 256 0.05 1000000 || code=$?
+          echo "exit code: $code"
+          END
+          sudo swapoff --all  # so that it takes seconds
+          # In a scope of its own: systemd stops a service, and that is what the runner is,
+          # when the kernel kills one of its processes for memory.
+          sudo systemd-run --scope --quiet -p OOMPolicy=continue \
+            --uid="$(id -u)" --gid="$(id -g)" env PATH="$PATH" HOME="$HOME" \
+            LD_LIBRARY_PATH="$LD_LIBRARY_PATH" sh case.sh > host_oom.log 2>&1 || true
           {
-            uname -sr; free -m
-            systemctl is-active systemd-oomd earlyoom || true
-            echo; echo '$ whykilled run -- python examples/leak.py 256 0.05 1000000'
-            code=0
-            whykilled run -- python examples/leak.py 256 0.05 1000000 || code=$?
-            echo "exit code: $code"
-            echo; echo '$ sudo dmesg | grep -E "oom-kill:|Killed process"'
+            echo
+            echo '$ sudo dmesg | grep -E "oom-kill:|Killed process"'
             sudo dmesg | grep -E "oom-kill:|Killed process"
-          } > host_oom.log 2>&1 || true
+          } >> host_oom.log 2>&1
           cat host_oom.log
+          grep -q "Likely cause: host out-of-memory kill  \[confidence: high\]" host_oom.log
       - uses: actions/upload-artifact@v7
+        if: always()
         with:
           name: host-oom
           path: host_oom.log

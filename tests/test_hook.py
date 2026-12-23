@@ -1546,11 +1546,12 @@ def test_unshare_waits_longer_than_a_fork_for_the_thread_to_be_gone(tmp_path):
     # Where a Python process took ten seconds to start, the kernel still counted the thread
     # after one second, and unshare(CLONE_NEWUSER) failed. A fork only warns then.
     source = """
-import os, time
+import os, sys, time
 
 def took(call, seconds):
     began = time.monotonic()
-    os.path.exists = lambda path: time.monotonic() - began < seconds  # the thread is there
+    real = sys.modules["_whykilled_hook"]._real
+    real.access = lambda path, mode: time.monotonic() - began < seconds  # the thread is there
     call()
     return round(time.monotonic() - began, 1)
 
