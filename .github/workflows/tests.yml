@@ -56,6 +56,22 @@ jobs:
           name: macos-example
           path: macos_example.log
 
+  # Alpine has another C library, musl, and the shell and tools of BusyBox.
+  alpine:
+    name: alpine (${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          docker run --rm --init -v "$PWD:/repository:ro" python:${{ matrix.python-version }}-alpine sh -c '
+            cp -r /repository /whykilled && cd /whykilled && pip install --quiet . pytest &&
+            python -m pytest -p no:cacheprovider -m "not docker" -rs'
+
   # Real kills in real containers: an out-of-memory kill at 256 MiB, one that takes the
   # whole container, kill -9 from outside, docker stop and docker kill. The log that this
   # job uploads is recorded/docker_cases.log, and the container examples are cut from it.
@@ -82,19 +98,27 @@ jobs:
         with:
           name: docker-cases
           path: docker_cases.log
-      - name: An OOM kill in a systemd scope, outside of containers, with the kernel log
+      # systemd stops the scope then: whykilled gets SIGTERM while the memory of the command
+      # is not free yet, and has been killed for memory as well now and then.
+      - name: An OOM kill in a systemd scope, outside of containers, with the kernel log, 20 times
         run: |
           export WHYKILLED_DIR="$PWD/records"
-          code=0
-          sudo --preserve-env=WHYKILLED_DIR systemd-run --scope --quiet \
-            -p MemoryMax=100M -p MemorySwapMax=0 \
-            "$(command -v whykilled)" run -- "$(command -v python)" examples/leak.py || code=$?
-          test "$code" = 137
-          sudo "$(command -v whykilled)" why --dir "$WHYKILLED_DIR" --json | python -c "
-          import json, sys
-          report = json.load(sys.stdin)
-          assert (report['cause'], report['confidence']) == ('oom-cgroup', 'high'), report
-          assert 'the kernel log names pid' in ' '.join(report['evidence']), report"
+          for i in $(seq 20); do
+            code=0
+            sudo --preserve-env=WHYKILLED_DIR systemd-run --scope --quiet \
+              -p MemoryMax=100M -p MemorySwapMax=0 "$(command -v whykilled)" run -- \
+              "$(command -v python)" examples/leak.py > scope.txt 2>&1 || code=$?
+            sudo "$(command -v whykilled)" why --dir "$WHYKILLED_DIR" --json > scope.json
+            CODE=$code python - <<'END'
+          import json, os
+          report = json.load(open("scope.json"))
+          found = os.environ["CODE"], report["cause"], report["confidence"]
+          print(*found, "exit recorded:", report["facts"]["exit_recorded"])
+          assert found == ("137", "oom-cgroup", "high"), (report, open("scope.txt").read())
+          assert "the kernel log names pid" in " ".join(report["evidence"]), report
+          END
+          done
+          cat scope.txt
 
   # An OOM kill because the whole machine is out of memory. Its log is recorded/host_oom.log.
   # Only when a run by hand asks for it, and only on a machine that is thrown away.
