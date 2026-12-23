@@ -11,7 +11,7 @@ on:
         type: boolean
         default: false
       real_oom:
-        description: Let a whole machine and a Kubernetes pod run out of memory too
+        description: Let a whole machine, a Kubernetes pod and many systemd scopes run out of memory
         type: boolean
         default: false
 
@@ -98,27 +98,37 @@ jobs:
         with:
           name: docker-cases
           path: docker_cases.log
-      # systemd stops the scope then: whykilled gets SIGTERM while the memory of the command
-      # is not free yet, and has been killed for memory as well now and then.
       - name: An OOM kill in a systemd scope, outside of containers, with the kernel log, 20 times
-        run: |
-          export WHYKILLED_DIR="$PWD/records"
-          for i in $(seq 20); do
-            code=0
-            sudo --preserve-env=WHYKILLED_DIR systemd-run --scope --quiet \
-              -p MemoryMax=100M -p MemorySwapMax=0 "$(command -v whykilled)" run -- \
-              "$(command -v python)" examples/leak.py > scope.txt 2>&1 || code=$?
-            sudo "$(command -v whykilled)" why --dir "$WHYKILLED_DIR" --json > scope.json
-            CODE=$code python - <<'END'
-          import json, os
-          report = json.load(open("scope.json"))
-          found = os.environ["CODE"], report["cause"], report["confidence"]
-          print(*found, "exit recorded:", report["facts"]["exit_recorded"])
-          assert found == ("137", "oom-cgroup", "high"), (report, open("scope.txt").read())
-          assert "the kernel log names pid" in " ".join(report["evidence"]), report
-          END
-          done
-          cat scope.txt
+        run: sudo "$(command -v python)" scripts/systemd_scope.py 20
+
+  # The same 150 times on each version of Ubuntu, for recorded/systemd_scope.log. Only when a
+  # run by hand asks for it.
+  systemd-scope:
+    if: inputs.real_oom
+    name: systemd-scope (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-26.04]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: python -m pip install .
+      - run: |
+          { lsb_release --short --description
+            sudo "$(command -v python)" scripts/systemd_scope.py 150; } > systemd_scope.log 2>&1 ||
+            failed=1
+          cat systemd_scope.log
+          exit "${failed:-0}"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: systemd-scope-${{ matrix.os }}
+          path: systemd_scope.log
 
   # An OOM kill because the whole machine is out of memory. Its log is recorded/host_oom.log.
   # Only when a run by hand asks for it, and only on a machine that is thrown away.
