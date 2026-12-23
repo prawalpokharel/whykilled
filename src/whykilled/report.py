@@ -133,7 +133,8 @@ def _silence(
     end of the span. Only the command is known to, unless something came from it later.
     `last`: nothing of the stack record comes after the span. A write that found no room
     leaves its mark at the start of the next one, so only then do whykilled's own writes
-    have to tell.
+    have to tell. And only then may Python have been gone: the kernel takes a while to end a
+    process with much memory, and os.exec() turns it into another program.
     """
     alive = py.pid == rec.child_pid if alive is None else alive
     if torn or _failed(py, *span) or (last and _no_room(rec, *span)):
@@ -142,15 +143,30 @@ def _silence(
         return (
             f"there is no sample {when}: this process had ended, or the disk had no room for one."
         )
-    others = "or several Python threads kept it busy, or the process was stalled."
-    if alive:
-        why = "The sampler needs the interpreter lock, so one native call probably held it"
-    else:  # whykilled waits for the command only, and does not see when another process ends
+    lock = "The sampler needs the interpreter lock, so one native call probably held it"
+    busy = "or several Python threads kept it busy"
+    if not alive:  # whykilled waits for the command only, and does not see another one's end
         why = (
-            "Either this process had ended, or one native call held the interpreter lock, "
-            "which the sampler needs"
+            "Either this process had ended or had turned into another program, or one native "
+            f"call held the interpreter lock, which the sampler needs, {busy}, or the process "
+            "was stalled."
         )
-    return f"no sample was taken {when}. {why}, {others}"
+    elif last:
+        why = (
+            f"{lock}, {busy}. Or the process was stalled, was ending or had turned into "
+            "another program."
+        )
+    else:
+        why = f"{lock}, {busy}, or the process was stalled."
+    return f"no sample was taken {when}. {why}"
+
+
+def _killed_by(rec: Record, py: PyRecord) -> float | None:
+    """By when this process had been sent SIGKILL, where a sample shows that it had been. Only
+    the command itself is looked at, and only when an OOM kill has just been counted."""
+    if py.pid != rec.child_pid:
+        return None
+    return next((s["t"] + s.get("took", 0.0) for s in rec.samples if s.get("dying")), None)
 
 
 def _why_no_sample(rec: Record, py: PyRecord, end: float | None) -> str:
@@ -226,7 +242,17 @@ def _process_block(
         )
     elif py.exit_t is None and last_entry is not None and last_entry - sample.t > quiet:
         when = f"in the last {fmt_secs(last_entry - sample.t)}"
-        silence = _silence(rec, py, (sample.t, last_entry), when, torn=py.cut, last=True)
+        killed = _killed_by(rec, py)
+        if killed is None:
+            silence = _silence(rec, py, (sample.t, last_entry), when, torn=py.cut, last=True)
+        elif killed - sample.t > quiet:
+            when = f"in the {fmt_secs(killed - sample.t)} before the kill showed"
+            silence = _silence(rec, py, (sample.t, killed), when, torn=py.cut, last=True)
+        else:
+            silence = (
+                f"no sample was taken {when}. For at least {fmt_secs(last_entry - killed)} of "
+                "that, the command had been sent SIGKILL and was ending."
+            )
         lines.extend(
             _wrap(
                 "    note: ",

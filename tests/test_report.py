@@ -171,13 +171,44 @@ def test_an_old_last_sample_is_explained():
     assert "sampled 6.20 s before the end" in text
     assert "note: no sample was taken in the last 6.20 s." in text
     assert "one native call probably held it, or several Python threads kept it busy" in text
+    assert "Or the process was stalled, was ending or had turned into another program." in text
     # A process that had already exited by itself needs no such note.
     b.py[100].exit_t = START + 4.05
     assert "note:" not in text_of(b)
     # whykilled waits for the command only, and does not see when another process ends.
     b.py[200] = python(200, [StackSample(START + 4.0, {1: stack("solve", "<module>")})])
     text = flat(text_of(b, all_stacks=True))
-    assert "no sample was taken in the last 6.20 s. Either this process had ended, or" in text
+    assert "no sample was taken in the last 6.20 s. Either this process had ended or had" in text
+
+
+def test_a_killed_command_that_takes_long_to_end_is_not_blamed_on_a_native_call():
+    # Numbers of a real OOM kill: the kernel needed over a second to free 14.5 GiB.
+    def report(sampled: float, dying: bool | None) -> str:
+        b = RecordBuilder().baseline(host=host(14 * GIB, oom_kill=0))
+        for i in range(1, 20):
+            b.sample(i * 0.5, mem=i * 700 * MIB, host=host((14 - i * 0.7) * GIB, oom_kill=0))
+        more = {} if dying is None else {"dying": dying}
+        b.sample(10.0, host=host(33 * MIB, oom_kill=1), took=0.02, **more)
+        b.sample(10.5, host=host(8 * GIB, oom_kill=1))
+        b.exit(11.12, signal=9).final(host=host(14 * GIB, oom_kill=1))
+        b.py[100] = python(100, [StackSample(START + sampled, {1: stack("load", "<module>")})])
+        return flat(text_of(b))
+
+    text = report(9.87, dying=True)
+    assert "sampled 1.25 s before the end" in text
+    assert (
+        "note: no sample was taken in the last 1.25 s. For at least 1.10 s of that, the command "
+        "had been sent SIGKILL and was ending. The stack shows where the program was just before "
+        "that."
+    ) in text
+    assert "native call" not in text
+    # A gap before the kill has another reason, and is counted up to the kill.
+    text = report(7.0, dying=True)
+    assert "note: no sample was taken in the 3.02 s before the kill showed. The sampler" in text
+    # The kernel killed something else, or did not say what: nothing is known about the end.
+    for dying in (False, None):
+        text = report(9.87, dying=dying)
+        assert "note: no sample was taken in the last 1.25 s. The sampler needs the" in text
 
 
 def test_stacks_that_are_missing_because_the_disk_was_full():

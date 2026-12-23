@@ -1220,7 +1220,7 @@ def work(seconds):
 
 work(0.3)
 pid = os.fork()
-work(0.5)
+work(1.5)
 if pid == 0:
     os._exit(0)
 os.waitpid(pid, 0)
@@ -2340,8 +2340,18 @@ spin(0.3)
 
 WHERE_FINALIZERS_RUN = """
 import _thread, gc, sys, time, types
+import _whykilled_hook as hook
 
-main, elsewhere = _thread.get_ident(), []
+main, elsewhere, taken = _thread.get_ident(), [], []
+sampler = hook._STATE["sampler"]
+take = sampler.sample
+
+def counted(lag):
+    lines = take(lag)
+    taken.append(None)
+    return lines
+
+sampler.sample = counted
 
 class Thing:
     def __init__(self, cycle):
@@ -2362,8 +2372,6 @@ if sys.argv[1] == "cycles":
     gc.set_threshold(5)  # so the few objects that the sampler makes for a sample are too many
     each = cycle
 else:
-    import _whykilled_hook as hook
-
     each, real = local, hook._json
 
     def slow(value):  # it describes a function that it has not seen before
@@ -2372,11 +2380,11 @@ else:
 
     hook._json = slow
 
-end = time.monotonic() + 1.5
-while time.monotonic() < end:
+began = time.monotonic()
+while time.monotonic() < began + (1.5 if len(taken) >= 30 else 60):
     # A new function each time, so that there is one to describe in each sample.
     types.FunctionType(each.__code__.replace(co_name="new"), globals())()
-print(len(elsewhere))
+print(len(elsewhere), len(taken) >= 30)
 """
 
 
@@ -2388,9 +2396,9 @@ def test_no_finalizer_of_the_program_runs_in_the_thread_of_the_sampler(tmp_path,
     done, run_dir = run_script(
         tmp_path, WHERE_FINALIZERS_RUN, what, WHYKILLED_STACK_INTERVAL="0.001"
     )
-    assert (done.returncode, done.stdout, done.stderr) == (0, "0\n", ""), done.stderr
+    assert (done.returncode, done.stdout, done.stderr) == (0, "0 True\n", ""), done.stderr
     (rec,) = load_record(run_dir).py.values()
-    assert len(rec.samples) >= 20
+    assert len(rec.samples) >= 30
 
 
 SETTINGS_OF_THE_COLLECTOR = """
