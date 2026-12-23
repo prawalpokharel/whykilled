@@ -10,8 +10,8 @@ on:
         description: Measure the overhead too, three times on each system (about 20 minutes)
         type: boolean
         default: false
-      host_oom:
-        description: Fill the whole memory of a runner too, and see what the report says
+      real_oom:
+        description: Let a whole machine and a Kubernetes pod run out of memory too
         type: boolean
         default: false
 
@@ -99,7 +99,7 @@ jobs:
   # An OOM kill because the whole machine is out of memory. Its log is recorded/host_oom.log.
   # Only when a run by hand asks for it, and only on a machine that is thrown away.
   host-oom:
-    if: inputs.host_oom
+    if: inputs.real_oom
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -137,6 +137,44 @@ jobs:
         with:
           name: host-oom
           path: host_oom.log
+
+  # An OOM kill in a Kubernetes pod, in a cluster that kind makes on the runner. Its log is
+  # recorded/kubernetes.log. Only when a run by hand asks for it.
+  kubernetes:
+    if: inputs.real_oom
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -q -t whykilled-dev --target runtime .
+      - run: kind create cluster --wait 180s && kind load docker-image whykilled-dev
+      - name: Let a pod run out of memory
+        run: |
+          cat > case.sh <<'END'
+          show() { echo "\$ $*"; "$@"; echo; }
+          restarts() { kubectl get pod leak -o jsonpath='{.status.containerStatuses[0].restartCount}'; }
+          kubectl version | grep Server
+          echo
+          show kubectl apply -f examples/pod.yaml
+          for _ in $(seq 120); do
+            test "$(restarts)" = 1 && kubectl logs leak | grep -q "holding 2 MiB" && break
+            sleep 1
+          done
+          show kubectl get pod leak
+          show kubectl logs leak --previous --tail 3
+          why='{.status.containerStatuses[0].lastState.terminated.reason}'
+          show kubectl get pod leak -o "jsonpath=$why"
+          show kubectl logs leak
+          END
+          bash case.sh > kubernetes.log 2>&1
+          cat kubernetes.log
+          grep -q "OOMKilled" kubernetes.log
+          grep -q "Likely cause: cgroup out-of-memory kill  \[confidence: medium\]" kubernetes.log
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: kubernetes
+          path: kubernetes.log
 
   # Records recorded/overhead-linux-1.txt and so on, each on a machine of its own. Only when
   # a run by hand asks for it.
