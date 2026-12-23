@@ -425,12 +425,18 @@ try:
 except ChildProcessError:
     pass
 print("samplers:", samplers())
-started = time.monotonic()
+join, ended = hook._Thread.join, []
+
+def patient(self, timeout):  # a machine with too much to do is slow, a stuck thread never ends
+    ended.append(join(self, 30.0))
+    return ended[-1]
+
+hook._Thread.join = patient
 pid = os.fork()  # everything works as before afterwards
 if pid == 0:
     os._exit(0)
 os.waitpid(pid, 0)
-print("the next fork takes long:", time.monotonic() - started > 0.9)
+print("the sampler stopped for the next fork:", ended)
 end = time.monotonic() + 0.5
 while time.monotonic() < end:
     sum(range(1000))
@@ -457,7 +463,8 @@ def test_what_a_signal_handler_raises_during_a_fork_reaches_the_program(tmp_path
     assert done.returncode == 0 and done.stderr == "", done.stderr
     process = "child" if where == "child" else "parent"
     assert done.stdout == (
-        f"raised in the {process}\nsamplers: 1\nthe next fork takes long: False\nsamplers: 1\n"
+        f"raised in the {process}\nsamplers: 1\n"
+        "the sampler stopped for the next fork: [True]\nsamplers: 1\n"
     )
     parent = min(load_record(run_dir).py.values(), key=lambda rec: rec.started)
     assert parent.exit_t - parent.samples[-1].t < 0.4

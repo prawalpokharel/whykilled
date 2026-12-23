@@ -636,7 +636,10 @@ def test_python_subprocesses_are_sampled_too(base, tmp_path):
     assert len(rec.py) == 2
     (child,) = (py for py in rec.py.values() if py.pid != rec.child_pid)
     assert child.ppid == rec.child_pid and child.argv[-1] == worker
-    stacks = [[frame.func for frame in next(iter(s.threads.values()))] for s in child.samples]
+    # A sample that was taken as the process shut down has no thread in Python code.
+    stacks = [
+        [frame.func for frame in next(iter(s.threads.values()))] for s in child.samples if s.threads
+    ]
     assert ["work", "<module>"] in stacks, stacks
     text = run_cli("why", "--all", base=base).stdout
     # A macOS framework build names its interpreter `Python`.
