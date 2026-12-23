@@ -30,7 +30,7 @@ The job has to behave as it does without this module. So the thread
     Otherwise some objects of a program with one thread would end in another one. Tk aborts
     the process for that, and sqlite3 refuses to save what is left to save;
   - takes no stacks where sys._current_frames() is not safe: without the GIL and, before
-    Python 3.15, while the process has more than one interpreter.
+    Python 3.15, while the process has more than one interpreter (see _frames).
 
 Every Python process of the job pays for what this module imports, so it uses only modules
 that are built into the interpreter. It keeps to syntax that Python 3.7 accepts, runs in
@@ -68,7 +68,7 @@ import os
 import sys
 import time
 from _functools import partial
-from _operator import attrgetter, itemgetter
+from _operator import attrgetter, itemgetter, methodcaller, not_
 from itertools import accumulate, chain, compress, filterfalse, repeat, starmap, takewhile
 
 RUN_CHECK = 5.0  # seconds between looks whether the run has ended
@@ -123,6 +123,7 @@ class _real(object):
 _ONCE = ((),)  # starmap(function, _ONCE) calls it once, with no arguments
 _FIRST = itemgetter(0)
 _PLACE = attrgetter("f_code", "f_lineno")
+_LIST_ALL = methodcaller("list_all")
 
 # A garbage collection starts in the thread that makes one object too many, or in Python 3.12
 # in the one that runs next, and there it calls the finalizers of what it finds. None may
@@ -290,20 +291,27 @@ def _every_signal():
     )
 
 
-def _crowded():
-    """Has the process more than one interpreter?
+def _frames():
+    """An iterator. It calls sys._current_frames() and gives the result, or gives nothing if
+    the process has more than one interpreter.
 
-    Before Python 3.15, sys._current_frames() makes frame objects for the threads of all of
-    them. An interpreter with an allocator of its own (Python 3.12) then frees what it did
-    not allocate, and the process aborts. A program makes interpreters with one of these
-    two modules, and some import it without making one.
+    Before Python 3.15, that function makes frame objects for the threads of all of them. An
+    interpreter with an allocator of its own (Python 3.12) then frees what it did not
+    allocate, and the process aborts. A program makes interpreters with one of these two
+    modules, and some import the first without making one.
+
+    To be run through in one go: a program can make its first interpreter as soon as it gets
+    the lock. In Python 3.12 not even counting them is safe, because one of them can end in
+    another thread meanwhile. So there the module alone is enough to give nothing.
     """
-    for name in ("_interpreters", "_xxsubinterpreters"):
-        module = sys.modules.get(name)
-        if module is not None:
-            # In one go: in Python 3.12 an interpreter ends with the last reference to its id.
-            return sum(map(len, starmap(module.list_all, _ONCE))) > 1
-    return False
+    once = _ONCE
+    if sys.version_info < (3, 15):
+        names = ("_interpreters", "_xxsubinterpreters")
+        more = filter(None, map(sys.modules.get, names))
+        if sys.version_info[:2] != (3, 12):
+            more = map((1).__lt__, map(len, map(_LIST_ALL, more)))
+        once = compress(_ONCE, map(not_, map(any, (more,))))
+    return starmap(_real.current_frames, once)
 
 
 def _lower():
@@ -370,13 +378,14 @@ def _meanwhile(*calls):
 
 def _stacks(idents, depth):
     """The stacks of these threads, two or more, each as a list of (code object, line number)
-    with the innermost first and no more than `depth` of them. KeyError if one has ended.
+    with the innermost first and no more than `depth` of them. KeyError if one has ended, and
+    no stacks at all where _frames() gives nothing.
 
     While this thread refers to the frame of a function that returns, the local variables of
     that function stay, and they would go in this thread when it lets the frame go. So C code
     takes the frames, goes through them and drops them, all while list() runs.
     """
-    taken = map(itemgetter(*idents), starmap(_real.current_frames, _ONCE))
+    taken = map(itemgetter(*idents), _frames())
     first = map(repeat, chain.from_iterable(taken), repeat(1))
     # For each of them: the frame, getattr(frame, "f_back") and so on, up to the None.
     steps = map(chain, first, map(repeat, repeat("f_back"), repeat(depth - 1)))
@@ -679,11 +688,14 @@ class _Sampler(object):
             self.noted = reason
 
     def look(self):
-        """The ids of the threads to show, the main thread first, and their stacks."""
+        """The ids of the threads to show, the main thread first, and their stacks. Or None
+        while it is not safe to look."""
         me = self.ident
         main = self.main
         while True:
-            idents = list(chain.from_iterable(starmap(_real.current_frames, _ONCE)))
+            idents = list(chain.from_iterable(_frames()))
+            if not idents:
+                return None
             order = [main] if main in idents and main != me else []
             order += [tid for tid in idents if tid != main and tid != me]
             del order[self.max_threads :]
@@ -691,7 +703,8 @@ class _Sampler(object):
                 return order, []
             try:
                 # Some more than are shown, for those of this module that are left out.
-                return order, _stacks([me] + order, self.max_depth + 20)[1:]
+                stacks = _stacks([me] + order, self.max_depth + 20)
+                return (order, stacks[1:]) if stacks else None
             except KeyError:
                 pass  # one of them has just ended
 
@@ -699,10 +712,11 @@ class _Sampler(object):
         """The lines for the stacks as they are now."""
         self.begin()
         now = _real.time()
-        if sys.version_info < (3, 15) and _crowded():
+        seen = self.look()
+        if seen is None:
             self.note("interpreters")
             return b""
-        order, stacks = self.look()
+        order, stacks = seen
         self.noted = None
         main = self.main
         codes = self.codes

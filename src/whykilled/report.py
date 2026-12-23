@@ -39,8 +39,8 @@ def _wrap(prefix: str, text: str) -> list[str]:
 NO_STACKS = {
     "no-gil": "this Python runs without the GIL, and the stacks of threads that are running "
     "cannot be read safely there",
-    "interpreters": "the process had more than one interpreter, and before Python 3.15 "
-    "stacks cannot be read safely then",
+    "interpreters": "the process had more than one interpreter, or on Python 3.12 the module "
+    "that makes them, and before Python 3.15 stacks cannot be read safely then",
     "closed": "the program closed every open file for the second time, the files for the "
     "stacks among them",
 }

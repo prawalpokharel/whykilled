@@ -2770,9 +2770,54 @@ def test_other_interpreters_do_not_crash_and_leave_the_record_alone(tmp_path):
     assert done.returncode == 0 and done.stdout == "done\n", done.stderr
     rec = next(iter(load_record(run_dir).py.values()))
     stacks = [funcs(s) for s in rec.samples if s.threads]  # none before the script's first line
-    assert any("alone_again" in names for names in stacks), stacks[-3:]  # it went on
     assert all("?" not in names for names in stacks), stacks[-3:]
-    assert rec.blind is None and rec.exit_t is not None
+    assert rec.exit_t is not None
+    if sys.version_info[:2] == (3, 12):
+        assert rec.blind[1] == "interpreters"  # for good, once the program has the module
+    else:
+        assert any("alone_again" in names for names in stacks), stacks[-3:]  # it went on
+        assert rec.blind is None
+
+
+INTERPRETERS_AT_ANY_MOMENT = """
+import _thread, sys, time
+import _whykilled_hook as hook
+
+main = _thread.get_ident()
+pauses = []
+
+def pause(*_):
+    if _thread.get_ident() != main:
+        pauses.append(1)
+        time.sleep(0.002)
+
+watch = sys.monitoring
+watch.use_tool_id(3, "pause")
+watch.register_callback(3, watch.events.INSTRUCTION, pause)
+sampler = type(hook._STATE["sampler"])
+for function in (sampler.sample, sampler.look, hook._stacks, hook._frames):
+    watch.set_local_events(3, function.__code__, watch.events.INSTRUCTION)
+
+if sys.version_info >= (3, 13):
+    import _interpreters as interpreters
+else:
+    import _xxsubinterpreters as interpreters
+
+deadline = time.monotonic() + 4
+while time.monotonic() < deadline:
+    interpreters.destroy(interpreters.create())
+    time.sleep(0.02)
+print("done", len(pauses) > 100)
+"""
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="sys.monitoring came with Python 3.12")
+def test_an_interpreter_is_made_just_as_the_sampler_looks(tmp_path):
+    # The sampler counted the interpreters and then took the stacks, and the program could
+    # make one in between. Here the sampler's thread pauses after each of its instructions,
+    # which aborted Python 3.12 to 3.14 within a second or two.
+    done, _ = run_script(tmp_path, INTERPRETERS_AT_ANY_MOMENT, WHYKILLED_STACK_INTERVAL="0.001")
+    assert done.returncode == 0 and done.stdout == "done True\n", done.stderr
 
 
 @pytest.mark.skipif(
@@ -2784,7 +2829,9 @@ def test_the_record_says_that_other_interpreters_stopped_the_stacks(tmp_path):
     rec = next(iter(load_record(run_dir).py.values()))
     since, reason = rec.blind
     assert reason == "interpreters"
-    assert rec.samples and all(s.t <= since for s in rec.samples)
+    assert all(s.t <= since for s in rec.samples)
+    # On Python 3.12 the import at the start of the program is reason enough.
+    assert rec.samples or sys.version_info[:2] == (3, 12)
 
 
 WITHOUT_GIL = """
