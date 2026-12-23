@@ -195,7 +195,10 @@ def test_sigterm_then_sigkill_of_everything_is_diagnosed_from_the_record(base, t
     assert 1.0 <= report["facts"]["grace"] <= 10.0
     assert "the record stops" in report["headline"]
     assert "save_checkpoint" in stack_functions(report)
-    assert any("counters after the end" in item for item in report["not_observable"])
+    # On Linux `why` reads the machine's count of OOM kills, which whykilled no longer could.
+    counted = [line for line in report["evidence"] if line.startswith("/proc/vmstat oom_kill")]
+    unread = [line for line in report["not_observable"] if "counters after the end" in line]
+    assert (len(counted), len(unread)) == ((1, 0) if LINUX else (0, 1)), report
 
 
 def test_cgroup_oom_kill_is_diagnosed_from_a_simulated_cgroup(base, tmp_path):

@@ -653,8 +653,10 @@ LATE_SIGNALS = """
 import atexit, os, signal, sys
 from whykilled import cli
 
+SIGNALS = signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGUSR1
+
 def late():
-    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGUSR1):
+    for sig in SIGNALS:
         os.kill(os.getpid(), sig)
     print("after the run")
 
@@ -662,9 +664,9 @@ if sys.argv[1] == "program":  # as the command `whykilled` calls it
     atexit.register(late)
     sys.argv[1:2] = []
     sys.exit(cli.main())
+before = list(map(signal.getsignal, SIGNALS))
 code = cli.main(sys.argv[2:])
-handlers = {signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGUSR1)}
-print(code, handlers == {signal.SIG_DFL}, signal.getsignal(signal.SIGINT).__name__)
+print(code, "as before" if list(map(signal.getsignal, SIGNALS)) == before else "changed")
 """
 
 
@@ -685,7 +687,7 @@ def test_a_signal_that_comes_after_the_run_leaves_the_exit_code_alone(base, tmp_
     assert done.returncode == 137 and done.stdout == "after the run\n", done.stderr
     # A program that calls main() goes on after the run, and gets its own handlers back.
     done = subprocess.run([*late, "inside", *run], **given)
-    assert done.stdout == "137 True default_int_handler\n", done.stderr
+    assert done.stdout == "137 as before\n", done.stderr
 
 
 def test_output_written_after_the_command_ended_still_arrives(base):

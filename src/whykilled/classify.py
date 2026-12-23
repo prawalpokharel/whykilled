@@ -1110,7 +1110,9 @@ def _no_oom(v: _View) -> tuple[list[str], str]:
         strength = "counters" if read_after else "partial"
     host_kills = v.host_kills
     if host_kills is not None:
-        if host_kills.rise == 0:
+        if host_kills.rise == 0 and v.later is not None:
+            pass  # the line about that comes next, and says more
+        elif host_kills.rise == 0:
             line = f"/proc/vmstat oom_kill stayed at {host_kills.last}: the kernel OOM killer "
             if isinstance(v.final.get("host"), dict):
                 line += "killed nothing on this host during the run"

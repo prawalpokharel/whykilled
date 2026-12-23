@@ -1385,6 +1385,7 @@ def test_the_machine_s_counter_rules_an_oom_kill_out_later(monkeypatch):
         d = later(here(monkeypatch, 0, of=of), seconds=3600.0)
         assert d.cause == "vanished", d
         assert "/proc/vmstat oom_kill is still 0 now, " in text_of(d)
+        assert text_of(d).count("/proc/vmstat") == 1
         assert "has killed nothing on this machine since, this job included" in text_of(d)
         assert "out-of-memory" not in d.summary
         assert not any("counters after the end" in item for item in d.unseen)
