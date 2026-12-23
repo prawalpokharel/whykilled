@@ -192,17 +192,25 @@ def locked_runs(base: Path) -> list[Path]:
     return sorted(locked, key=lambda p: p.name)
 
 
+class AmbiguousRun(LookupError):
+    """Several runs begin with the letters that were given. The arguments are their ids."""
+
+
 def find_run(base: Path, ref: str | None) -> Path | None:
     """Resolve a run reference: nothing (latest), a path, a run id or a unique prefix.
 
-    A path must lead to a record that whykilled wrote (see `is_record_dir`).
+    A path must lead to a record that whykilled wrote (see `is_record_dir`). Raises
+    AmbiguousRun for a prefix of several ids.
     """
     if ref:
         as_path = Path(ref).expanduser()
         if as_path.is_dir():
             return as_path if is_record_dir(as_path) else None
         matches = [p for p in list_runs(base) if p.name.startswith(ref)]
-        return matches[-1] if matches else None
+        whole = [p for p in matches if p.name == ref]
+        if len(matches) > 1 and not whole:
+            raise AmbiguousRun(*(p.name for p in matches))
+        return (whole or matches or [None])[0]
     runs = list_runs(base)
     return runs[-1] if runs else None
 
@@ -631,6 +639,7 @@ class PyRecord:
     exe: str | None = None
     py: str | None = None
     started: float | None = None
+    start: int | None = None  # the same as probes.process_start() gives, on Linux
     interval: float | None = None
     forked_from: int | None = None
     samples: list[StackSample] = field(default_factory=list)
@@ -809,7 +818,7 @@ def _numbers(value: object, strings: tuple[str, ...] = ("dir", "path", "source")
     for key, item in value.items():
         if not isinstance(key, str):
             continue
-        if key == "ev":
+        if key in ("ev", "local"):
             counters = _numbers(item, ())
             if counters is not None:
                 out[key] = counters
@@ -845,6 +854,7 @@ def _static(value: object) -> dict | None:
 _READINGS = {"cg": _numbers, "host": _numbers, "static": _static}
 _EVENT_FIELDS = {
     "pid": _int,
+    "start": _int,
     "pgid": _int,
     "signal": _int,
     "code": _int,
@@ -908,6 +918,9 @@ def _sample(row: dict) -> dict | None:
     took = _number(row.get("took"))
     if took is not None and took >= 0:
         out["took"] = took
+    for key in ("dying", "more"):
+        if isinstance(row.get(key), bool):
+            out[key] = row[key]
     shm = row.get("shm")
     if isinstance(shm, list) and len(shm) == 2 and _ints(shm):
         out["shm"] = shm
@@ -924,10 +937,10 @@ def _meta(raw: dict | None) -> dict:
     for key in ("id", "cwd", "host", "platform", "kernel", "machine", "python", "whykilled"):
         if isinstance(raw.get(key), str):
             out[key] = clean_text(raw[key])
-    for key in ("boot_id", "pid_ns", "mem_kind", "kernel_log", "gpu_tool", "job_group"):
+    for key in ("boot_id", "pid_ns", "mem_kind", "kernel_log", "gpu_tool", "job_group", "no_hook"):
         if isinstance(raw.get(key), str):
             out[key] = clean_text(raw[key])
-    for key in ("format", "supervisor_pid", "pid_ns_start"):
+    for key in ("format", "supervisor_pid", "supervisor_start", "pid_ns_start"):
         if _int(raw.get(key)) is not None:
             out[key] = raw[key]
     started = _time(raw.get("started"))
@@ -950,8 +963,9 @@ def _meta(raw: dict | None) -> dict:
     cgroup = raw.get("cgroup")
     if isinstance(cgroup, dict):
         cg = _numbers(cgroup) or {}
-        if isinstance(cgroup.get("own"), bool):
-            cg["own"] = cgroup["own"]
+        for key in ("own", "whole"):
+            if isinstance(cgroup.get(key), bool):
+                cg[key] = cgroup[key]
         out["cgroup"] = cg
     return out
 
@@ -1128,6 +1142,7 @@ def _read_py(run_dir: Path) -> dict[int, PyRecord]:
             exe=_text(newest.get("exe")),
             py=_text(newest.get("py")),
             started=min(starts) if starts else None,
+            start=_int(newest.get("start")),
             interval=interval if interval is not None and interval > 0 else None,
             forked_from=_int(newest.get("forked_from")),
             cut=cut,

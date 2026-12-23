@@ -37,7 +37,7 @@ from .process import end_process, retitle
 
 ANSWER = 2.0  # seconds to wait for an answer: the witness may have been swapped out
 GUARD = 0  # asks a witness to guard a process; any other number is a signal
-GUARDED = struct.Struct("=id")  # its pid, and when it started: a later one can get that pid
+GUARDED = struct.Struct("=iq")  # its pid, and when it started: a later one can get that pid
 
 
 def _stand_by(sock: socket.socket, signals: Iterable[int], apart: bool, title: str) -> None:
@@ -122,7 +122,7 @@ class Witness:
             self.close()
             return None
 
-    def guard(self, pid: int, started: float) -> None:
+    def guard(self, pid: int, started: int) -> None:
         """Have this process killed with SIGKILL if whykilled ends without close()."""
         with contextlib.suppress(OSError):
             self.sock.sendall(bytes([GUARD]) + GUARDED.pack(pid, started))

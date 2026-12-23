@@ -61,23 +61,77 @@ def _retitle_linux(words: Sequence[str], name: str) -> bool:
         return fh.read().rstrip(b"\0") == new.rstrip(b"\0")
 
 
+def _fit_mac(words: Sequence[str], count: int, room: int) -> bytes | None:
+    """The words as `count` arguments in `room` bytes, or None when they do not fit.
+
+    macOS keeps the number of arguments that a process was started with. `pgrep -f` and
+    `pkill -f` read until they have found that many that are not empty, and that would take
+    them on into the environment. So the arguments that are left over become a space each.
+    """
+    for given in (words, words[:-1]):  # the last one is left out when it does not fit
+        parts = [os.fsencode(word) or b" " for word in given]
+        if not parts:
+            break
+        if len(parts) > count:
+            parts[count - 1 :] = [b" ".join(parts[count - 1 :])]
+        parts += [b" "] * (count - len(parts))
+        block = b"".join(part + b"\0" for part in parts)
+        if len(block) <= room:
+            return block.ljust(room, b"\0")
+    return None
+
+
 def _retitle_mac(words: Sequence[str]) -> bool:
     import ctypes
 
     libc = ctypes.CDLL(None)
     libc._NSGetArgc.restype = ctypes.POINTER(ctypes.c_int)
     libc._NSGetArgv.restype = ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))
+    count = libc._NSGetArgc().contents.value
     block, start, end = b"", 0, 0
-    for word in libc._NSGetArgv().contents[: libc._NSGetArgc().contents.value]:
+    for word in libc._NSGetArgv().contents[:count]:
         if start and word != end:
             return False  # the arguments are not one block of memory
         start = start or word
         block += ctypes.string_at(word) + b"\0"
         end = start + len(block)
-    if not block:
+    new = _fit_mac(words, count, len(block)) if block else None
+    if new is None:
         return False
-    ctypes.memmove(start, _fit(words, len(block)), len(block))
+    ctypes.memmove(start, new, len(block))
     return True
+
+
+def _started_with_mac() -> bytes:
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    name = (ctypes.c_int * 3)(1, 49, os.getpid())  # CTL_KERN, KERN_PROCARGS2
+    size = ctypes.c_size_t(os.sysconf("SC_ARG_MAX"))
+    room = ctypes.create_string_buffer(size.value)
+    if libc.sysctl(name, 3, room, ctypes.byref(size), None, ctypes.c_size_t(0)):
+        raise OSError(ctypes.get_errno(), "sysctl")
+    # The number of arguments, the program's path, NULs, the arguments, the environment.
+    count = int.from_bytes(room.raw[:4], sys.byteorder)
+    rest = room.raw[4 : size.value].partition(b"\0")[2].lstrip(b"\0")
+    return rest.split(b"\0", count)[-1].partition(b"\0\0")[0]
+
+
+def started_with(name: str) -> str | None:
+    """The value of an environment variable when this process was started, or None when it
+    was not set then. Raise OSError when this system does not tell."""
+    if sys.platform.startswith("linux"):
+        with open("/proc/self/environ", "rb") as fh:
+            block = fh.read()
+    elif sys.platform == "darwin":
+        block = _started_with_mac()
+    else:
+        raise OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP))
+    prefix = os.fsencode(name) + b"="
+    for item in block.split(b"\0"):
+        if item.startswith(prefix):
+            return os.fsdecode(item[len(prefix) :])
+    return None
 
 
 def retitle(words: Sequence[str], name: str = "whykilled") -> bool:

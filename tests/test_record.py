@@ -20,6 +20,7 @@ from whykilled.record import (
     BESIDE,
     HERE,
     RUNS,
+    AmbiguousRun,
     EventLog,
     OutputRing,
     RunWriter,
@@ -71,8 +72,10 @@ def test_without_a_home_directory_records_go_to_the_temporary_folder(monkeypatch
     assert base_dir() == fallback_dir()
 
 
-def mark(run, **meta):
+def mark(run, make=False, **meta):
     """Give a run directory the meta.json that makes it one of whykilled's own."""
+    if make:
+        run.mkdir()
     meta = {"format": 1, "whykilled": "0", "id": run.name, **meta}
     (run / "meta.json").write_text(json.dumps(meta))
     return run
@@ -86,7 +89,12 @@ def test_new_run_dirs_are_unique_private_and_sorted_by_time(tmp_path):
     assert oct(first.stat().st_mode & 0o777) == "0o700"
     assert list_runs(tmp_path) == [first, again, later]
     assert find_run(tmp_path, None) == later
-    assert find_run(tmp_path, "20231114-221320") == again  # newest match of a prefix
+    assert find_run(tmp_path, "20231114-2215") == later  # a prefix of one id
+    with pytest.raises(AmbiguousRun) as fits:
+        find_run(tmp_path, "20231114-221320")
+    assert fits.value.args == (first.name, again.name)
+    longer = mark(tmp_path / RUNS / f"{first.name}7", make=True)  # its pid has a digit more
+    assert find_run(tmp_path, first.name) == first and find_run(tmp_path, longer.name) == longer
     assert find_run(tmp_path, str(first)) == first  # a path works too
     assert find_run(tmp_path, "nope") is None
     assert find_run(tmp_path / "empty", None) is None

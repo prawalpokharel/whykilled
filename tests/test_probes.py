@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 
 import pytest
@@ -24,6 +25,7 @@ from whykilled.probes import (
     parse_proc_cgroup,
     read_cgroup,
     read_cgroup_static,
+    read_dying,
     read_host_linux,
     read_tree_linux,
 )
@@ -43,6 +45,10 @@ V1_MOUNTS = (
     "43 34 0:38 /docker/abc /sys/fs/cgroup/memory ro,nosuid,nodev,noexec,relatime master:18 - "
     "cgroup cgroup rw,memory\n"
 )
+
+
+def v2_files_below(name):
+    return {f"{name}/{key}": value for key, value in v2_files().items()}
 
 
 # ----------------------------------------------------------------------------- parsing
@@ -117,6 +123,11 @@ def test_locate_v2_in_a_container(tmp_path):
     assert found is not None and found.version == 2
     assert found.dir == str(tmp_path / "sys/fs/cgroup")
     assert found.own is True and found.ancestors == []
+    # A limit above it would not show: the top of the mount has a type, unlike the root.
+    assert found.whole is False
+    write_tree(tmp_path / "sys/fs/cgroup", {"cgroup.controllers": "memory\n"})
+    write_tree(tmp_path / "sys/fs/cgroup", {"cgroup.type": "domain\n"})
+    assert locate_cgroup("self", str(tmp_path)).whole is False
 
 
 def test_locate_v2_on_a_host_walks_up_and_lists_parents(tmp_path):
@@ -136,6 +147,7 @@ def test_locate_v2_on_a_host_walks_up_and_lists_parents(tmp_path):
         str(root / "user.slice/user-1000.slice"),
         str(root / "user.slice"),
     ]
+    assert found.whole is True
     static = read_cgroup_static(found)
     assert [p["max"] for p in static["parents"]] == [1 * GIB, None]
 
@@ -237,6 +249,7 @@ def test_locate_v2_host_at_the_standard_mount_never_reads_mountinfo(tmp_path, re
     found = locate_cgroup("self", str(tmp_path))
     assert found.dir == str(root / leaf) and found.own is True
     assert found.ancestors == [str(root / "user.slice")]
+    assert found.whole is True and found.describe()["whole"] is True
     assert not any(path.endswith("mountinfo") for path in reads)
 
 
@@ -377,6 +390,75 @@ def test_read_cgroup_static_v2(tmp_path):
     assert static == {"high": None, "swap_max": 0, "oom_group": 0}
 
 
+def test_read_cgroup_static_v2_parents_with_and_without_the_cgroups_below_them(tmp_path):
+    pod, job = tmp_path / "pod", tmp_path / "pod" / "job"
+    write_tree(pod, {**v2_files(limit=512 * MIB, oom=3, oom_kill=3), "memory.oom.group": "1\n"})
+    write_tree(pod, {"memory.events.local": "low 0\nhigh 0\nmax 9\noom 1\noom_kill 0\n"})
+    write_tree(job, v2_files())
+    (row,) = read_cgroup_static(Cgroup(2, "/pod/job", str(job), ancestors=[str(pod)]))["parents"]
+    assert row["ev"]["oom"] == 3 and row["ev"]["oom_kill"] == 3
+    assert row["local"] == {"low": 0, "high": 0, "max": 9, "oom": 1, "oom_kill": 0}
+    assert row["max"] == 512 * MIB and row["oom_group"] == 1
+    os.unlink(pod / "memory.events.local")  # Linux before 5.2
+    (row,) = read_cgroup_static(Cgroup(2, "/pod/job", str(job), ancestors=[str(pod)]))["parents"]
+    assert "local" not in row and row["ev"]["oom"] == 3
+
+
+# /proc/PID/status as Linux 6.5 showed it: alive, just sent SIGKILL, and killed but not
+# waited for yet. The signals are masks: SIGKILL is number 9, so bit 8.
+STATUS = (
+    "Name:\tpython\nState:\t{}\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t0000000000000100\n"
+)
+
+
+@pytest.mark.parametrize(
+    "state, thread, shared, dying",
+    [
+        ("S (sleeping)", 0, 0, False),
+        ("R (running)", 0x100, 0x100, True),
+        ("D (disk sleep)", 0, 0x100, True),
+        ("Z (zombie)", 0, 0x100, True),
+        ("Z (zombie)", 0, 0, False),  # it ended by itself, or by another signal
+        ("S (sleeping)", 0, 0x4000, False),  # SIGTERM, not taken yet
+    ],
+)
+def test_read_dying(tmp_path, state, thread, shared, dying):
+    write_tree(tmp_path, {"proc/41/status": STATUS.format(state, thread, shared)})
+    assert read_dying(41, str(tmp_path)) is dying
+
+
+def test_read_dying_of_a_process_that_cannot_be_read(tmp_path):
+    assert read_dying(41, str(tmp_path)) is None
+    write_tree(tmp_path, {"proc/41/status": "Name:\tpython\n"})
+    assert read_dying(41, str(tmp_path)) is None
+
+
+def oom_counters(cg=0, host=0):
+    return {
+        "cg/memory.events": f"low 0\nhigh 0\nmax 0\noom {cg}\noom_kill {cg}\n",
+        "proc/vmstat": f"nr_free_pages 5\noom_kill {host}\n",
+    }
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the Linux side of the probe")
+@pytest.mark.parametrize("where", ["cg", "host"])
+def test_a_sample_that_shows_an_oom_kill_says_whether_it_hit_the_command(tmp_path, where):
+    alive, killed = STATUS.format("S (sleeping)", 0, 0), STATUS.format("R (running)", 0, 0x100)
+    write_tree(tmp_path, {**v2_files_below("cg"), **oom_counters(), "proc/41/status": alive})
+    probe = Probe(cgroup_dir=str(tmp_path / "cg"), root=str(tmp_path))
+    try:
+        probe.environment()  # the baseline
+        assert "dying" not in probe.sample(41)  # no counter rose, so nothing is asked
+        write_tree(tmp_path, oom_counters(**{where: 1}))
+        assert probe.sample(41)["dying"] is False
+        write_tree(tmp_path, {"proc/41/status": killed})
+        assert "dying" not in probe.sample(41)  # it did not rise again
+        write_tree(tmp_path, oom_counters(**{where: 2}))
+        assert probe.sample(41)["dying"] is True
+    finally:
+        probe.close()
+
+
 # ------------------------------------------------------------------------------- /proc
 
 
@@ -444,6 +526,18 @@ def test_read_tree_linux_single_process_and_missing_process(tmp_path):
     assert read_tree_linux(11, str(tmp_path)) == {}
 
 
+def test_a_tree_with_more_processes_than_are_counted_says_so(tmp_path):
+    page = os.sysconf("SC_PAGE_SIZE")
+    files = {"proc/10/statm": "5 7 1 1 0 1 0\n"}
+    files["proc/10/task/10/children"] = " ".join(str(100 + i) for i in range(5))
+    files.update({f"proc/{100 + i}/statm": "5 2 1 1 0 1 0\n" for i in range(5)})
+    write_tree(tmp_path, files)
+    whole = read_tree_linux(10, str(tmp_path), limit=6)
+    assert (whole["n"], whole["mem"]) == (6, 17 * page) and "more" not in whole
+    some = read_tree_linux(10, str(tmp_path), limit=4)
+    assert (some["n"], some["child"], some["more"]) == (4, 7 * page, True)
+
+
 # ---------------------------------------------------------------------------- kernel log
 
 
@@ -506,6 +600,14 @@ def test_mac_probe_reads_this_process_and_the_host():
     assert host["pressure"] in (1, 2, 4)
     tree = mac.tree(os.getpid())
     assert tree["n"] >= 1 and tree["mem"] >= tree["child"] > 0
+    with subprocess.Popen(["sleep", "60"]) as one, subprocess.Popen(["sleep", "60"]) as two:
+        try:
+            whole, some = mac.tree(os.getpid()), mac.tree(os.getpid(), limit=2)
+        finally:
+            one.kill()
+            two.kill()
+    assert whole["n"] >= 3 and "more" not in whole
+    assert (some["n"], some["more"]) == (2, True)
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs a real /proc")
@@ -524,7 +626,7 @@ def test_the_real_cgroup_is_found_the_same_way_with_and_without_mountinfo(monkey
     assert (quick is None) == (slow is None)
     if quick is not None:
         assert (quick.version, quick.dir) == (slow.version, slow.dir)
-        assert quick.ancestors == slow.ancestors
+        assert quick.ancestors == slow.ancestors and quick.whole == slow.whole
 
 
 # ---------------------------------------------------------------------------------- GPU

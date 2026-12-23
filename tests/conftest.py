@@ -87,6 +87,7 @@ class RecordBuilder:
         self.faults: dict = {}
         self.cut = False
         self.child_pid = 100
+        self.child_start = None  # what process_start() gave for the command
 
     def _event(self, t, kind, **fields):
         self.events.append({"t": self.START + t, "k": kind, **fields})
@@ -99,7 +100,7 @@ class RecordBuilder:
         if host is not None:
             fields["host"] = host
         self._event(0.0, "baseline", **fields)
-        return self._event(0.01, "spawn", pid=self.child_pid)
+        return self._event(0.01, "spawn", pid=self.child_pid, start=self.child_start)
 
     def sample(self, t, mem=None, cg=None, host=None, **more):
         row = {"t": self.START + t}
@@ -269,8 +270,9 @@ def run_cli(*args, base: Path, timeout: float = 60, **kwargs) -> subprocess.Comp
     )
 
 
-def start_cli(*args, base: Path, **kwargs) -> subprocess.Popen:
-    env = dict(os.environ, WHYKILLED_DIR=str(base))
+def start_cli(*args, base: Path, only: bool = False, **kwargs) -> subprocess.Popen:
+    """Start whykilled. `env` adds to the environment. With `only` it gets nothing else."""
+    env = {**({} if only else os.environ), "WHYKILLED_DIR": str(base)}
     env.pop("PYTHONPATH", None)
     env.update(kwargs.pop("env", {}))
     return subprocess.Popen(

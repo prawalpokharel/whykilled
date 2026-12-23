@@ -559,6 +559,46 @@ def test_output_through_a_pseudo_terminal_survives_a_slow_supervisor(base):
 # ----------------------------------------------------------------------- the environment
 
 
+LOCALES = [
+    {},
+    {"LANG": "C"},
+    {"LC_CTYPE": "C"},
+    {"LC_CTYPE": "POSIX", "LANG": "en_US.UTF-8"},
+    {"LC_CTYPE": "C.UTF-8"},
+    {"LC_ALL": "C"},
+    {"LANG": "en_US.UTF-8", "LC_CTYPE": "de_DE.UTF-8"},
+]
+
+
+@pytest.mark.parametrize("locale", LOCALES, ids=lambda v: " ".join(map("=".join, v.items())))
+def test_the_job_gets_the_environment_that_whykilled_was_started_with(base, locale):
+    # Python sets LC_CTYPE in its own environment when the locale is C. A job that got it
+    # read its input as another encoding than it does without whykilled.
+    given = {k: v for k, v in os.environ.items() if k != "LANG" and not k.startswith("LC_")}
+    given = {**given, **locale, "WHYKILLED_DIR": str(base), "ODD": "a=b \udcff\nc", "EMPTY": ""}
+    given.pop("PYTHONPATH", None)
+    dump = "import os, sys; sys.stdout.buffer.write(open('/proc/self/environ', 'rb').read())"
+    job = ["env"] if sys.platform == "darwin" else [PY, "-I", "-S", "-c", dump]
+    for more in (), ("--stack-interval", "0", "--no-faulthandler", "--keep-buffering"):
+        done = subprocess.run(cli("run", *more, "--", *job), env=given, stdout=subprocess.PIPE)
+        assert done.returncode == 0
+        got = done.stdout.split(b"\n" if sys.platform == "darwin" else b"\0")
+        want = [os.fsencode(f"{k}={v}") for k, v in given.items()]
+        if sys.platform == "darwin":
+            want = b"\n".join(want).split(b"\n")
+        added = {item.split(b"=")[0].decode() for item in got if item and item not in want}
+        assert added == (set() if more else {"PYTHONPATH", *HOOK_VARIABLES})
+        assert not [item for item in want if item not in got]
+
+
+HOOK_VARIABLES = (
+    "WHYKILLED_RUN_DIR",
+    "WHYKILLED_STACK_INTERVAL",
+    "WHYKILLED_FAULTHANDLER",
+    "WHYKILLED_LINEBUF",
+)
+
+
 def test_the_job_environment_carries_the_hook_and_keeps_pythonpath(base, tmp_path):
     code = (
         "import hashlib, os; path = os.environ['PYTHONPATH']; print(path); "
@@ -760,6 +800,7 @@ def test_a_memory_error_under_an_address_space_limit(base):
     evidence = "\n".join(report["evidence"])
     assert "a Python MemoryError: an allocation failed inside the process" in evidence
     assert "the command could use at most 1.9 GiB of address space (`ulimit -v`)" in evidence
+    assert "whykilled's sampler thread takes about 74 MiB of that" in evidence
 
 
 # ------------------------------------------------------------------------ why and list
@@ -772,7 +813,9 @@ def test_why_while_the_job_is_running(base, tmp_path):
         wait_for(lambda: sampled(base, child, "crunch"))
         report = why_json(base)
         assert report["cause"] == "running" and "is still running" in report["headline"]
-        assert stack_functions(report)[-1] == "crunch"
+        assert stack_functions(report)[-1] == "crunch" and report["facts"]["ended"] is None
+        text = run_cli("why", base=base).stdout
+        assert " s ago" in text and "the end" not in text
     finally:
         proc.kill()
         os.kill(child, signal.SIGKILL)
@@ -821,6 +864,10 @@ def test_list_keep_and_prefix_lookup(base):
     assert why_json(base)["facts"]["exit_code"] == 5
     by_path = run_cli("why", str(runs[0]), "--json", base=base)
     assert json.loads(by_path.stdout)["facts"]["exit_code"] == 3
+    several = run_cli("why", "2", base=base)
+    assert several.returncode == 1 and several.stdout == ""
+    ids = ", ".join(run.name for run in runs)
+    assert several.stderr == f"whykilled: 2 runs match '2', so give more of the id: {ids}\n"
 
 
 def test_json_report_shape(base):

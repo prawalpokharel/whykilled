@@ -47,7 +47,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import __version__
-from .probes import Probe, exit_readings, nvidia_smi_command, parse_nvidia_line, pid_space
+from .probes import (
+    Probe,
+    exit_readings,
+    nvidia_smi_command,
+    parse_nvidia_line,
+    pid_space,
+    process_start,
+)
 from .process import (
     default_signals,
     end_process,
@@ -56,6 +63,7 @@ from .process import (
     retitle,
     signal_name,
     spawn,
+    started_with,
 )
 from .record import (
     FORMAT_VERSION,
@@ -163,7 +171,8 @@ def _set_winsize(fd: int, size: bytes | None) -> None:
 
 
 def install_hook(run_dir: Path) -> str | None:
-    """Copy the hook into the run directory. Return the directory for PYTHONPATH.
+    """Copy the hook into the run directory. Return the directory for PYTHONPATH, or None if
+    there is none that it could hold.
 
     The copy keeps the time stamp of the source, so the bytecode compiled when whykilled
     was installed stays valid for it, and is copied along: the job does not compile the
@@ -171,7 +180,7 @@ def install_hook(run_dir: Path) -> str | None:
     to the copy belongs to the record and goes when the run is pruned.
     """
     source = os.path.join(HOOK_DIR, "sitecustomize.py")
-    if not os.path.isfile(source):
+    if not os.path.isfile(source) or os.pathsep in str(run_dir):
         return None
     target = run_dir / HOOK_NAME
     target.mkdir(mode=0o700)
@@ -191,11 +200,22 @@ def _is_hook_entry(entry: str) -> bool:
     return entry == HOOK_DIR or os.path.basename(os.path.normpath(entry)) == HOOK_NAME
 
 
+# What Python makes of LC_CTYPE in its own environment when the locale is C (PEP 538).
+COERCED = ("C.UTF-8", "C.utf8", "UTF-8")
+
+
 def child_env(
     opts: Options, run_dir: Path, line_buffer: bool, hook_dir: str | None
 ) -> dict[str, str]:
-    """The command's environment: ours, plus what makes Python processes load the hook."""
+    """The command's environment: the one that whykilled was started with, plus what makes
+    Python processes load the hook."""
     env = dict(os.environ)
+    if env.get("LC_CTYPE") in COERCED:
+        with contextlib.suppress(OSError):
+            first = started_with("LC_CTYPE")
+            del env["LC_CTYPE"]
+            if first is not None:
+                env["LC_CTYPE"] = first
     if opts.stack_interval <= 0 and not opts.faulthandler and not line_buffer:
         return env
     if hook_dir is None:
@@ -691,6 +711,8 @@ class Supervisor:
             self._gpu_failed(f"nvidia-smi gave no readings: {self.gpu.error}")
         elif ran_for > 10.0:
             self._gpu_failed("nvidia-smi gave no readings")
+        else:  # it can take seconds to start
+            self._gpu_failed("the command ended before nvidia-smi gave a reading")
 
     def _stop_gpu(self) -> None:
         self.gpu.stopping = True
@@ -1124,6 +1146,7 @@ class Supervisor:
                 "id": run_dir.name,
                 "argv": list(self.opts.argv),
                 "supervisor_pid": os.getpid(),
+                "supervisor_start": process_start(os.getpid()),
                 **pid_space(),
             }
             writer.write_meta(self.identity, strict=True)
@@ -1201,6 +1224,12 @@ class Supervisor:
         if not self._files_left() or not self._open_record():
             return self._exec_without_record()
         assert self.run_dir is not None and self.writer is not None
+        colon = os.pathsep in str(self.run_dir)
+        if colon and (opts.stack_interval > 0 or opts.faulthandler):
+            _warn(
+                f"no Python stacks for this run: the path of its record, {self.run_dir}, has a "
+                "colon in it, and PYTHONPATH cannot hold such a path. --dir chooses another one."
+            )
         started = self.started = time.time()
         self._open_terminal()
         self._start_witnesses()  # early: a fork copies less, and holds no pipe open
@@ -1232,6 +1261,7 @@ class Supervisor:
             "capture": modes,
             "line_buffer": line_buffer,
             "faulthandler": bool(opts.faulthandler and "WHYKILLED_RUN_DIR" in env),
+            "no_hook": "colon" if colon else None,
             "mem_kind": self.probe.mem_kind,
             "cgroup": self.probe.cgroup.describe() if self.probe.cgroup else None,
             "kernel_log": None if log is None else ("readable" if log.readable else log.error),
@@ -1274,7 +1304,7 @@ class Supervisor:
                         os.close(fd)
                     except OSError:
                         pass
-            self.writer.event("spawn", pid=self.child_pid)
+            self.writer.event("spawn", pid=self.child_pid, start=process_start(self.child_pid))
             if opts.title:
                 # `pkill -f train.py` then finds the command and not whykilled too, which
                 # would pass the signal on, and the command would get it twice.

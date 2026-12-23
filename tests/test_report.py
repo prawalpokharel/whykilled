@@ -8,6 +8,7 @@ import pytest
 
 from conftest import GIB, MIB, RecordBuilder, cg, host
 from whykilled.classify import classify
+from whykilled.probes import pid_space, process_start
 from whykilled.record import Frame, PyRecord, StackSample
 from whykilled.report import one_line, pick_python, render, to_json
 
@@ -88,6 +89,17 @@ def test_source_lines_are_shown_only_for_files_unchanged_since_the_run_began(tmp
     assert "      time.sleep(60)" in text_of(b)
     os.utime(source, (START + 5, START + 5))  # edited while the job ran
     assert "time.sleep(60)" not in text_of(b)
+
+
+def test_a_source_line_brings_no_escape_codes_to_the_terminal(tmp_path):
+    source = tmp_path / "job.py"
+    source.write_text("work()  # \x1b[31mRED\x1b[0m \x1b]0;title\x07 \x9b2J done\n")
+    os.utime(source, (START - 100, START - 100))
+    b = killed()
+    b.py[100] = python(100, [StackSample(START + 10.1, {1: [Frame(str(source), 1, "<module>")]})])
+    text = text_of(b)
+    assert "      work()  # RED" in text and "done\n" in text
+    assert not any(ord(c) < 32 or 127 <= ord(c) < 160 for c in text.replace("\n", ""))
 
 
 def test_other_threads_and_processes_are_counted_and_printed_with_all():
@@ -244,6 +256,49 @@ def test_a_late_sample_is_explained():
     assert "note: this sample was taken 3.50 s late" in text
     assert "where the program was when the lock came free" in text
     assert to_json(b.build(), classify(b.build()))["stack"]["late_by"] == 3.5
+
+
+def going_on() -> RecordBuilder:
+    """A run of ten seconds that has not ended: its whykilled is this process."""
+    me = os.getpid()
+    b = RecordBuilder(supervisor_pid=me, supervisor_start=process_start(me), **pid_space())
+    b.baseline(cg=cg(20 * MIB), host=ROOMY)
+    return b.sample(9.9, mem=70 * MIB, cg=cg(80 * MIB), host=ROOMY)
+
+
+def test_a_run_that_goes_on_has_no_end_to_count_from():
+    b = going_on().out(7.0, "step 80")
+    frames = stack("solve", "<module>")
+    b.py[100] = python(100, [StackSample(START + 9.5, {1: frames})])
+    b.py[200] = python(200, [])
+    rec = b.build()
+    d = classify(rec, now=START + 10.0)
+    assert d.cause == "running"
+    text = render(rec, d, all_stacks=True)
+    assert "pid 100, thread MainThread, sampled 0.50 s ago" in text
+    assert "Last output (last line 3.00 s ago)" in text
+    assert "the end" not in text and "note:" not in text and "it ended" not in text
+    facts = to_json(rec, d)["facts"]
+    assert facts["ended"] is None and facts["duration"] == 9.9
+    assert (facts["read_at"], facts["last_entry"]) == (START + 10.0, START + 9.9)
+    assert to_json(rec, d)["stack"]["age"] == 0.5
+    # A stack that is old by now has a reason, as it has when the job ends then.
+    b.py[100] = python(100, [StackSample(START + 4.0, {1: frames})])
+    rec = b.build()
+    text = flat(render(rec, classify(rec, now=START + 10.0)))
+    assert "sampled 6.00 s ago" in text
+    assert "no sample was taken in the last 5.90 s. The sampler needs the interpreter lock" in text
+
+
+def test_a_run_that_never_started_its_command_has_no_stack_and_no_output_to_miss():
+    b = RecordBuilder(stack_interval=0)
+    for key in ("started", "stack_interval", "capture"):  # written a moment later
+        del b.meta[key]
+    text = text_of(b)
+    assert "whykilled was stopped before the command was started" in text
+    assert "the record has no exit entry" in text and "?" not in text
+    assert text.count("  none: the record does not show that the command was started") == 2
+    assert "stack sampling was off" not in text and "the command wrote nothing" not in text
 
 
 def test_a_process_that_ended_before_its_first_sample():

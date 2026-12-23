@@ -16,6 +16,7 @@ from . import __version__
 from .classify import Diagnosis, classify
 from .record import (
     RUNS,
+    AmbiguousRun,
     Record,
     base_dir,
     find_run,
@@ -30,6 +31,7 @@ from .text import fmt_command, fmt_day, fmt_secs, visible
 MIN_INTERVAL, MAX_INTERVAL = 0.05, 3600.0  # memory samples: never a busy loop, never none
 MIN_STACK_INTERVAL = 0.001
 PATIENCE = 10.0  # seconds that `why` waits at most to see whether a run goes on
+SHOWN_IDS = 5  # run ids that `why` lists when a prefix fits more than one
 
 EPILOG = """\
 examples:
@@ -245,7 +247,17 @@ def _why(args: argparse.Namespace) -> int:
         print("whykilled why: --lines cannot be negative", file=sys.stderr)
         return 2
     base = base_dir(args.dir)
-    path = find_run(base, args.run)
+    try:
+        path = find_run(base, args.run)
+    except AmbiguousRun as exc:
+        ids = [str(name) for name in exc.args]
+        some = f"the last {SHOWN_IDS} are " if len(ids) > SHOWN_IDS else ""
+        print(
+            f"whykilled: {len(ids)} runs match {args.run!r}, so give more of the id: "
+            f"{some}{', '.join(ids[-SHOWN_IDS:])}",
+            file=sys.stderr,
+        )
+        return 1
     locked = locked_runs(base)
     if path is None:
         named = Path(args.run).expanduser() if args.run else None

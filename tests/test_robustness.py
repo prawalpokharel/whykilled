@@ -417,6 +417,44 @@ def test_a_relative_record_folder_and_a_job_that_changes_directory(base, tmp_pat
     assert list(elsewhere.iterdir()) == []
 
 
+def test_a_record_folder_with_a_colon_in_its_path_gives_no_stacks_and_says_so(tmp_path):
+    base = tmp_path / "exp:3"
+    source = (
+        "import os, signal, time\n"
+        "print(os.environ.get('PYTHONPATH'), os.environ.get('WHYKILLED_RUN_DIR'), flush=True)\n"
+        "time.sleep(0.3)\n"
+        "os.kill(os.getpid(), signal.SIGKILL)\n"
+    )
+    done = run_cli("run", "--", sys.executable, "-c", source, base=base)
+    assert done.returncode == 137 and done.stdout == "None None\n"  # nothing for half a path
+    warning, _, report = done.stderr.partition("\n")
+    assert warning.startswith("whykilled: no Python stacks for this run: the path of its record")
+    assert "has a colon in it" in warning and "--dir chooses another one" in warning
+    assert "the path of the record had a colon in it" in " ".join(report.split())
+    why = run_cli("why", base=base)
+    assert why.returncode == 0 and "had a colon in it" in " ".join(why.stdout.split())
+    off = ("--stack-interval", "0", "--no-faulthandler")
+    done = run_cli("run", *off, "--", "true", base=base)
+    assert (done.returncode, done.stderr) == (0, "")  # there is nothing to miss
+
+
+def test_a_pythonpath_that_is_meant_for_another_python(base, tmp_path):
+    # With -E whykilled does without it, and the job gets it all the same.
+    old = tmp_path / "python2" / "json.py"
+    old.parent.mkdir()
+    old.write_text("print 'for Python 2'\n")
+    env = {**os.environ, "WHYKILLED_DIR": str(base), "PYTHONPATH": str(old.parent)}
+    show = "import os; print(os.environ['PYTHONPATH'].split(os.pathsep)[-1])"
+    done = subprocess.run(
+        [PY, "-E", "-m", "whykilled", "run", "--", PY, "-c", show],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert (done.returncode, done.stdout, done.stderr) == (0, f"{old.parent}\n", "")
+
+
 def test_a_script_without_an_interpreter_line_runs_as_it_does_from_a_shell(base, tmp_path):
     job = tmp_path / "job"
     job.write_text('echo "got $1"\nexit 4\n')
@@ -588,14 +626,17 @@ def test_an_nvidia_smi_that_fails_is_named_in_the_report(base, tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     fake = bin_dir / "nvidia-smi"
+    ran = tmp_path / "ran"
     fake.write_text(
         "#!/bin/sh\n"
         'echo "NVIDIA-SMI has failed because it couldn\'t communicate with the driver." >&2\n'
+        f"touch {ran}\n"
         "exit 9\n"
     )
     fake.chmod(0o755)
     path = os.pathsep.join([str(bin_dir), os.environ.get("PATH", "")])
-    done = run_cli("run", "--", "sh", "-c", "sleep 1; kill -9 $$", base=base, env={"PATH": path})
+    job = f"until [ -e {ran} ]; do sleep 0.1; done; sleep 1; kill -9 $$"
+    done = run_cli("run", "--", "sh", "-c", job, base=base, env={"PATH": path})
     assert done.returncode == 137
     report = why_json(base)
     gpu = [item for item in report["not_observable"] if item.startswith("GPU memory")]
@@ -615,8 +656,11 @@ def test_an_nvidia_smi_that_does_not_end_does_not_hold_up_the_end(base, tmp_path
     fake.write_text('#!/bin/sh\ntrap "" TERM\nwhile :; do sleep 1; done\n')
     fake.chmod(0o755)
     path = os.pathsep.join([str(bin_dir), os.environ.get("PATH", "")])
-    done = run_cli("run", "--", "sh", "-c", "echo hi; exit 3", base=base, env={"PATH": path})
-    assert (done.returncode, done.stdout) == (3, "hi\n")
+    job = "echo hi; kill -9 $$"
+    done = run_cli("run", "--", "sh", "-c", job, base=base, env={"PATH": path})
+    assert (done.returncode, done.stdout) == (137, "hi\n")
+    unseen = why_json(base)["not_observable"]
+    assert "GPU memory: the command ended before nvidia-smi gave a reading" in unseen
 
 
 # ------------------------------------------------------- jobs that start many processes
@@ -672,7 +716,7 @@ def test_the_report_at_the_end_shows_the_last_lines_of_output(base):
 
 SHOWS_THE_HOOK = """
 import os, sys
-folder = os.path.dirname(sys.modules["_whykilled_hook"].__file__)
+folder = sys.modules["_whykilled_hook"]._STATE["home"]
 print("hook", folder)
 print("bytecode", *os.listdir(os.path.join(folder, "__pycache__")))
 """

@@ -12,6 +12,7 @@ import os
 import re
 import resource
 import shutil
+import signal
 import socket
 import sys
 from dataclasses import dataclass, field
@@ -85,6 +86,7 @@ class Cgroup:
     own: bool = True  # False when `dir` is an ancestor shared with other cgroups
     # cgroup v2 parents that have memory files, nearest first
     ancestors: list[str] = field(default_factory=list)
+    whole: bool = False  # cgroup v2: every parent is visible, up to the root of the tree
     source: str = "auto"
 
     def describe(self) -> dict:
@@ -93,6 +95,7 @@ class Cgroup:
             "path": self.path,
             "dir": self.dir,
             "own": self.own,
+            "whole": self.whole,
             "source": self.source,
         }
 
@@ -168,9 +171,12 @@ def _v2_cgroup(path: str, top: str, leaf: str) -> Cgroup | None:
             break
         chain.append(parent)
     with_memory = [d for d in chain if os.path.exists(os.path.join(d, "memory.events"))]
-    if with_memory:
-        return Cgroup(2, path, with_memory[0], with_memory[0] == leaf, with_memory[1:])
-    return None
+    if not with_memory:
+        return None
+    # Every cgroup but the root has a type. In a container the top is not the root as a rule.
+    top_files = [os.path.exists(os.path.join(top, f"cgroup.{f}")) for f in ("controllers", "type")]
+    whole = chain[-1] == top and top_files == [True, False]
+    return Cgroup(2, path, with_memory[0], with_memory[0] == leaf, with_memory[1:], whole)
 
 
 def _at_standard_mounts(
@@ -276,6 +282,11 @@ def _read_limit(path: str, out: dict, key: str, unlimited_from: int | None = Non
 _EVENT_KEYS = ("low", "high", "max", "oom", "oom_kill", "oom_group_kill")
 
 
+def _read_events(directory: str, name: str = "memory.events") -> dict[str, int]:
+    events = _flat_keyed(_read_text(os.path.join(directory, name)))
+    return {k: events[k] for k in _EVENT_KEYS if k in events}
+
+
 def read_cgroup(cg: Cgroup) -> dict:
     """One reading of a cgroup's memory files, in version-neutral keys.
 
@@ -295,8 +306,7 @@ def read_cgroup(cg: Cgroup) -> dict:
         put("peak", _read_int(os.path.join(d, "memory.peak")))
         put("swap", _read_int(os.path.join(d, "memory.swap.current")))
         _read_limit(os.path.join(d, "memory.max"), out, "max")
-        events = _flat_keyed(_read_text(os.path.join(d, "memory.events")))
-        ev = {k: events[k] for k in _EVENT_KEYS if k in events}
+        ev = _read_events(d)
         if ev:
             out["ev"] = ev
         stat = _flat_keyed(_read_text(os.path.join(d, "memory.stat")))
@@ -332,7 +342,11 @@ def read_cgroup(cg: Cgroup) -> dict:
 
 
 def read_cgroup_static(cg: Cgroup) -> dict:
-    """Settings that rarely change: read at start and again after the death."""
+    """Settings that rarely change: read at start and again after the death.
+
+    parents: for each parent cgroup its limit, its event counters with those of the cgroups
+    below it (`ev`) and without them (`local`, from Linux 5.2 on), and memory.oom.group.
+    """
     out: dict = {}
     if cg.version == 2:
         _read_limit(os.path.join(cg.dir, "memory.high"), out, "high")
@@ -344,10 +358,13 @@ def read_cgroup_static(cg: Cgroup) -> dict:
         for path in cg.ancestors:
             row: dict = {"dir": path}
             _read_limit(os.path.join(path, "memory.max"), row, "max")
-            events = _flat_keyed(_read_text(os.path.join(path, "memory.events")))
-            ev = {k: events[k] for k in _EVENT_KEYS if k in events}
-            if ev:
-                row["ev"] = ev
+            for key, name in (("ev", "memory.events"), ("local", "memory.events.local")):
+                ev = _read_events(path, name)
+                if ev:
+                    row[key] = ev
+            group = _read_int(os.path.join(path, "memory.oom.group"))
+            if group is not None:
+                row["oom_group"] = group
             parents.append(row)
         if parents:
             out["parents"] = parents
@@ -385,11 +402,15 @@ def read_host_linux(root: str = "/") -> dict:
     return out
 
 
-def read_tree_linux(pid: int, root: str = "/", limit: int = 256) -> dict:
+TREE_LIMIT = 1024  # processes that one reading of a tree counts at most
+
+
+def read_tree_linux(pid: int, root: str = "/", limit: int = TREE_LIMIT) -> dict:
     """Resident memory of `pid` and its descendants.
 
     mem: bytes for the whole tree. child: bytes for `pid` alone. n: process count.
     top: the three largest processes as [pid, bytes, name], when there is more than one.
+    more: True when the tree has more processes than were counted.
     """
     proc = _join(root, "/proc")
     try:
@@ -425,6 +446,8 @@ def read_tree_linux(pid: int, root: str = "/", limit: int = 256) -> dict:
     if not sizes:
         return {}
     out: dict = {"mem": sum(s for s, _ in sizes), "n": len(sizes)}
+    if not seen.issuperset(queue):
+        out["more"] = True
     for size, current in sizes:
         if current == pid:
             out["child"] = size
@@ -434,6 +457,20 @@ def read_tree_linux(pid: int, root: str = "/", limit: int = 256) -> dict:
             [p, s, (_read_text(os.path.join(proc, str(p), "comm")) or "?").strip()] for s, p in top
         ]
     return out
+
+
+_PENDING = re.compile(r"^(?:SigPnd|ShdPnd):\s+([0-9a-fA-F]+)\s*$", re.M)
+
+
+def read_dying(pid: int, root: str = "/") -> bool | None:
+    """Has process `pid` been sent SIGKILL? None when that cannot be read.
+
+    The signal is listed as pending until the process has been waited for, also while a
+    process that was killed takes long to end, as under a tight CPU limit.
+    """
+    pending = _PENDING.findall(_read_text(_join(root, f"/proc/{pid}/status")) or "")
+    bit = 1 << (signal.SIGKILL - 1)
+    return any(int(signals, 16) & bit for signals in pending) if pending else None
 
 
 _KMSG_OOM = re.compile(r"out of memory|oom-kill|oom_reaper|invoked oom-killer|Killed process", re.I)
@@ -543,9 +580,10 @@ class MacProbe:
         return int(info.ri_resident_size), int(info.ri_phys_footprint)
 
     def children(self, pid: int) -> list[int]:
-        buf = (ctypes.c_int * 1024)()
+        # With so many that some do not fit, `tree` stops counting before it needs them.
+        buf = (ctypes.c_int * TREE_LIMIT)()
         count = self.libproc.proc_listchildpids(pid, buf, ctypes.sizeof(buf))
-        return [int(p) for p in buf[: max(0, min(count, 1024))]]
+        return [int(p) for p in buf[: max(0, min(count, TREE_LIMIT))]]
 
     def sysctl_int(self, name: str) -> int | None:
         value = ctypes.c_uint64(0)
@@ -555,8 +593,8 @@ class MacProbe:
         )
         return int(value.value) if rc == 0 else None
 
-    def tree(self, pid: int, limit: int = 256) -> dict:
-        """mem: footprint of the tree. rss: resident size of the tree. child, n, top as on Linux."""
+    def tree(self, pid: int, limit: int = TREE_LIMIT) -> dict:
+        """mem: footprint of the tree. rss: resident size of the tree. The rest as on Linux."""
         sizes: list[tuple[int, int, int]] = []
         queue = [pid]
         seen: set[int] = set()
@@ -577,6 +615,8 @@ class MacProbe:
             "rss": sum(s[1] for s in sizes),
             "n": len(sizes),
         }
+        if not seen.issuperset(queue):
+            out["more"] = True
         for footprint, _rss, current in sizes:
             if current == pid:
                 out["child"] = footprint
@@ -605,25 +645,13 @@ BSDINFO_SIZE = 136  # sizeof(struct proc_bsdinfo)
 BSDINFO_START = 120  # offset of pbi_start_tvsec; pbi_start_tvusec follows it
 
 
-def _start_ticks(pid: int, root: str) -> int | None:
-    """Linux: when process `pid` started, in clock ticks since the machine did."""
+def _start_linux(pid: int, root: str) -> int | None:
     stat = _read_text(_join(root, f"/proc/{pid}/stat"))
     fields = stat.rsplit(")", 1)[-1].split() if stat else []
     return int(fields[19]) if len(fields) >= 20 and fields[19].isdigit() else None  # field 22
 
 
-def _start_linux(pid: int, root: str) -> float | None:
-    ticks = _start_ticks(pid, root)
-    boot = re.search(r"^btime (\d+)$", _read_text(_join(root, "/proc/stat")) or "", re.M)
-    if ticks is None or not boot:
-        return None
-    try:
-        return int(boot.group(1)) + ticks / os.sysconf("SC_CLK_TCK")
-    except (ValueError, OSError):
-        return None
-
-
-def _start_mac(pid: int) -> float | None:
+def _start_mac(pid: int) -> int | None:
     try:
         libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
     except OSError:
@@ -640,13 +668,15 @@ def _start_mac(pid: int) -> float | None:
         return None
     sec = int.from_bytes(buf.raw[BSDINFO_START : BSDINFO_START + 8], sys.byteorder)
     usec = int.from_bytes(buf.raw[BSDINFO_START + 8 : BSDINFO_START + 16], sys.byteorder)
-    return sec + usec / 1e6
+    return sec * 1_000_000 + usec
 
 
-def process_start(pid: int, root: str = "/") -> float | None:
-    """Wall-clock time at which process `pid` started, or None if that cannot be read.
+def process_start(pid: int, root: str = "/") -> int | None:
+    """When process `pid` started: on Linux in clock ticks since the machine did, on macOS in
+    microseconds since 1970. None if that cannot be read.
 
-    Used to tell a process of the job from a later one that was given the same pid.
+    It tells a process from a later one that was given the same pid. The kernel does not
+    change it when the clock is set.
     """
     if sys.platform.startswith("linux"):
         return _start_linux(pid, root)
@@ -730,7 +760,7 @@ def pid_space(root: str = "/") -> dict[str, str | int | None]:
             pid_ns = os.readlink(_join(root, "/proc/self/ns/pid"))
         except OSError:
             pid_ns = None
-        since = _start_ticks(1, root)
+        since = _start_linux(1, root)
     host = socket.gethostname()
     return {"host": host, "boot_id": boot, "pid_ns": pid_ns, "pid_ns_start": since}
 
@@ -781,6 +811,8 @@ class Probe:
         self.mac: MacProbe | None = None
         self.cgroup: Cgroup | None = None
         self.kernel_log: KernelLog | None = None
+        self.oom_kills: dict[str, int] = {}  # as counted by the cgroup and on the host
+        self.oom_killed = False  # one of the two has risen with the last reading
         self.mem_kind = "rss"
         if cgroup_dir:
             self.cgroup = cgroup_from_dir(cgroup_dir)
@@ -812,9 +844,18 @@ class Probe:
         host = self.host()
         if host:
             out["host"] = host
+        before = self.oom_kills
+        now = {"cg": (out.get("cg") or {}).get("ev") or {}, "host": host}
+        self.oom_kills = {k: row["oom_kill"] for k, row in now.items() if "oom_kill" in row}
+        self.oom_killed = any(self.oom_kills.get(k, 0) > count for k, count in before.items())
         return out
 
     def sample(self, pid: int) -> dict:
+        """One sample. The size of the job comes first and the counters come last.
+
+        dying: when an OOM-kill counter has just risen, whether `pid` had been sent SIGKILL
+        by then. The kernel counts first and sends the signal at once after that.
+        """
         out: dict = {}
         if self.linux:
             out.update(read_tree_linux(pid, self.root))
@@ -824,6 +865,10 @@ class Probe:
         elif self.mac is not None:
             out.update(self.mac.tree(pid))
         out.update(self.environment())
+        if self.oom_killed:
+            dying = read_dying(pid, self.root)
+            if dying is not None:
+                out["dying"] = dying
         return out
 
     def static(self) -> dict:

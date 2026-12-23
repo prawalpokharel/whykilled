@@ -7,7 +7,7 @@ import os
 import textwrap
 
 from .classify import Diagnosis
-from .record import Frame, PyRecord, Record
+from .record import Frame, PyRecord, Record, clean_text
 from .text import fmt_command, fmt_day, fmt_secs
 
 WIDTH = 100
@@ -71,8 +71,7 @@ def _source(frame: Frame, started: float | None) -> str | None:
             return None
     except OSError:
         return None
-    line = linecache.getline(frame.file, frame.line).strip()
-    return line or None
+    return clean_text(linecache.getline(frame.file, frame.line).strip()) or None
 
 
 def _stack_lines(frames: list[Frame], cut: bool, started: float | None, limit: int) -> list[str]:
@@ -90,9 +89,14 @@ def _stack_lines(frames: list[Frame], cut: bool, started: float | None, limit: i
     return lines
 
 
-def _from_end(end: float, t: float) -> str:
-    """How long before the end of the command, or after it: other processes of the job can
-    run on."""
+def _age(diag: Diagnosis, t: float) -> str:
+    """How long ago this was, counted from the end of the command. It can also come after
+    that, because other processes of the job can run on. A run that goes on has no end, and
+    then it is counted from now."""
+    end = diag.facts.get("ended")
+    if end is None:
+        now = diag.facts.get("read_at")
+        return "" if now is None else f"{fmt_secs(max(0.0, now - t))} ago"
     if t > end + 0.05:
         return f"{fmt_secs(t - end)} after the end"
     return f"{fmt_secs(max(0.0, end - t))} before the end"
@@ -170,8 +174,10 @@ def _why_no_sample(rec: Record, py: PyRecord, end: float | None) -> str:
 
 
 def _process_block(
-    rec: Record, py: PyRecord, end: float | None, all_threads: bool, limit: int
+    rec: Record, diag: Diagnosis, py: PyRecord, all_threads: bool, limit: int
 ) -> list[str]:
+    end = diag.facts.get("ended")
+    last_entry = diag.facts.get("last_entry") if end is None else end
     sample = py.last
     title = f"pid {py.pid}"
     if py.argv and py.pid != rec.child_pid:
@@ -185,8 +191,8 @@ def _process_block(
     lines = []
     for tid in tids if all_threads else [main]:
         name = py.names.get(tid, "?")
-        age = f", sampled {_from_end(end, sample.t)}" if end is not None else ""
-        lines.append(f"  {title}, thread {name}{age}")
+        age = _age(diag, sample.t)
+        lines.append(f"  {title}, thread {name}{age and f', sampled {age}'}")
         lines.extend(_stack_lines(sample.threads[tid], tid in sample.cut, rec.started, limit))
     if not all_threads and len(tids) > 1:
         names = ", ".join(py.names.get(tid, "?") for tid in tids[1:6])
@@ -218,13 +224,13 @@ def _process_block(
                 "where the program was before that.",
             )
         )
-    elif py.exit_t is None and end is not None and end - sample.t > quiet:
-        when = f"in the last {fmt_secs(end - sample.t)}"
+    elif py.exit_t is None and last_entry is not None and last_entry - sample.t > quiet:
+        when = f"in the last {fmt_secs(last_entry - sample.t)}"
+        silence = _silence(rec, py, (sample.t, last_entry), when, torn=py.cut, last=True)
         lines.extend(
             _wrap(
                 "    note: ",
-                f"{_silence(rec, py, (sample.t, end), when, torn=py.cut, last=True)} The stack "
-                "shows where the program was just before that.",
+                f"{silence} The stack shows where the program was just before that.",
             )
         )
     elif sample.lag >= max(0.2, 2 * interval):
@@ -240,11 +246,20 @@ def _process_block(
     return lines
 
 
+NOT_STARTED = "the record does not show that the command was started"
+
+
 def _python_section(rec: Record, diag: Diagnosis, all_stacks: bool, limit: int) -> list[str]:
-    end = diag.facts.get("ended")
     py = pick_python(rec)
     if py is None:
-        if not rec.meta.get("stack_interval"):
+        if rec.child_pid is None:
+            reason = NOT_STARTED
+        elif rec.meta.get("no_hook") == "colon":
+            reason = (
+                "the path of the record had a colon in it. The hook that takes the stacks loads "
+                "through PYTHONPATH, which cannot hold such a path"
+            )
+        elif not rec.meta.get("stack_interval"):
             reason = "stack sampling was off for this run"
         else:
             reason = (
@@ -253,11 +268,11 @@ def _python_section(rec: Record, diag: Diagnosis, all_stacks: bool, limit: int) 
             )
         return ["Last Python stack", *_wrap("  none: ", reason)]
     lines = ["Last Python stack (most recent call last)"]
-    lines.extend(_process_block(rec, py, end, all_stacks, limit))
+    lines.extend(_process_block(rec, diag, py, all_stacks, limit))
     others = [r for pid, r in sorted(rec.py.items()) if pid != py.pid]
     if others and all_stacks:
         for other in others:
-            lines.extend(_process_block(rec, other, end, True, limit))
+            lines.extend(_process_block(rec, diag, other, True, limit))
     elif others:
         pids = ", ".join(str(r.pid) for r in others[:8])
         more = "" if len(others) <= 8 else ", ..."
@@ -280,19 +295,15 @@ def _fault_section(rec: Record) -> list[str]:
 
 
 def _output_section(rec: Record, diag: Diagnosis, count: int) -> list[str]:
-    end = diag.facts.get("ended")
     lines: list[str] = []
     for tag, title in STREAM_TITLES:
         stream = rec.output.get(tag) or []
         if not stream:
             continue
-        last = stream[-1]
-        age = ""
-        if end is not None and last.t:
-            age = f" (last line {_from_end(end, last.t)})"
+        age = _age(diag, stream[-1].t) if stream[-1].t else ""
         if lines:
             lines.append("")
-        lines.append(f"{title}{age}")
+        lines.append(f"{title}{age and f' (last line {age})'}")
         for line in stream[len(stream) - count :] if count > 0 else []:
             text = line.text if len(line.text) <= 200 else line.text[:197] + "..."
             lines.append(f"  | {text}")
@@ -300,6 +311,8 @@ def _output_section(rec: Record, diag: Diagnosis, count: int) -> list[str]:
         capture = rec.meta.get("capture") or {}
         if capture and all(mode == "inherit" for mode in capture.values()):
             return ["Last output", "  not recorded: the run used --no-capture"]
+        if rec.child_pid is None:
+            return ["Last output", f"  none: {NOT_STARTED}"]
         return ["Last output", "  the command wrote nothing"]
     return lines
 
@@ -371,7 +384,7 @@ def one_line(rec: Record, diag: Diagnosis) -> str:
 
 def to_json(rec: Record, diag: Diagnosis, lines: int = 15) -> dict:
     """The same content as the text report, for scripts."""
-    end = diag.facts.get("ended")
+    end = diag.facts.get("ended") or diag.facts.get("read_at")  # or now, while the run goes on
     stack = None
     py = pick_python(rec)
     sample = py.last if py is not None else None

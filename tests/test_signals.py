@@ -24,6 +24,7 @@ from pathlib import Path
 import pytest
 
 from conftest import cli, processes, read_line, start_cli, wait_for, why_json
+from whykilled.process import _fit_mac
 from whykilled.record import list_runs, load_record, pid_alive
 
 PY = sys.executable
@@ -237,6 +238,63 @@ def test_a_signal_to_everything_called_whykilled_reaches_no_witness(base, tmp_pa
     proc.communicate(timeout=60)
     assert proc.returncode == 128 + signal.SIGTERM
     wait_for(lambda: not any(pid_alive(pid) for pid in helpers))
+
+
+@pytest.mark.parametrize(
+    "given, shown",
+    [
+        ("/bin/python3 /bin/whykilled run -q -- sleep 9", "whykilled|run|-q|(12)| | | "),
+        ("/bin/python3 /bin/whykilled run -q", "whykilled|run|-q|(12)"),
+        ("/bin/python3 /bin/whykilled ls", "whykilled|run|-q (12)"),
+        ("python -m whykilled", "whykilled|run|-q"),  # the last word does not fit
+        ("p -m whykilled", None),
+    ],
+)
+def test_a_command_line_keeps_its_number_of_arguments(given, shown):
+    # macOS keeps that number, and `pgrep -f` reads on until it has found as many.
+    given = given.split()
+    room = len(" ".join(given)) + 1
+    block = _fit_mac(["whykilled", "run", "-q", "(12)"], len(given), room)
+    if shown is None:
+        assert block is None
+    else:
+        assert block == shown.replace("|", "\0").encode().ljust(room, b"\0")
+        assert block.endswith(b"\0") and shown.count("|") + 1 == len(given)
+
+
+@pytest.mark.skipif(not shutil.which("pgrep"), reason="needs pgrep")
+def test_what_whykilled_shows_as_its_command_line_does_not_run_on_into_its_environment(
+    base, tmp_path
+):
+    # On macOS `pgrep -fl` printed all of it, keys and tokens too, and `pkill -f WORD` reached
+    # whykilled and its witnesses when WORD was in it.
+    job = [PY, script(tmp_path, SLEEPER)]
+    # Nothing but this in the environment, so that a failure here prints nobody's real tokens.
+    env = {"PATH": os.environ["PATH"], "MADE_UP_KEY": "a-made-up-value"}
+    for more in (), ("--no-gpu", "--keep", "7"):
+        proc = start_cli(
+            "run", *more, "--", *job, base=base, start_new_session=True, env=env, only=True
+        )
+        pid = int(read_line(proc, "pid "))
+        own = [member for member in family_of(proc.pid) if member != pid]
+        titles = [f"whykilled run {' '.join(more)}".strip() + f" (pid {pid})"]
+        titles += [f"(signal witness of {proc.pid})"] * 2
+        found = {}
+        for pattern in ("a-made-up-value", "MADE_UP_KEY", "whykilled", "signal witness"):
+            done = subprocess.run(["pgrep", "-fl", pattern], stdout=subprocess.PIPE, text=True)
+            for line in done.stdout.splitlines():
+                number, _, words = line.partition(" ")
+                if number in map(str, own):  # the command lines of others can have many lines
+                    found.setdefault(pattern, {})[int(number)] = " ".join(words.split())
+        assert set(found) == {"whykilled", "signal witness"}
+        if not LINUX:  # there, `pgrep -l` prints the name of the process alone
+            shown = {**found["whykilled"], **found["signal witness"]}
+            assert sorted(shown[p] for p in own if p in shown) == sorted(titles)
+        else:
+            assert proc.pid in found["whykilled"] and len(found["signal witness"]) == 2
+        proc.terminate()
+        proc.communicate(timeout=60)
+        assert proc.returncode == 128 + signal.SIGTERM
 
 
 @pytest.mark.parametrize("pattern", ["job.py", "python"])
