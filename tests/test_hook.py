@@ -2159,7 +2159,7 @@ real, written = sampler.appended, []
 
 def appended(data, done):
     real(data, done)
-    written.append(done)
+    written.extend(line for line in data.split(b"\\n") if line[:2] in (b"S ", b"= "))
 
 def work_until(done):
     latest = time.monotonic() + 60
