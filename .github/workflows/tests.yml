@@ -7,7 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       overhead:
-        description: Measure the overhead too (about 15 minutes)
+        description: Measure the overhead too, three times on each system (about 20 minutes)
+        type: boolean
+        default: false
+      host_oom:
+        description: Fill the whole memory of a runner too, and see what the report says
         type: boolean
         default: false
 
@@ -52,9 +56,9 @@ jobs:
           name: macos-example
           path: macos_example.log
 
-  # Real kills in real containers: an out-of-memory kill at 256 MiB, kill -9 from
-  # outside, docker stop and docker kill. The log that this job uploads is what
-  # recorded/docker_cases.log and the container examples of the README are cut from.
+  # Real kills in real containers: an out-of-memory kill at 256 MiB, one that takes the
+  # whole container, kill -9 from outside, docker stop and docker kill. The log that this
+  # job uploads is recorded/docker_cases.log, and the container examples are cut from it.
   docker:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -69,7 +73,7 @@ jobs:
         run: |
           docker build -q --target test -t whykilled-test .
           docker run --rm --init whykilled-test python -m pytest -m "not docker" -rs
-      - name: The four kill cases
+      - name: The five kill cases
         run: |
           sh scripts/docker_cases.sh > docker_cases.log 2>&1 || failed=1
           cat docker_cases.log
@@ -78,20 +82,68 @@ jobs:
         with:
           name: docker-cases
           path: docker_cases.log
+      - name: An OOM kill in a systemd scope, outside of containers, with the kernel log
+        run: |
+          export WHYKILLED_DIR="$PWD/records"
+          code=0
+          sudo --preserve-env=WHYKILLED_DIR systemd-run --scope --quiet \
+            -p MemoryMax=100M -p MemorySwapMax=0 \
+            "$(command -v whykilled)" run -- "$(command -v python)" examples/leak.py || code=$?
+          test "$code" = 137
+          sudo "$(command -v whykilled)" why --dir "$WHYKILLED_DIR" --json | python -c "
+          import json, sys
+          report = json.load(sys.stdin)
+          assert (report['cause'], report['confidence']) == ('oom-cgroup', 'high'), report
+          assert 'the kernel log names pid' in ' '.join(report['evidence']), report"
 
-  # Records recorded/overhead-linux.txt and recorded/overhead-macos.txt. Only when a run by
-  # hand asks for it.
+  # An OOM kill because the whole machine is out of memory. Its log is recorded/host_oom.log.
+  # Only when a run by hand asks for it, and only on a machine that is thrown away.
+  host-oom:
+    if: inputs.host_oom
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: python -m pip install .
+      - name: Fill the memory
+        run: |
+          sudo swapoff --all
+          {
+            uname -sr; free -m
+            systemctl is-active systemd-oomd earlyoom || true
+            echo; echo '$ whykilled run -- python examples/leak.py 256 0.05 1000000'
+            code=0
+            whykilled run -- python examples/leak.py 256 0.05 1000000 || code=$?
+            echo "exit code: $code"
+            echo; echo '$ sudo dmesg | grep -E "oom-kill:|Killed process"'
+            sudo dmesg | grep -E "oom-kill:|Killed process"
+          } > host_oom.log 2>&1 || true
+          cat host_oom.log
+      - uses: actions/upload-artifact@v7
+        with:
+          name: host-oom
+          path: host_oom.log
+
+  # Records recorded/overhead-linux-1.txt and so on, each on a machine of its own. Only when
+  # a run by hand asks for it.
   overhead:
-    name: overhead (${{ matrix.system }})
+    name: overhead (${{ matrix.system }}, ${{ matrix.round }})
     if: inputs.overhead
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
+        system: [linux, macos]
+        round: [1, 2, 3]
         include:
           - { system: linux, os: ubuntu-latest }
           - { system: macos, os: macos-latest }
+    env:
+      RECORD: overhead-${{ matrix.system }}-${{ matrix.round }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -104,12 +156,12 @@ jobs:
             python -c "import os, sys; sys.exit(os.getloadavg()[0] >= 1.5)" && break
             sleep 10
           done
-      - run: python scripts/overhead.py > overhead-${{ matrix.system }}.txt
-      - run: cat overhead-${{ matrix.system }}.txt
+      - run: python scripts/overhead.py > "$RECORD.txt"
+      - run: cat "$RECORD.txt"
       - uses: actions/upload-artifact@v7
         with:
-          name: overhead-${{ matrix.system }}
-          path: overhead-${{ matrix.system }}.txt
+          name: ${{ env.RECORD }}
+          path: ${{ env.RECORD }}.txt
 
   # Builds the package the way a release does and installs the result, so that a
   # packaging mistake fails here and not on the day of a release.

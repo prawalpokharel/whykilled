@@ -293,6 +293,30 @@ def test_docker_stop_is_read_from_the_record_that_outlives_the_container(image, 
         docker("volume", "rm", "-f", volume, timeout=120)
 
 
+def test_an_oom_kill_of_the_whole_container_is_read_from_the_record(image, name):
+    # With this setting, which the kubelet makes on cgroup v2, whykilled goes with the job.
+    volume = f"{name}-records"
+    group = "echo 1 > /sys/fs/cgroup/memory.oom.group"
+    job = f"{group} && exec whykilled run -- python leak.py 16 0.1 2048"
+    limits = ("--privileged", "--memory=256m", "--memory-swap=256m")
+    mount = ("-v", f"{volume}:/records", "-e", "WHYKILLED_DIR=/records")
+    try:
+        done = docker("run", "--name", name, *limits, *mount, image, "sh", "-c", job)
+        assert done.returncode == 137, done.stderr[-2000:]
+        assert "holding 16 MiB" in done.stdout and "Likely cause" not in done.stderr
+        state = docker("inspect", "-f", "{{.State.OOMKilled}}", name)
+        assert state.stdout.strip() == "true"
+        report = report_from_the_volume(image, volume)
+        # At the last sample the job was at its limit, or it took the rest in one go after that.
+        assert report["cause"] in ("oom-cgroup", "vanished"), report["summary"]
+        assert "no memory pressure" not in report["title"]
+        assert any("memory.oom.group is 1" in item for item in report["evidence"])
+        assert "load_batch" in [frame["func"] for frame in report["stack"]["frames"]]
+    finally:
+        docker("rm", "-f", name, timeout=120)
+        docker("volume", "rm", "-f", volume, timeout=120)
+
+
 def test_docker_kill_is_read_from_the_record_that_outlives_the_container(image, name):
     volume = f"{name}-records"
     try:

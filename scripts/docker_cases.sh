@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs four kill cases in Linux containers and prints what whykilled reports for each.
+# Runs five kill cases in Linux containers and prints what whykilled reports for each.
 #
 #     sh scripts/docker_cases.sh
 #
@@ -93,3 +93,20 @@ echo "\$ docker run --rm -v records:/records -e WHYKILLED_DIR=/records $IMAGE wh
 docker run --rm -v "$VOLUME:/records" -e WHYKILLED_DIR=/records "$IMAGE" whykilled why
 echo "\$ docker run --rm -v records:/records -e WHYKILLED_DIR=/records $IMAGE whykilled list"
 docker run --rm -v "$VOLUME:/records" -e WHYKILLED_DIR=/records "$IMAGE" whykilled list
+
+title "5. An OOM kill of the whole container, as the kubelet sets it up on cgroup v2"
+echo "\$ docker rm job"
+docker rm "$NAME" >/dev/null
+echo "\$ docker run -d --name job --privileged --memory=256m --memory-swap=256m \\"
+echo "      -v records:/records -e WHYKILLED_DIR=/records $IMAGE sh -c \\"
+echo "      'echo 1 > /sys/fs/cgroup/memory.oom.group; exec whykilled run -- python leak.py 2'"
+docker run -d --name "$NAME" --privileged --memory=256m --memory-swap=256m \
+    -v "$VOLUME:/records" -e WHYKILLED_DIR=/records "$IMAGE" sh -c \
+    'echo 1 > /sys/fs/cgroup/memory.oom.group; exec whykilled run -- python leak.py 2' >/dev/null
+docker wait "$NAME" >/dev/null
+echo "\$ docker logs --tail 2 job"
+docker logs --tail 2 "$NAME"
+state=$(docker inspect -f 'exit code: {{.State.ExitCode}}, OOMKilled: {{.State.OOMKilled}}' "$NAME")
+echo "$state"
+echo "\$ docker run --rm -v records:/records -e WHYKILLED_DIR=/records $IMAGE whykilled why"
+docker run --rm -v "$VOLUME:/records" -e WHYKILLED_DIR=/records "$IMAGE" whykilled why
