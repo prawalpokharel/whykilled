@@ -1425,7 +1425,8 @@ def test_an_interactive_bash_keeps_its_job_control_with_no_capture(base, tmp_pat
         wait_for(found, timeout=30)
 
     in_front(True)
-    term.type(b"sleep 60\n")
+    term.type(b"sh -c 'echo r\"\"eady; exec sleep 60'\n")
+    term.wait("ready\r\n")  # macOS loses a Ctrl-Z that comes while a program is being started
     in_front(False)
     term.pids.append(term.foreground())
     term.type(b"\x1a")  # Ctrl-Z
