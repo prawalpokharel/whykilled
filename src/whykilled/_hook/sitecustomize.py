@@ -137,6 +137,9 @@ _LIST_ALL = methodcaller("list_all")
 # found, and one that asked at the wrong moment would leave its collector off for good.
 _FAR = 20000003
 _RAISED = (_FAR, _FAR, _FAR) if sys.version_info[:2] == (3, 12) else (_FAR,)
+# Which limits of the program are raised to that: not 0, which turns the collector off, and none
+# that is higher. A multiple comes from a program that has read the raised one (see _raised).
+_LOW = (range(1, _FAR).__contains__, range(_FAR, 1 << 31, _FAR).__contains__)
 _THRESHOLDS = [_real.get_threshold() if _real.get_threshold else None]  # the program's
 
 
@@ -343,11 +346,12 @@ def _raise(found):
     if _THRESHOLDS[0] is None:
         return iter(())
     enabled = []
+    low = chain(map(_LOW[0], map(_FIRST, found)), map(_LOW[1], map(_FIRST, found)))  # one at most
     return chain(
         map(enabled.append, starmap(_real.isenabled, _ONCE)),
         starmap(_real.disable, _ONCE),  # because the next step makes an object
         map(found.append, starmap(_real.get_threshold, _ONCE)),
-        starmap(_real.set_threshold, (_RAISED,)),
+        starmap(_real.set_threshold, compress((_RAISED, _RAISED), low)),
         starmap(_real.enable, compress(_ONCE, enabled)),
     )
 

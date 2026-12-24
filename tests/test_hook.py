@@ -2690,13 +2690,48 @@ time.sleep(0.05)
 for times in (1, 10):
     gc.set_threshold(times * hook._FAR, *mine[1:])
     print(settled((times * 700, *mine[1:])))
+
+# With 0 the collector is off, and with more than the raised limit it is nearly so. If either
+# changed for a moment, a collection could begin there and then.
+for first in (0, hook._FAR + 1, 1 << 30):
+    gc.set_threshold(first, 7, 8)
+    print({threshold[0] for _, threshold in watch(0.5)} == {first})
 """
 
 
 def test_the_collector_stays_as_the_program_has_set_it(tmp_path):
     done, _ = run_script(tmp_path, SETTINGS_OF_THE_COLLECTOR, WHYKILLED_STACK_INTERVAL="0.001")
     assert (done.returncode, done.stderr) == (0, ""), done.stderr
-    assert done.stdout.splitlines() == ["True True True"] * 5 + ["True"] * 2
+    assert done.stdout.splitlines() == ["True True True"] * 5 + ["True"] * 5
+
+
+@pytest.mark.parametrize("limit", [0, 1 << 30])
+def test_a_collector_that_the_program_has_turned_off_stays_off(tmp_path, limit):
+    # The sampler raised a limit of 0 as well. After 20 million objects a collection began
+    # in its thread. A few thousand are enough here.
+    source = """
+import gc, sys, time
+import _whykilled_hook as hook
+
+sampler = hook._STATE["sampler"]
+sampler.pause()
+hook._FAR, hook._RAISED = 5003, (5003,) * len(hook._RAISED)
+hook._LOW = tuple(range(*ends).__contains__ for ends in ((1, 5003), (5003, 1 << 31, 5003)))
+
+phases = []
+gc.set_threshold(int(sys.argv[1]))
+gc.collect()
+gc.callbacks.append(lambda phase, _: phases.append(phase))
+sampler.resume()
+keep = [[] for _ in range(20_000)]
+time.sleep(0.5)
+print(phases, gc.get_count()[0] > 19_000)
+gc.callbacks.clear()
+"""
+    done, run_dir = run_script(tmp_path, source, str(limit), WHYKILLED_STACK_INTERVAL="0.001")
+    assert (done.returncode, done.stdout, done.stderr) == (0, "[] True\n", ""), done.stderr
+    (rec,) = load_record(run_dir).py.values()
+    assert len(rec.samples) >= 10
 
 
 def test_a_limit_that_the_program_sets_just_as_the_sampler_begins_stays(tmp_path):
