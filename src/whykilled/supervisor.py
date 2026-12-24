@@ -98,9 +98,9 @@ REPORT_LINES = 5  # output lines in the report printed at the end of a run
 TERMINAL_CHECK = 0.5  # seconds between looks at the terminal's size and foreground group
 SETTLE = 0.05  # seconds in which a sender that goes from process to process is done
 # How many signals of one kind can wait to be passed on. `while kill $pid; do :; done` sends
-# them faster than that, and whykilled has to see that the command has ended all the same. The
-# kernel drops such signals too: of one kind, one can wait.
-WAITING = 20
+# more than a process can take, and it does nothing else then. So whykilled blocks that kind of
+# signal while this many wait. The kernel keeps one more for it and drops the rest.
+WAITING = 5
 STALL = 2.0  # seconds a reader may take nothing before a stopped job stops waiting for it
 PIPE_MAX = 1 << 20  # bytes: the most that a pipe holds
 OUTPUT_LOST = 125  # exit code when all went well but for output that could not be written
@@ -286,6 +286,7 @@ class Supervisor:
         self.witnesses: Witnesses | None = None
         self.arrived: list[_Arrival] = []  # signals still to be recorded or passed on
         self.received = 0
+        self.held: set[int] = set()  # blocked for now, see WAITING
         self.stop_asked = False
         self.spare: mmap.mmap | None = None  # see SPARE
         self.interrupted = False  # the command was ended by SIGINT, as after Ctrl-C
@@ -421,9 +422,12 @@ class Supervisor:
             if sig in late:
                 handler = signal.SIG_IGN
             try:
+                if sig in self.held:
+                    signal.signal(sig, signal.SIG_IGN)  # drops the one that the kernel kept
                 signal.signal(sig, handler)  # type: ignore[arg-type]
             except (ValueError, OSError, TypeError):
                 pass
+        self._release(tuple(self.held))
         for fd in (self.wake_r, self.wake_w):
             if fd >= 0:
                 try:
@@ -516,9 +520,9 @@ class Supervisor:
             self.spare.madvise(mmap.MADV_DONTNEED)
             if signum == REHEARSAL:
                 return
+        # Each signal of a flood would interrupt this for the one before it, without end.
+        signal.pthread_sigmask(signal.SIG_BLOCK, (signum,))
         self.received += 1
-        if sum(arrival.sig == signum for arrival in self.arrived) >= WAITING:
-            return
         self.arrived.append(
             _Arrival(
                 int(signum),
@@ -528,6 +532,17 @@ class Supervisor:
                 number=self.received,
             )
         )
+        if self._enough(signum):
+            self.held.add(signum)
+        else:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, (signum,))
+
+    def _enough(self, signum: int) -> bool:
+        return sum(arrival.sig == signum for arrival in self.arrived) >= WAITING
+
+    def _release(self, signals: Collection[int]) -> None:
+        self.held.difference_update(signals)  # first: the handler can run in the next line
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, signals)
 
     def _handle_signals(self) -> None:
         """Record the signals that have arrived, and pass them on.
@@ -556,10 +571,13 @@ class Supervisor:
                     self.writer.event("counted", n=arrival.number, kills=self.probe.oom_counts())
         if self.status is not None:
             self.arrived.clear()  # there is nobody left to pass them on to
-        for _ in range(len(self.arrived)):  # and not those that come meanwhile: see WAITING
+            return
+        for _ in range(len(self.arrived)):  # and not those that come meanwhile
             if self.arrived[0].due > time.monotonic():
                 break
             self._pass_on(self.arrived.pop(0))
+        if self.held:
+            self._release([sig for sig in tuple(self.held) if not self._enough(sig)])
 
     def _scope(self, arrival: _Arrival) -> str | None:
         """Whom a signal was sent to.
@@ -962,6 +980,7 @@ class Supervisor:
     def _drainer(self) -> None:
         for sig in self.handled:
             signal.signal(sig, signal.SIG_DFL)
+        self._release(tuple(self.held))
         signal.set_wakeup_fd(-1)
         for fd in (self.wake_r, self.wake_w, self.pty_slave, self.ctty, self.gpu.fd):
             if fd is not None and fd >= 0:
@@ -1373,6 +1392,7 @@ class Supervisor:
                     foreground=self.ctty if ours else None,
                     die_with_parent=True,
                     timer=timer,
+                    held=self.held,
                 )
             except OSError as exc:
                 _warn(f"cannot run {opts.argv[0]!r}: {exc.strerror or exc}")

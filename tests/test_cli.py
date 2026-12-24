@@ -70,11 +70,10 @@ import os, signal, sys, time
 cgroup, limit = sys.argv[1], int(sys.argv[2])
 STEP = 8 << 20
 
-def put(name, text):
-    tmp = os.path.join(cgroup, name + ".tmp")
-    with open(tmp, "w") as fh:
+def put(name, text):  # in the same file, as the kernel does
+    with open(os.path.join(cgroup, name), "r+") as fh:
         fh.write(text)
-    os.replace(tmp, os.path.join(cgroup, name))
+        fh.truncate()
 
 def load_batch(cache):
     cache.append(b"x" * STEP)

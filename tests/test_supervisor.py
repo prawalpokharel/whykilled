@@ -102,6 +102,24 @@ def test_a_group_the_parent_made_first_does_not_stop_the_command(monkeypatch):
     assert (code, printed) == (0, "True\n")
 
 
+def test_the_command_does_not_get_the_block_of_a_signal_that_whykilled_holds_back():
+    code = "import signal; print(sorted(map(int, signal.pthread_sigmask(signal.SIG_BLOCK, ()))))"
+    both = {signal.SIGUSR1, signal.SIGUSR2}
+    usual = signal.pthread_sigmask(signal.SIG_BLOCK, both)
+    read_fd, write_fd = os.pipe()
+    try:
+        pid = spawn(
+            [sys.executable, "-c", code], dict(os.environ), stdout=write_fd, held={signal.SIGUSR1}
+        )
+        still = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, usual)
+        os.close(write_fd)
+    with os.fdopen(read_fd) as lines:
+        assert lines.read() == f"[{int(signal.SIGUSR2)}]\n"  # this one was blocked before
+    assert os.waitpid(pid, 0)[1] == 0 and still >= both
+
+
 def test_a_timer_goes_to_the_command():
     # exec() keeps a timer, and fork() does not pass it on.
     code = "import signal; print(signal.getitimer(signal.ITIMER_REAL)[0])"
@@ -206,15 +224,42 @@ def passing_on(tmp_path, monkeypatch, witnesses, own_group, early=False, tty=Fal
     return [(how, pid) for how, pid, _sig in sent], passed
 
 
-def test_only_some_signals_of_one_kind_wait_to_be_passed_on():
+def test_only_some_signals_of_one_kind_wait_to_be_passed_on(tmp_path, monkeypatch):
     # `while kill $pid; do :; done` sends more than whykilled can pass on.
+    ours: list[int] = []
+    usual = {
+        sig: signal.signal(sig, lambda signum, frame: ours.append(signum))
+        for sig in (signal.SIGTERM, signal.SIGUSR1)
+    }
     sup = Supervisor(Options(argv=["true"]))
-    for _ in range(1000):
-        sup._on_signal(signal.SIGTERM, None)
-    sup._on_signal(signal.SIGUSR1, None)
-    kinds = [arrival.sig for arrival in sup.arrived]
-    assert kinds == [signal.SIGTERM] * supervisor.WAITING + [signal.SIGUSR1]
-    assert sup.received == sup.arrived[-1].number == 1001
+    sup.writer, sup.child_pid = RunWriter(tmp_path), COMMAND
+    sent: list[int] = []
+    monkeypatch.setattr(sup, "_send", lambda sig, group: sent.append(sig) or True)
+    sup._install_signals()
+    try:
+        for _ in range(1000):
+            signal.raise_signal(signal.SIGTERM)
+        signal.raise_signal(signal.SIGUSR1)
+        some = [signal.SIGTERM] * supervisor.WAITING
+        assert [arrival.sig for arrival in sup.arrived] == [*some, signal.SIGUSR1]
+        assert sup.held == {signal.SIGTERM} == signal.sigpending()  # one more waits in the kernel
+        time.sleep(supervisor.SETTLE)
+        sup._handle_signals()
+        assert sent == [*some, signal.SIGUSR1] and not sup.held
+        assert [arrival.sig for arrival in sup.arrived] == [signal.SIGTERM]
+        for _ in range(1000):
+            signal.raise_signal(signal.SIGTERM)
+        assert sup.held == {signal.SIGTERM}
+        sup.status = 0  # the command has ended, and nobody has to be told of these
+        sup._handle_signals()
+        assert not sup.arrived and sup.held
+    finally:
+        sup._restore_signals()
+        blocked = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+        for sig, handler in usual.items():
+            signal.signal(sig, handler)
+    sup.writer.close()
+    assert not blocked and not ours  # the one in the kernel is not for the program around us
 
 
 def test_signals_that_come_while_others_are_passed_on_wait_for_the_next_turn(tmp_path, monkeypatch):
