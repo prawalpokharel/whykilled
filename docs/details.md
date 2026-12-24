@@ -213,8 +213,8 @@ pseudo-terminal for its own and has no job control: on macOS Ctrl-C does not rea
 it, and on Linux Ctrl-Z stops that and nothing continues it. With `--no-capture` there are no
 output lines in the report.
 
-Recording ends with the command. Processes that it leaves in the background are not sampled
-after that, and Python processes that start later do not load the sampler.
+Recording ends with the command. Python processes that it leaves in the background are sampled
+for about 5 seconds more at most, and those that start later do not load the sampler.
 
 ## What is recorded
 
@@ -277,28 +277,34 @@ A program can also send it to itself or to its own processes, so the report coun
 among the possible senders.
 
 **Memory watchdogs.** They go for the processes that hold the most memory, like the kernel's
-OOM killer. A SIGKILL while memory was short is put down to a watchdog only when the job held
-at least half of the memory in use on the host, or when its cgroup was at a limit of its own.
-Otherwise the report says that memory was short, gives the job's share of it, and says that a
-process sent it, with medium confidence at most. The two titles that end in "no memory
-pressure" lose that ending when memory was short or nearly so. A host swap that is nearly
-full while the job holds none of it lowers the confidence to medium.
+OOM killer, and some for those that hold the most swap. So a SIGKILL while memory was short is
+put down to a watchdog only when the job was a likely choice for one: when it held at least half
+of the memory in use on the host, when its cgroup was at a limit of its own or stalled on memory
+below one, when the host's swap was nearly full and the job held at least 5% of that swap, or
+when the job's share is not known. Otherwise the report says that memory was short, gives the
+job's share of it, and says that a process sent it, with medium confidence at most. The two
+titles that end in "no memory pressure" lose that ending when memory was short or nearly so. A
+host swap that is nearly full while the job holds less than 5% of it lowers the confidence to
+medium.
 
 **Records that just stop.** The rules for kills by the kernel's OOM killer are above, under
 "Kills that take whykilled too". When memory was short in any other way, the confidence is low,
-because a kill for memory fits as well as a SIGKILL to the whole container. The record is put
-down to a host out-of-memory kill only when the job held at least half of the memory in use,
-with medium confidence when the machine's count of such kills has risen since. When a record
-ends in the midst of a line, as a full disk leaves it, a cause that rests on its last entries
-gets low confidence, because whykilled may have run on for longer than the record shows. A stop
-signal less than a second before the end does not count as a stop request when the signs point
-to an out-of-memory kill, because systemd sends one then. whykilled itself can stand still on a
-machine that is short of memory. When the command's stacks go on for more than 3 seconds after
-whykilled's last entry, the report says that a stop request may be missing, and the confidence is
-low. When those of another process of the job do, the report says that whykilled was stopped and
-the job ran on. Its confidence is medium up to a minute, because whykilled may only have stood
-still for that long, and high after that. On macOS the report says the same of the command when
-its own stacks go on for more than a minute.
+because a kill for memory fits as well as a SIGKILL to the whole container. When the machine had
+almost no memory left, the report calls it a host out-of-memory kill, unless the job held less
+than half of the memory in use. The confidence in that is medium when there was such a kill on the
+machine within a minute, and low otherwise. When a record ends in the midst of a line, as a full
+disk leaves it, a cause that rests on its last entries gets low confidence, because whykilled may
+have run on for longer than the record shows. A stop signal less than a second before the end does
+not count as a stop request when the signs point to an out-of-memory kill, because systemd sends
+one then.
+
+whykilled itself can stand still on a machine that is short of memory. When the command's stacks
+go on for more than 3 seconds after whykilled's last entry, the report says that a stop request
+may be missing, and the confidence is low. When those of another process of the job go on for more
+than 5 seconds, or for longer where whykilled's samples had come late before, the report says that
+whykilled was stopped and the job ran on. Its confidence is medium up to a minute, because
+whykilled may only have stood still for that long, and high after that. On macOS the report says
+the same of the command when its own stacks go on for more than a minute.
 
 **Stop requests.** Stop requests less than 60 seconds apart count as one attempt to stop the
 job. An attempt counts as the first step of a stop and a kill only when its last request came
@@ -413,8 +419,9 @@ cannot be read gives a one-line error.
   stacks are missing for about a second. After the second time no more are taken, and the
   report says so. A crash in that second can write its traceback into a file of the program,
   if the program has opened about 250 files by then.
-- A Python started with `-I`, `-E` or `-S` ignores `PYTHONPATH` and is not sampled. The
-  report then says that no Python process loaded the hook.
+- A Python started with `-I` or `-E` ignores `PYTHONPATH`, and one started with `-S` loads no
+  `sitecustomize`. So they are not sampled, and the report says that no Python process loaded the
+  hook.
 - Signals that go straight to the command and that it catches or ignores are not
   recorded.
 - A signal that was ignored when whykilled started, as under `nohup` or in a background
@@ -456,17 +463,17 @@ first table gives the lowest and the highest result of these runs. The outputs a
 | the same, 100 frames deep | 59.6 to 81.6 µs | 43.7 to 51.0 µs |
 | one stack sample inside a CPU-bound job, everything included | 171 to 191 µs | 208 to 699 µs |
 | that at the default 10 samples per second | 0.17 to 0.19% of one core | 0.21 to 0.70% of one core |
-| CPU time of whole runs under `whykilled run`, against plain `python` | −0.2 to +0.9% | +0.8 to +2.5% |
+| CPU time of whole runs under `whykilled run`, against plain `python` | −0.2 to +1.0% | +0.8 to +2.5% |
 | the same comparison between two runs of plain `python` | −0.7 to +0.5% | −1.0 to +0.4% |
 | CPU per printed line, all processes: plain `python` | 1.6 to 2.1 µs | 1.2 to 1.3 µs |
-| the same under `whykilled run` | 7.5 to 9.4 µs | 4.5 to 4.9 µs |
-| the same under `whykilled run --keep-buffering` | 1.9 to 2.8 µs | 1.7 to 1.9 µs |
+| the same under `whykilled run` | 7.5 to 9.4 µs | 4.6 to 4.9 µs |
+| the same under `whykilled run --keep-buffering` | 2.0 to 2.8 µs | 1.7 to 2.0 µs |
 | one `os.fork()`: plain, beside the sampler | 0.4 to 0.5 ms, 1.4 to 1.8 ms | 0.5 to 0.6 ms, 15.6 to 16.4 ms |
 | start-up of `python -c pass`: plain, under `whykilled run` | 9 to 11 ms, 84 to 105 ms | 22 to 24 ms, 120 to 148 ms |
 | one memory sample of the supervisor, CPU | 329 to 466 µs | 46 to 53 µs |
 | memory of the supervisor | 18.6 to 18.7 MiB resident | 13.0 to 13.6 MiB physical footprint |
 | memory of its witness processes, one or two | 2.4 to 2.5 MiB private | 4.2 to 4.6 MiB physical footprint |
-| address space of an idle Python process: plain, beside the sampler | 16 MiB, 97 MiB | not measured |
+| address space of an idle Python process: plain, beside the sampler | 17 MiB, 97 MiB | not measured |
 
 **Stack samples.** A sample takes 21 to 42 µs to build and write. Inside a CPU-bound job it
 costs more, because the sampler has to take the interpreter lock from the job's main thread:
@@ -475,7 +482,7 @@ of the three runs. That was measured with the sampler switched on and off betwee
 slices of one job, at a stack every 0.001 s, and scaled to the default rate.
 `--stack-interval 0.5` takes a fifth as many samples.
 
-The CPU time of whole runs of 0.4 s changed by −0.2 to +0.9% on Linux and by +0.8 to +2.5%
+The CPU time of whole runs of 0.4 s changed by −0.2 to +1.0% on Linux and by +0.8 to +2.5%
 on macOS under `whykilled run`. The interval includes 0 in five of the six runs.
 
 **Output.** A job that prints a line per step pays more: the job's stdout becomes
@@ -498,18 +505,17 @@ of them:
 | Linux, 3 busy threads | 8 to 9 | 0.9 to 1.4 s, 2.6 s | −1.3 to +3.0% |
 | Linux, 1 busy thread, a system call every 93 to 108 µs | 2 to 4 | 2.0 to 2.9 s, 5.0 s | −7.4 to −6.2% |
 | Linux, 1 busy thread, a system call every 10 to 11 µs | 47 to 48 | 0.1 s, 0.4 s | −1.1 to +2.1% |
-| macOS, 1 busy thread | 20 | 0.3 s, 0.4 s | −0.6 to +2.4% |
-| macOS, 2 busy threads | 20 | 0.3 to 0.4 s, 0.5 s | −2.2 to 0.0% |
+| macOS, 1 busy thread | 20 | 0.3 to 0.4 s, 0.4 s | −0.6 to +2.4% |
+| macOS, 2 busy threads | 20 | 0.4 s, 0.5 s | −2.2 to 0.0% |
 | macOS, 3 busy threads | 16 to 18 | 0.5 s, 0.7 s | −3.3 to +2.4% |
 | macOS, 1 busy thread, a system call every 99 to 107 µs | 22 to 24 | 0.3 s, 0.4 s | −5.8 to +2.0% |
-| macOS, 1 busy thread, a system call every 9 to 12 µs | 25 to 26 | 0.2 to 0.3 s, 0.3 s | −1.2 to +2.5% |
+| macOS, 1 busy thread, a system call every 9 to 12 µs | 25 to 26 | 0.3 s, 0.3 s | −1.2 to +2.5% |
 
 Two or three busy threads hand the lock to each other, and the sampler waits longer for its
-turn. A thread that makes a short system call every 93 to 108 µs gives the lock up for so
-short a time that the sampler wakes up too late, again and again. On Linux the sampler then
-got 2 to 4 of 50 stacks, and the last one could be 5.0 s old. Most of these system calls had
-to wake the sampler as well, and the job got less done. `--stack-interval 0` runs a job
-without the sampler.
+turn. On Linux a thread that makes a short system call every 93 to 108 µs gives the lock up
+for so short a time that the sampler wakes up too late, again and again. The sampler then
+got 2 to 4 of 50 stacks, in the worst run none for 5.0 s, and the job got less done.
+`--stack-interval 0` runs a job without the sampler.
 
 These are the runs one by one, with the system call every 93 to 108 µs:
 

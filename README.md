@@ -210,13 +210,13 @@ other container, so `whykilled why` waits to see whether the record still grows.
 | Reported cause | What it rests on |
 | --- | --- |
 | cgroup out-of-memory kill | an `oom_kill` counter rose as the job died, and the job's cgroup or a parent of it reached its memory limit |
-| host out-of-memory kill | an `oom_kill` counter rose as the job died, no cgroup limit was reached, and the machine was nearly out of memory, or every cgroup that could have a limit is visible |
+| host out-of-memory kill | an `oom_kill` counter rose as the job died, no cgroup limit was reached, and the machine was nearly out of memory, or every cgroup that could have a limit is visible. Where no counter can be read, as on macOS: SIGKILL while memory was running out, with low confidence |
 | out-of-memory kill (the limit that was hit is not visible from here) | an `oom_kill` counter rose as the job died, and neither a limit that was reached nor a shortage of the machine shows |
 | stop request, then SIGKILL after the grace period | whykilled received a stop signal, the command got it, and SIGKILL followed within 15 minutes |
 | stopped on request | whykilled received a stop signal, and the command left by itself within 2 minutes, unless its output or exit code points to an error of its own ([docs/details.md] has the rules) |
 | CPU time limit of the process | SIGKILL when the command had used up its hard CPU time limit, as set by `ulimit -t` (Linux) |
 | SIGKILL sent by a process, with no memory pressure | SIGKILL with no stop request and no OOM kill of the command, while memory was not short |
-| SIGKILL sent by a process while memory was running out | the same, with memory short, and the job held at least half of the memory in use or its cgroup was at its own limit: a userspace watchdog such as systemd-oomd is the likely sender |
+| SIGKILL sent by a process while memory was running out | the same, with memory short, and the job a likely choice for a userspace watchdog such as systemd-oomd ([docs/details.md] has the rules) |
 | everything was stopped at once, with no warning and no memory pressure | the record ends with no exit entry and no stop request |
 | whykilled was stopped with no warning | the same, where nothing shows whether the command stopped with whykilled |
 | whykilled was stopped, but the job ran on | the record ends with no exit entry, and the command is still running, or a Python process of the job wrote stack samples or exited after whykilled stopped |
@@ -254,7 +254,7 @@ and what to check next. [docs/details.md] has the rules.
   it before the job starts. `python3 -E -m whykilled run -- ...`, with the Python that
   whykilled is installed in, does without that variable, and the job still gets it.
 - whykilled runs in the job's cgroup, and its memory counts against the limit: 19 MiB for
-  itself and 2 MiB for an idle copy of itself in the recorded Linux runs.
+  itself and 2.4 to 2.5 MiB for an idle copy of itself in the recorded Linux runs.
 
 [docs/details.md] has the rest: how signals, terminals and output are handled, what is
 recorded, and more limits.
@@ -263,15 +263,14 @@ recorded, and more limits.
 
 In three runs on GitHub's Linux runners, 10 stacks per second cost a CPU-bound job 0.17 to
 0.19% of one core, and 0.21 to 0.70% on its macOS runners. The 95% intervals on macOS reach
-from −0.1 to 1.4%. The CPU time of whole runs changed by −0.2 to +0.9% on Linux and by +0.8
+from −0.1 to 1.4%. The CPU time of whole runs changed by −0.2 to +1.0% on Linux and by +0.8
 to +2.5% on macOS. Starting a job took 75 to 94 ms longer on Linux and 99 to 125 ms on
 macOS, and a printed line cost 3 to 7 µs more CPU time.
 
-One kind of job pays more: a loop with a short system call every 93 to 108 µs. The sampler
-kept waiting for the interpreter lock there and was woken at most of these calls. On Linux
-the loop got 6 to 7% less done. On macOS the work done changed by −5.8 to +2.0%, and the 95%
-intervals of all three runs include 0. [docs/details.md] has the tables and how this was
-measured.
+On Linux one kind of job pays more: a loop with a short system call every 93 to 108 µs. The
+sampler kept waiting for the interpreter lock there, and the loop got 6 to 7% less done. On
+macOS the work done changed by −5.8 to +2.0%, and the 95% intervals of all three runs
+include 0. [docs/details.md] has the tables and how this was measured.
 
 ## macOS
 
