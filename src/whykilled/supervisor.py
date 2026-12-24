@@ -97,9 +97,8 @@ KEEP_DEAD_PROCESSES = 32  # stack files of exited Python processes kept per run
 REPORT_LINES = 5  # output lines in the report printed at the end of a run
 TERMINAL_CHECK = 0.5  # seconds between looks at the terminal's size and foreground group
 SETTLE = 0.05  # seconds in which a sender that goes from process to process is done
-# How many signals of one kind can wait to be passed on. `while kill $pid; do :; done` sends
-# more than a process can take, and it does nothing else then. So whykilled blocks that kind of
-# signal while this many wait. The kernel keeps one more for it and drops the rest.
+# How many signals of one kind can wait to be passed on. The kernel keeps one more, and drops
+# the others that `while kill $pid; do :; done` sends.
 WAITING = 5
 STALL = 2.0  # seconds a reader may take nothing before a stopped job stops waiting for it
 PIPE_MAX = 1 << 20  # bytes: the most that a pipe holds
@@ -286,7 +285,7 @@ class Supervisor:
         self.witnesses: Witnesses | None = None
         self.arrived: list[_Arrival] = []  # signals still to be recorded or passed on
         self.received = 0
-        self.held: set[int] = set()  # blocked for now, see WAITING
+        self.held: set[int] = set()  # blocked for now, see _on_signal()
         self.stop_asked = False
         self.spare: mmap.mmap | None = None  # see SPARE
         self.interrupted = False  # the command was ended by SIGINT, as after Ctrl-C
@@ -514,14 +513,22 @@ class Supervisor:
 
     def _on_signal(self, signum: int, frame: object) -> None:
         """Only take note of the signal. The wakeup descriptor ends select(), and the loop
-        deals with it, also with one that came before the command was started."""
+        deals with it, also with one that came before the command was started.
+
+        Signals can come faster than a process can run a handler for each, and it does nothing
+        else then. So this kind of signal is blocked from here on. The loop fetches those that
+        come next, and unblocks it when there are none.
+        """
         if self.spare is not None and signum in GIVE_BACK:
             # The mapping stays: to take it away can take memory, and this never does.
             self.spare.madvise(mmap.MADV_DONTNEED)
             if signum == REHEARSAL:
                 return
-        # Each signal of a flood would interrupt this for the one before it, without end.
         signal.pthread_sigmask(signal.SIG_BLOCK, (signum,))
+        self.held.add(signum)
+        self._note_signal(signum)
+
+    def _note_signal(self, signum: int) -> None:
         self.received += 1
         self.arrived.append(
             _Arrival(
@@ -532,13 +539,17 @@ class Supervisor:
                 number=self.received,
             )
         )
-        if self._enough(signum):
-            self.held.add(signum)
-        else:
-            signal.pthread_sigmask(signal.SIG_UNBLOCK, (signum,))
 
-    def _enough(self, signum: int) -> bool:
-        return sum(arrival.sig == signum for arrival in self.arrived) >= WAITING
+    def _fetch_signals(self) -> None:
+        """Afterwards each kind that is still blocked has some that wait to be passed on, and the
+        loop comes back for them."""
+        for sig in tuple(self.held):
+            while sum(arrival.sig == sig for arrival in self.arrived) < WAITING:
+                if sig not in signal.sigpending():
+                    self._release((sig,))
+                    break
+                signal.sigwait((sig,))  # takes it
+                self._note_signal(sig)
 
     def _release(self, signals: Collection[int]) -> None:
         self.held.difference_update(signals)  # first: the handler can run in the next line
@@ -551,6 +562,7 @@ class Supervisor:
         signals one process after the other has reached the witnesses as well.
         """
         assert self.writer is not None
+        self._fetch_signals()
         for arrival in self.arrived:
             if arrival.noted:
                 continue
@@ -571,13 +583,11 @@ class Supervisor:
                     self.writer.event("counted", n=arrival.number, kills=self.probe.oom_counts())
         if self.status is not None:
             self.arrived.clear()  # there is nobody left to pass them on to
-            return
         for _ in range(len(self.arrived)):  # and not those that come meanwhile
             if self.arrived[0].due > time.monotonic():
                 break
             self._pass_on(self.arrived.pop(0))
-        if self.held:
-            self._release([sig for sig in tuple(self.held) if not self._enough(sig)])
+        self._fetch_signals()
 
     def _scope(self, arrival: _Arrival) -> str | None:
         """Whom a signal was sent to.

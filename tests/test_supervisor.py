@@ -224,8 +224,9 @@ def passing_on(tmp_path, monkeypatch, witnesses, own_group, early=False, tty=Fal
     return [(how, pid) for how, pid, _sig in sent], passed
 
 
-def test_only_some_signals_of_one_kind_wait_to_be_passed_on(tmp_path, monkeypatch):
-    # `while kill $pid; do :; done` sends more than whykilled can pass on.
+@pytest.fixture
+def receiver(tmp_path, monkeypatch):
+    """A supervisor that takes the signals of this process, and what it has passed on."""
     ours: list[int] = []
     usual = {
         sig: signal.signal(sig, lambda signum, frame: ours.append(signum))
@@ -237,29 +238,50 @@ def test_only_some_signals_of_one_kind_wait_to_be_passed_on(tmp_path, monkeypatc
     monkeypatch.setattr(sup, "_send", lambda sig, group: sent.append(sig) or True)
     sup._install_signals()
     try:
-        for _ in range(1000):
-            signal.raise_signal(signal.SIGTERM)
-        signal.raise_signal(signal.SIGUSR1)
-        some = [signal.SIGTERM] * supervisor.WAITING
-        assert [arrival.sig for arrival in sup.arrived] == [*some, signal.SIGUSR1]
-        assert sup.held == {signal.SIGTERM} == signal.sigpending()  # one more waits in the kernel
-        time.sleep(supervisor.SETTLE)
-        sup._handle_signals()
-        assert sent == [*some, signal.SIGUSR1] and not sup.held
-        assert [arrival.sig for arrival in sup.arrived] == [signal.SIGTERM]
-        for _ in range(1000):
-            signal.raise_signal(signal.SIGTERM)
-        assert sup.held == {signal.SIGTERM}
-        sup.status = 0  # the command has ended, and nobody has to be told of these
-        sup._handle_signals()
-        assert not sup.arrived and sup.held
+        yield sup, sent
     finally:
         sup._restore_signals()
         blocked = signal.pthread_sigmask(signal.SIG_BLOCK, ())
         for sig, handler in usual.items():
             signal.signal(sig, handler)
-    sup.writer.close()
-    assert not blocked and not ours  # the one in the kernel is not for the program around us
+        sup.writer.close()
+    assert not blocked and not ours  # one that still waited is not for the program around us
+
+
+def test_a_second_signal_of_a_kind_waits_until_the_loop_fetches_it(receiver):
+    sup, sent = receiver
+    for sig in (signal.SIGTERM, signal.SIGTERM, signal.SIGUSR1, signal.SIGTERM):
+        signal.raise_signal(sig)
+    assert [arrival.sig for arrival in sup.arrived] == [signal.SIGTERM, signal.SIGUSR1]
+    sup._handle_signals()
+    three = [signal.SIGTERM, signal.SIGUSR1, signal.SIGTERM]
+    assert [arrival.sig for arrival in sup.arrived] == three and not sup.held
+    signal.raise_signal(signal.SIGTERM)
+    time.sleep(supervisor.SETTLE)
+    sup._handle_signals()
+    assert sent == [*three, signal.SIGTERM] and not sup.arrived and not sup.held
+
+
+def test_only_some_signals_of_one_kind_wait_to_be_passed_on(receiver, monkeypatch):
+    # `while kill $pid; do :; done` sends more than whykilled can pass on.
+    sup, sent = receiver
+    note = sup._note_signal
+
+    def and_the_next_one_is_there(sig: int) -> None:
+        note(sig)
+        signal.raise_signal(sig)
+
+    monkeypatch.setattr(sup, "_note_signal", and_the_next_one_is_there)
+    signal.raise_signal(signal.SIGTERM)
+    some = [signal.SIGTERM] * supervisor.WAITING
+    for turn in range(3):
+        sup._handle_signals()
+        assert sent == turn * some
+        assert [arrival.sig for arrival in sup.arrived] == some and sup.held == {signal.SIGTERM}
+        time.sleep(supervisor.SETTLE)
+    sup.status = 0  # the command has ended
+    sup._handle_signals()
+    assert sent == 2 * some
 
 
 def test_signals_that_come_while_others_are_passed_on_wait_for_the_next_turn(tmp_path, monkeypatch):

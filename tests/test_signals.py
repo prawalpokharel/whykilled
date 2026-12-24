@@ -116,16 +116,16 @@ def test_a_timer_that_was_set_before_whykilled_started_goes_on_to_the_job(base, 
 
 
 def test_signals_without_a_pause_do_not_keep_whykilled_from_ending(base):
-    # `while kill $pid; do :; done` waits for a process to be gone.
     job = "trap '' TERM; echo ready; sleep 0.5; exit 7"
     proc = start_cli("run", "--", "sh", "-c", job, base=base, start_new_session=True)
     try:
         read_line(proc, "ready")
-        until = time.monotonic() + 60
-        while proc.poll() is None and time.monotonic() < until:
-            for _ in range(100):  # it is not gone for the kernel before poll() has seen its end
-                os.kill(proc.pid, signal.SIGTERM)
-        assert proc.poll() == 7
+        until_it_is_gone = 'while kill "$0" 2>/dev/null; do :; done'
+        with subprocess.Popen(["sh", "-c", until_it_is_gone, str(proc.pid)]) as sender:
+            try:
+                assert proc.wait(60) == 7
+            finally:
+                sender.kill()
     finally:
         with contextlib.suppress(ProcessLookupError):
             proc.kill()
