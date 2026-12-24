@@ -351,6 +351,15 @@ def own_temp_folder(tmp_path, monkeypatch):
     monkeypatch.setenv("TMPDIR", str(path))
 
 
+@pytest.fixture(autouse=True)
+def own_blocked_signals():
+    """whykilled's signal handler leaves the signal blocked, for the loop to fetch the next one.
+    A test that calls it without a loop must not hand that on to the tests and programs after it."""
+    blocked = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    yield
+    signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+
+
 @pytest.fixture
 def base(tmp_path):
     path = tmp_path / "records"

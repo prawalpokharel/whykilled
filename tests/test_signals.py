@@ -116,19 +116,19 @@ def test_a_timer_that_was_set_before_whykilled_started_goes_on_to_the_job(base, 
 
 
 A_BUSY_WHYKILLED = """
-import resource, sys, time
+import os, sys, time
 from pathlib import Path
 from whykilled.cli import main
 from whykilled.probes import Probe
 
 def busy(self, pid):
+    if time.process_time() >= 1.5:
+        Path(sys.argv[-1]).touch()  # whykilled has passed its signals on since the last sample
     while time.process_time() < 1.5:
-        pass
-    Path(sys.argv[-1]).touch()
+        os.stat("/")  # macOS does not see the limit reached in a loop that asks only for the time
     return sample(self, pid)
 
 sample, Probe.sample = Probe.sample, busy
-resource.setrlimit(resource.RLIMIT_CPU, (1, resource.getrlimit(resource.RLIMIT_CPU)[1]))
 sys.exit(main())
 """
 
@@ -136,10 +136,11 @@ sys.exit(main())
 def test_a_limit_on_cpu_time_counts_for_the_job_and_not_for_whykilled(base, tmp_path):
     # The kernel counts for each process, and sent whykilled a SIGXCPU for its own use. The job,
     # which had used next to nothing, got that passed on.
-    job = 'while [ ! -e "$0" ]; do sleep 0.05; done; sleep 0.3; ulimit -St; exit 5'
+    job = 'while [ ! -e "$0" ]; do sleep 0.05; done; ulimit -St; exit 5'
     whykilled = [PY, script(tmp_path, A_BUSY_WHYKILLED, "busy.py")]
+    limited = ["sh", "-c", 'ulimit -St 1; exec "$@"', "sh", *whykilled]
     done = subprocess.run(
-        [*whykilled, "run", "--", "sh", "-c", job, str(tmp_path / "busy")],
+        [*limited, "run", "--", "sh", "-c", job, str(tmp_path / "busy")],
         env=dict(os.environ, WHYKILLED_DIR=str(base)),
         stdin=subprocess.DEVNULL,
         capture_output=True,
