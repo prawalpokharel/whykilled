@@ -23,12 +23,11 @@ from pathlib import Path
 
 import pytest
 
-from conftest import cli, processes, read_line, start_cli, wait_for, why_json
+from conftest import LINUX, cli, processes, read_line, start_cli, wait_for, why_json
 from whykilled.process import _fit_mac
 from whykilled.record import list_runs, load_record, pid_alive
 
 PY = sys.executable
-LINUX = sys.platform.startswith("linux")
 
 COUNTS = """
 import os, signal, sys, time
@@ -75,6 +74,64 @@ def test_a_signal_reaches_the_job_once(base, tmp_path, target):
     run = load_record(list_runs(base)[-1])
     assert [ev["name"] for ev in run.all("signal")] == ["SIGUSR1"]
     assert [ev["to"] for ev in run.all("passed")] == ["command" if target == "pid" else "group"]
+
+
+@pytest.mark.parametrize("name", ["ALRM", "XCPU"])
+def test_the_signals_of_a_time_limit_reach_the_job(base, name):
+    # Perl's `alarm 60; exec @ARGV` sends the first one, and a batch system the other.
+    job = f"trap 'echo got; exit 5' {name}; echo ready; while :; do sleep 0.05; done"
+    proc = start_cli("run", "--", "sh", "-c", job, base=base, start_new_session=True)
+    read_line(proc, "ready")
+    os.kill(proc.pid, getattr(signal, f"SIG{name}"))
+    out, err = proc.communicate(timeout=60)
+    assert (proc.returncode, out) == (5, "got\n"), err
+    assert f"whykilled received SIG{name}" in " ".join(why_json(base)["evidence"])
+
+
+WITH_A_TIMER = """
+import os, signal, sys
+signal.setitimer(signal.ITIMER_REAL, float(sys.argv[1]))
+os.execv(sys.argv[2], sys.argv[2:])
+"""
+
+
+def test_a_timer_that_was_set_before_whykilled_started_goes_on_to_the_job(base, tmp_path):
+    # It ended whykilled, as SIGALRM does by default, and the job with it: also one that has a
+    # handler for it, or that stops the timer because it sets one of its own.
+    code = "import signal; print('left', signal.setitimer(signal.ITIMER_REAL, 0)[0], flush=True)"
+    started = time.monotonic()
+    done = subprocess.run(
+        [PY, script(tmp_path, WITH_A_TIMER, "timer.py"), "3600", *cli("run", "--", PY, "-c", code)],
+        env=dict(os.environ, WHYKILLED_DIR=str(base)),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    spent = time.monotonic() - started
+    assert done.returncode == 0, done.stderr
+    assert 3600 - spent - 1 <= float(done.stdout.split()[1]) <= 3600
+    (timer,) = load_record(list_runs(base)[-1]).all("timer")
+    assert 3600 - spent - 1 <= timer["left"] <= 3600
+
+
+def test_signals_without_a_pause_do_not_keep_whykilled_from_ending(base):
+    # `while kill $pid; do :; done` waits for a process to be gone.
+    job = "trap '' TERM; echo ready; sleep 0.5; exit 7"
+    proc = start_cli("run", "--", "sh", "-c", job, base=base, start_new_session=True)
+    try:
+        read_line(proc, "ready")
+        until = time.monotonic() + 60
+        while proc.poll() is None and time.monotonic() < until:
+            for _ in range(100):  # it is not gone for the kernel before poll() has seen its end
+                os.kill(proc.pid, signal.SIGTERM)
+        assert proc.poll() == 7
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        proc.communicate(timeout=60)
+    run = load_record(list_runs(base)[-1])
+    assert run.first("exit")["code"] == 7 and len(run.all("signal")) > 1
 
 
 SLEEPER = """

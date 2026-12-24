@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import itertools
 import mmap
 import os
 import signal
@@ -101,6 +102,21 @@ def test_a_group_the_parent_made_first_does_not_stop_the_command(monkeypatch):
     assert (code, printed) == (0, "True\n")
 
 
+def test_a_timer_goes_to_the_command():
+    # exec() keeps a timer, and fork() does not pass it on.
+    code = "import signal; print(signal.getitimer(signal.ITIMER_REAL)[0])"
+    for timer, low, high in ((None, 0.0, 0.0), ((3600.0, 0.0), 3000.0, 3600.0)):
+        out_r, out_w = os.pipe()
+        more = {} if timer is None else {"timer": timer}
+        pid = spawn([sys.executable, "-c", code], dict(os.environ), stdout=out_w, **more)
+        os.close(out_w)
+        with os.fdopen(out_r) as out:
+            assert low <= float(out.read()) <= high
+        assert os.waitpid(pid, 0)[1] == 0
+    pid = spawn(["sleep", "60"], dict(os.environ), timer=(0.05, 0.0))
+    assert os.WTERMSIG(os.waitpid(pid, 0)[1]) == signal.SIGALRM
+
+
 def test_a_group_that_cannot_be_made_still_stops_the_command(monkeypatch):
     def refused(pid: int, pgid: int) -> None:
         raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
@@ -188,6 +204,38 @@ def passing_on(tmp_path, monkeypatch, witnesses, own_group, early=False, tty=Fal
     (arrived,), (passed,) = rec.all("signal"), rec.all("passed")
     assert arrived["n"] == passed["n"] and arrived["name"] == "SIGTERM"
     return [(how, pid) for how, pid, _sig in sent], passed
+
+
+def test_only_some_signals_of_one_kind_wait_to_be_passed_on():
+    # `while kill $pid; do :; done` sends more than whykilled can pass on.
+    sup = Supervisor(Options(argv=["true"]))
+    for _ in range(1000):
+        sup._on_signal(signal.SIGTERM, None)
+    sup._on_signal(signal.SIGUSR1, None)
+    kinds = [arrival.sig for arrival in sup.arrived]
+    assert kinds == [signal.SIGTERM] * supervisor.WAITING + [signal.SIGUSR1]
+    assert sup.received == sup.arrived[-1].number == 1001
+
+
+def test_signals_that_come_while_others_are_passed_on_wait_for_the_next_turn(tmp_path, monkeypatch):
+    # whykilled went on for as long as they came, and did not see that the command had ended.
+    sup = Supervisor(Options(argv=["true"]))
+    sup.writer, sup.child_pid = RunWriter(tmp_path), COMMAND
+    sent: list[int] = []
+
+    def kill(pid: int, sig: int) -> None:
+        sent.append(pid)
+        assert len(sent) <= 3, "it does not come to an end"
+        sup._on_signal(signal.SIGTERM, None)
+
+    monkeypatch.setattr(os, "kill", kill)
+    clock = itertools.count(100.0)
+    monkeypatch.setattr(supervisor.time, "monotonic", lambda: next(clock))
+    for _ in range(3):
+        sup._on_signal(signal.SIGTERM, None)
+    sup._handle_signals()
+    assert sent == [COMMAND] * 3 and len(sup.arrived) == 3
+    sup.writer.close()
 
 
 TO_COMMAND, TO_GROUP = ("pid", COMMAND), ("group", COMMAND)

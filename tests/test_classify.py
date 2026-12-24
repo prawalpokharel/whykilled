@@ -447,10 +447,10 @@ def test_oom_seen_only_in_the_machine_wide_counter():
 SCOPE = "/system.slice/run-r1.scope"
 
 
-def in_a_scope(where="exit", dying=True, line=None, kills=0, last=ROOMY, **meta):
+def in_a_scope(where="exit", dying=True, line=None, last=ROOMY, **meta):
     """`whykilled run -- systemd-run --scope -p MemoryMax=... job`: the kernel kills the command
     for memory at 10 s, in a cgroup that is not whykilled's. The record has the path of that
-    cgroup from the exit or from the samples, or from nowhere."""
+    cgroup from the exit or from the samples."""
     b = RecordBuilder(kernel_log="readable" if line else "Permission denied", **meta)
     b.baseline(cg=cg(20 * MIB, 512 * MIB), host=host(8 * GIB))
     steady(b, until=9.0, limit=512 * MIB, host_reading=host(8 * GIB))
@@ -463,26 +463,61 @@ def in_a_scope(where="exit", dying=True, line=None, kills=0, last=ROOMY, **meta)
     if line:
         b.kmsg(10.01, line)
     b.exit(10.2, signal=9, **({"apart": SCOPE} if where == "exit" else {}))
-    return b.final(cg=cg(20 * MIB, 512 * MIB, oom_kill=kills), host=risen)
+    return b.final(cg=cg(20 * MIB, 512 * MIB), host=risen)
 
 
-@pytest.mark.parametrize("where", ["exit", "samples", "nowhere"])
-def test_an_oom_kill_of_a_command_in_a_cgroup_of_its_own(where):
-    d = classify(in_a_scope(where).build())
+@pytest.mark.parametrize("dying", [True, None])  # None: it was gone before that was read
+@pytest.mark.parametrize("where", ["exit", "samples"])
+def test_an_oom_kill_of_a_command_in_a_cgroup_of_its_own(where, dying):
+    d = classify(in_a_scope(where, dying=dying).build())
     assert d.cause == "oom-unattributed" and d.confidence == "medium"
-    assert "ran in its own cgroup" in d.summary and "is the usual reason" in d.summary
+    other = f"ran in another cgroup ({SCOPE}) than the one that whykilled was started in"
+    assert other in d.summary and "is the usual reason" in d.summary
     assert "so the memory limit there is not in the record" in d.summary
     assert "/proc/vmstat oom_kill rose from 0 to 1" in text_of(d)
-    assert "the command had been sent SIGKILL by then" in text_of(d)
+    assert ("the command had been sent SIGKILL by then" in text_of(d)) is bool(dying)
     assert "512.0 MiB" not in text_of(d)  # the limit of whykilled's cgroup is no part of this
-    assert any("the command ran in: whykilled was in another one" in item for item in d.unseen)
+    assert f"{other}, which did not count that kill" in text_of(d)
+    assert any(f"limit of {SCOPE}, the cgroup that the command" in item for item in d.unseen)
     assert "systemd-run --scope -p MemoryMax=2G whykilled run" in d.checks[0]
-    assert (SCOPE in d.summary) is (where != "nowhere")
-    if where != "nowhere":
-        assert f"({SCOPE}): whykilled's cgroup did not count that kill" in text_of(d)
-    # Whether the command had been sent SIGKILL can be missing: it was gone soon after.
-    d = classify(in_a_scope(where, dying=None).build())
-    assert d.cause == ("sigkill" if where == "nowhere" else "oom-unattributed")
+
+
+def beside_a_foreign_kill(where="samples", stopped=False, ended=True):
+    """The command is killed with SIGKILL at 10 s and needs a while to be gone. The kernel kills
+    a process of another cgroup then. The record says so in a sample, at the exit or nowhere."""
+    within = {"within": True}
+    b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
+    steady(b)
+    if stopped:
+        b.signal(7.0, "SIGTERM")
+    risen = {**ROOMY, "oom_kill": 1}
+    more = within if where == "samples" else {}
+    b.sample(10.5, mem=60 * MIB, cg=cg(80 * MIB), host=risen, dying=True, **more)
+    b.sample(11.0, mem=60 * MIB, cg=cg(80 * MIB), host=risen)
+    if ended:
+        b.exit(11.4, signal=9, **(within if where == "exit" else {}))
+        b.final(cg=cg(20 * MIB), host=risen)
+    return classify(b.build())
+
+
+@pytest.mark.parametrize("where", ["samples", "exit"])
+def test_an_oom_kill_elsewhere_while_the_command_was_dying_is_not_the_cause(where):
+    d = beside_a_foreign_kill(where)
+    assert d.cause == "sigkill" and d.confidence == "high"
+    assert "shows no out-of-memory kill of this job, no sign of memory running out" in d.summary
+    assert "The kernel killed another process then, outside of this cgroup" in text_of(d)
+    d = beside_a_foreign_kill(where, stopped=True)
+    assert d.cause == "term-then-kill" and d.confidence == "high"
+    d = beside_a_foreign_kill(ended=False)  # and whykilled was killed as well
+    assert d.cause == "vanished"
+
+
+def test_an_oom_kill_elsewhere_while_a_command_in_an_unknown_cgroup_was_dying():
+    # cgroup v1 does not tell in which cgroup a process was that has ended.
+    for stopped, cause in ((False, "sigkill"), (True, "term-then-kill")):
+        d = beside_a_foreign_kill(where=None, stopped=stopped)
+        assert d.cause == cause and d.confidence == "medium"
+        assert "If it had left whykilled's cgroup by then, that kill may have been" in text_of(d)
 
 
 def test_an_oom_kill_in_a_cgroup_of_its_own_with_more_to_go_by():
@@ -493,12 +528,10 @@ def test_an_oom_kill_in_a_cgroup_of_its_own_with_more_to_go_by():
     assert any("systemd-run --scope" in item for item in d.checks)
     d = classify(in_a_scope(last=host(40 * MIB)).build())
     assert d.cause == "oom-host" and "a limit there would not show here" in d.summary
+    assert f"The command ran in another cgroup ({SCOPE}) than the one that" in d.summary
     # Another process of the machine was killed, and the command was not.
     line = "Out of memory: Killed process 31337 (chrome) total-vm:9kB"
     assert classify(in_a_scope(dying=False, line=line).build()).cause == "sigkill"
-    # With a count in whykilled's own cgroup, the command was in there.
-    d = classify(in_a_scope("nowhere", kills=1).build())
-    assert "ran in its own cgroup" not in d.summary
 
 
 def test_a_command_in_a_cgroup_of_its_own_that_a_process_killed():
@@ -1006,7 +1039,7 @@ def test_other_signals_before_a_kill_are_listed():
     d = classify(saved.exit(10.0, signal=9).final(cg=cg(30 * MIB), host=ROOMY).build())
     assert d.cause == "sigkill" and d.confidence == "high"
     for text, what in ((text_of(gone), "end"), (text_of(d), "kill")):
-        assert "no signal reached whykilled" not in text
+        assert "recorded no signal" not in text
         assert f"whykilled passed no stop request on before the {what}" in text
         assert "whykilled received SIGUSR1" in text
 
@@ -1081,7 +1114,7 @@ def test_sigkill_on_linux_with_counters():
     assert "memory.events oom_kill stayed at 0 from the start to after the end" in text_of(d)
     assert "/proc/vmstat oom_kill stayed at 0" in text_of(d)
     assert "memory.max is 256.0 MiB; memory.current was 80.0 MiB (31%)" in text_of(d)
-    assert "no signal reached whykilled before the kill" in text_of(d)
+    assert "whykilled recorded no signal before the kill" in text_of(d)
     assert any(KILL_UNSEEN in item for item in d.unseen)
 
 
@@ -1341,6 +1374,29 @@ def test_a_record_that_cannot_tell_whether_the_job_ran_on_still_shows_memory_run
     assert any("systemd-oomd" in item for item in d.checks)
 
 
+def test_what_came_while_whykilled_stood_still_is_not_in_the_record():
+    # A machine short of memory gave whykilled no CPU time, or the kernel kept it waiting. The
+    # job went on, and SIGTERM and SIGKILL may have come in that time.
+    def run(until, reading=ROOMY):
+        b = steady(RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY), host_reading=reading)
+        b.py[100] = stack_samples(100, [1.0, 5.0, until])
+        return classify(b.build())
+
+    d = run(16.0)
+    assert d.cause == "vanished" and d.confidence == "low"
+    assert d.title == "everything was stopped at once"
+    assert "There was no stop request in the record before it" in d.summary
+    assert "But whykilled wrote nothing in its last 6.00 s, so a stop request" in d.summary
+    assert "although the job ran on: a signal that came then is not in the record" in text_of(d)
+    assert "recorded no signal" not in text_of(d)
+    d = run(16.0, host(4 * GIB, psi=71.0))
+    assert d.cause == "vanished" and "with no stop request in the record before it" in d.summary
+    assert "wrote nothing in its last 6.00 s" in d.summary
+    d = run(11.0)  # no longer than it takes between two samples
+    assert d.confidence == "medium" and "with no warning" in d.title
+    assert "wrote nothing" not in d.summary + text_of(d)
+
+
 def test_everything_vanished_on_a_host_with_full_swap_that_the_job_did_not_hold():
     b = RecordBuilder().baseline(cg=cg(20 * MIB, None, swap=0), host=SWAP_FULL)
     steady(b, usage=15 * MIB, limit=None, host_reading=SWAP_FULL, swap=0)
@@ -1553,6 +1609,14 @@ def test_the_kernel_log_clears_the_oom_killer_when_it_killed_others(monkeypatch)
         "the kernel log says whom it killed: pid 31337 (chrome). Neither the command nor "
         "whykilled is among them" in text_of(d)
     )
+    # The names are those of the kills that can have to do with the end.
+    more = [(900.0, killed(4711, "cc1plus")), (900.5, killed(4712, "cc1plus"))]
+    d = later(here(monkeypatch, 3, killed(31337, "chrome"), *more), 1000.0)
+    assert d.cause == "vanished" and "cc1plus" not in text_of(d)
+    assert (
+        "the kernel log says whom it killed within a minute of the last sample: pid 31337 "
+        "(chrome). Neither the command nor whykilled is among them. It killed 2 more later"
+    ) in text_of(d)
     # A line is missing, so the other kill can have been that of the command.
     d = later(here(monkeypatch, 2, killed(31337, "chrome")))
     assert d.cause == "oom-cgroup" and "chrome" not in text_of(d)
@@ -1581,6 +1645,19 @@ def test_a_process_id_that_was_used_again_is_not_that_of_the_run(monkeypatch, wh
     assert later(b, week).cause == "vanished"
     b.samples[-1]["slept"] = 1190.0
     assert later(b, week).cause == "oom-cgroup"
+
+
+def test_after_weeks_the_clock_of_the_kernel_log_is_as_far_off_as_ntp_has_moved_it(monkeypatch):
+    # The counter has two kills since the last sample, and the log one of them and one from
+    # three minutes earlier: a line is missing. After 30 days the clocks can be 20 min apart,
+    # but the record says that it is 0.2 s here.
+    monkeypatch.setattr(RecordBuilder, "UP", 30 * 86400.0)
+    log = [(-180.0, killed(100, "cron")), killed(31337, "chrome")]
+    for drift, named in ((None, True), (0.2, False), (-0.2, False), (400.0, True)):
+        b = here(monkeypatch, 2, *log)
+        if drift is not None:
+            b.samples[-1]["drift"] = drift
+        assert ("names pid 100 (cron)" in text_of(later(b))) is named, drift
 
 
 def test_an_old_oom_kill_of_a_worker_is_not_why_a_run_left_no_end(monkeypatch):
@@ -1627,12 +1704,15 @@ def test_without_a_cgroup_the_record_can_stop_with_the_machine_s_kill_of_the_com
     assert d.cause == "vanished"
 
 
-def test_the_last_sample_can_have_the_machine_s_kill_and_not_yet_the_cgroup_s():
-    b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
-    steady(b, until=9.5)
-    b.sample(10.0, mem=80 * MIB, cg=cg(80 * MIB), host=host(8 * GIB, oom_kill=1), dying=True)
-    d = classify(b.build())
-    assert d.cause == "oom-unattributed" and "killed the command" in d.summary
+def test_a_kill_that_only_its_moment_ties_to_the_command_is_no_more_than_probable():
+    # No file of a cgroup can be read, and the machine's counter rises just as the command ends.
+    for dying, said in ((None, "probably killed the command"), (True, "killer killed the command")):
+        b = steady(RecordBuilder(cgroup=None).baseline(host=ROOMY), until=9.5, cgroup=False)
+        b.sample(10.0, mem=80 * MIB, host=host(8 * GIB, oom_kill=int(bool(dying))), dying=dying)
+        b.exit(10.2, signal=9).final(host=host(8 * GIB, oom_kill=1))
+        d = classify(b.build())
+        assert d.cause == "oom-unattributed" and d.confidence == "medium"
+        assert said in d.summary, d.summary
 
 
 def asked_after(kills, sig=10.2, seen=10.5, cgroup=CG2, **meta):
@@ -1881,6 +1961,33 @@ def test_sigterm_sent_straight_to_the_command():
     assert "no SIGTERM reached whykilled" in text_of(d)
     # A program that cleans up and then lets the signal end it looks the same from outside.
     assert "It had no handler for that signal, or one that let the signal end it" in d.summary
+
+
+def test_oom_kills_during_a_run_that_sigterm_ended_are_listed():
+    # Those of workers, which the command went on without. Then somebody stopped it.
+    d = ended(with_a_worker(end=60.0).signal(59.9, "SIGTERM"), 60.2, signal=15)
+    assert d.cause == "sigterm" and d.confidence == "high"
+    line = "memory.events oom_kill rose by 1 during the run, the last time 40.2 s before the end: "
+    line += "the OOM killer killed a process of this cgroup then"
+    assert line in d.evidence
+    # A second worker goes, and 0.2 s later comes a SIGTERM to the command alone, as `kill` or a
+    # supervising program sends it. No sample lies between, but the counters were read then.
+    b = with_a_worker(end=60.0).signal(60.3, "SIGTERM", kills=[2, 2]).exit(60.4, signal=15)
+    d = classify(b.final(cg=cg(MIB, oom_kill=2, oom=2), host=host(8 * GIB, oom_kill=2)).build())
+    assert d.cause == "sigterm"
+    assert "rose by 2 during the run, the last time in the 0.30 s before SIGTERM came" in text_of(d)
+
+
+def test_an_end_by_the_timer_that_whykilled_was_started_with():
+    for left, told, meant in ((60.0, True, True), (3600.0, True, False), (None, False, False)):
+        b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
+        if left is not None:
+            b._event(0.0, "timer", left=left)
+        steady(b, until=60.0).exit(60.2, signal=14, name="SIGALRM")
+        d = classify(b.final(cg=cg(30 * MIB), host=ROOMY).build())
+        assert d.cause == "signal" and d.confidence == "high" and d.title == "ended by SIGALRM"
+        assert ("whykilled was started with a timer that was to go off" in text_of(d)) is told
+        assert ("The program that started whykilled had set that timer" in d.summary) is meant
 
 
 @pytest.mark.parametrize(
@@ -2529,7 +2636,7 @@ def ends_long_after(requests, how, end=1810.0):
 
 
 DENIALS = re.compile(
-    r"no stop request (?:came |reached whykilled )?(?:before|first)|no signal reached|no warning"
+    r"no stop request (?:came |reached whykilled )?(?:before|first)|recorded no signal|no warning"
     r"|passed no stop request"
 )
 

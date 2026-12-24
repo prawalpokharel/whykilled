@@ -49,6 +49,7 @@ from pathlib import Path
 
 from . import __version__
 from .probes import (
+    KEPT,
     Probe,
     exit_readings,
     libc_version,
@@ -83,7 +84,12 @@ from .witness import Witnesses
 
 HOOK_DIR = str(Path(__file__).resolve().parent / "_hook")
 HOOK_NAME = "whykilled-hook"  # the hook's copy in each run directory, and on PYTHONPATH
-FORWARDED = ("SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT", "SIGUSR1", "SIGUSR2")
+# What whykilled passes on: the signals that people, timers, batch systems and container
+# runtimes send to a job.
+FORWARDED = (
+    *("SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT", "SIGUSR1", "SIGUSR2"),
+    *("SIGALRM", "SIGXCPU"),  # `alarm` in the program that ran whykilled, a limit on CPU time
+)
 STOP_REQUESTS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
 SCOPES = (None, "process", "group", "all")  # whom a signal was sent to, from few to many
 JOB_CONTROL_STOPS = (signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU)
@@ -91,10 +97,15 @@ KEEP_DEAD_PROCESSES = 32  # stack files of exited Python processes kept per run
 REPORT_LINES = 5  # output lines in the report printed at the end of a run
 TERMINAL_CHECK = 0.5  # seconds between looks at the terminal's size and foreground group
 SETTLE = 0.05  # seconds in which a sender that goes from process to process is done
+# How many signals of one kind can wait to be passed on. `while kill $pid; do :; done` sends
+# them faster than that, and whykilled has to see that the command has ended all the same. The
+# kernel drops such signals too: of one kind, one can wait.
+WAITING = 20
 STALL = 2.0  # seconds a reader may take nothing before a stopped job stops waiting for it
 PIPE_MAX = 1 << 20  # bytes: the most that a pipe holds
 OUTPUT_LOST = 125  # exit code when all went well but for output that could not be written
-FILES = 21  # more than whykilled ever has open beside stdin, stdout and stderr
+# More than whykilled ever has open beside stdin, stdout, stderr and the files of a Probe.
+FILES = 21
 # Bytes of memory that are given back when a stop signal comes, before anything else. systemd
 # sends one to all processes of a unit when the kernel has killed one of them for memory. The
 # memory of that process is not free yet, and when whykilled asks for some at that moment, the
@@ -506,6 +517,8 @@ class Supervisor:
             if signum == REHEARSAL:
                 return
         self.received += 1
+        if sum(arrival.sig == signum for arrival in self.arrived) >= WAITING:
+            return
         self.arrived.append(
             _Arrival(
                 int(signum),
@@ -543,7 +556,9 @@ class Supervisor:
                     self.writer.event("counted", n=arrival.number, kills=self.probe.oom_counts())
         if self.status is not None:
             self.arrived.clear()  # there is nobody left to pass them on to
-        while self.arrived and self.arrived[0].due <= time.monotonic():
+        for _ in range(len(self.arrived)):  # and not those that come meanwhile: see WAITING
+            if self.arrived[0].due > time.monotonic():
+                break
             self._pass_on(self.arrived.pop(0))
 
     def _scope(self, arrival: _Arrival) -> str | None:
@@ -997,9 +1012,8 @@ class Supervisor:
                 pid = info.si_pid
                 if pid == self.child_pid and info.si_code != os.CLD_STOPPED:
                     self.spent = exit_readings(pid)
-                    apart = None if self.probe is None else self.probe.apart_at_the_end(pid)
-                    if apart is not None:
-                        self.spent["apart"] = apart
+                    if self.probe is not None:
+                        self.spent.update(self.probe.whereabouts_at_the_end(pid))
             pid, status, usage = os.wait4(pid, os.WNOHANG | os.WUNTRACED)
         except OSError:
             return None
@@ -1240,23 +1254,25 @@ class Supervisor:
         _warn(f"cannot write a record under {where} ({first}). Writing it under {fallback}.")
         return True
 
-    def _files_left(self) -> bool:
-        """Can whykilled have the files open that it needs? `ulimit -n` can be very low."""
+    def _files_left(self) -> int:
+        """How many files can whykilled have open, beside the FILES that it needs? -1 when it
+        cannot have those. `ulimit -n` can be very low."""
         held: list[int] = []
+        problem = ""
         try:
-            for _ in range(FILES):
+            for _ in range(FILES + KEPT):
                 held.append(os.dup(2))
-            return True
         except OSError as exc:
             problem = exc.strerror or str(exc)
-        finally:
-            for fd in held:
-                os.close(fd)
+        for fd in held:
+            os.close(fd)
+        if len(held) >= FILES:
+            return len(held) - FILES
         _warn(
             f"cannot write a record with only {len(held)} more files open ({problem}; see "
             "`ulimit -n`). Running the command without a record."
         )
-        return False
+        return -1
 
     def _exec_without_record(self) -> int:
         """Run the command in place of whykilled, with nothing recorded."""
@@ -1278,7 +1294,8 @@ class Supervisor:
     def run(self) -> int:
         opts = self.opts
         self._occupy_closed()
-        if not self._files_left() or not self._open_record():
+        files = self._files_left()
+        if files < 0 or not self._open_record():
             return self._exec_without_record()
         assert self.run_dir is not None and self.writer is not None
         colon = os.pathsep in str(self.run_dir)
@@ -1290,7 +1307,7 @@ class Supervisor:
         started = self.started = time.time()
         self._open_terminal()
         self._start_witnesses()  # early: a fork copies less, and holds no pipe open
-        self.probe = Probe(cgroup_dir=opts.cgroup_dir)
+        self.probe = Probe(cgroup_dir=opts.cgroup_dir, keep=files)
         for note in self.probe.notes:
             self._note(note)
         out_fd, err_fd, close_after, modes = self._setup_capture()
@@ -1338,6 +1355,11 @@ class Supervisor:
             self._note(f"baseline reading failed: {exc!r}")
         self.writer.event("baseline", **baseline)
         self._install_signals()
+        # exec() keeps a timer, so `alarm` in the program that ran whykilled is a time limit for
+        # the command. It goes to the command, which can stop it, or set it again.
+        timer = signal.setitimer(signal.ITIMER_REAL, 0) if opts.leaving else (0.0, 0.0)
+        if timer[0]:
+            self.writer.event("timer", left=round(timer[0], 3))
         try:
             try:
                 ours = self.handover and self._foreground() == os.getpgrp()
@@ -1350,6 +1372,7 @@ class Supervisor:
                     new_group=self.own_group,
                     foreground=self.ctty if ours else None,
                     die_with_parent=True,
+                    timer=timer,
                 )
             except OSError as exc:
                 _warn(f"cannot run {opts.argv[0]!r}: {exc.strerror or exc}")

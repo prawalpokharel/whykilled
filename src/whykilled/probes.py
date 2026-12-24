@@ -16,9 +16,11 @@ import signal
 import socket
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 V1_UNLIMITED = 1 << 62  # cgroup v1 reports "no limit" as a huge page-rounded number
+KEPT = 16  # files of cgroups that a Probe keeps open at most
 
 
 def _join(root: str, path: str) -> str:
@@ -40,8 +42,45 @@ def _read_text(path: str) -> str | None:
     return None if data is None else data.decode("ascii", "replace")
 
 
-def _read_int(path: str) -> int | None:
-    text = _read_text(path)
+class KeptFiles:
+    """Reads files of cgroups again and again. It opens each once, up to `most` of them.
+
+    To open one, the kernel takes a lock that it also needs to make and to remove cgroups. On a
+    machine where other containers came and went, that could take seconds for one sample, and
+    whykilled passes no signal on in that time. To read an open file again took milliseconds.
+    """
+
+    def __init__(self, most: int = KEPT) -> None:
+        self.most = most
+        self.fds: dict[str, int] = {}
+
+    def read(self, path: str) -> str | None:
+        if path not in self.fds:
+            if len(self.fds) >= self.most:
+                return _read_text(path)
+            try:
+                self.fds[path] = os.open(path, os.O_RDONLY)
+            except OSError:
+                return None
+        data = b""
+        try:
+            while chunk := os.pread(self.fds[path], 1 << 14, len(data)):
+                data += chunk
+        except OSError:  # the cgroup was removed
+            os.close(self.fds.pop(path))
+            return None
+        return data.decode("ascii", "replace")
+
+    def close(self) -> None:
+        while self.fds:
+            os.close(self.fds.popitem()[1])
+
+
+Reader = Callable[[str], "str | None"]  # from the path of a file to its text
+
+
+def _read_int(path: str, read: Reader = _read_text) -> int | None:
+    text = read(path)
     if text is None:
         return None
     try:
@@ -280,9 +319,11 @@ def cgroup_from_dir(path: str) -> Cgroup | None:
     return None
 
 
-def _read_limit(path: str, out: dict, key: str, unlimited_from: int | None = None) -> None:
+def _read_limit(
+    path: str, out: dict, key: str, unlimited_from: int | None = None, read: Reader = _read_text
+) -> None:
     """Store a limit under `key`: an int, or None for "no limit". Unreadable: key left out."""
-    text = _read_text(path)
+    text = read(path)
     if text is None:
         return
     text = text.strip()
@@ -306,12 +347,12 @@ def _events_file(directory: str) -> str:
     return alone if os.path.exists(os.path.join(directory, alone)) else "memory.events"
 
 
-def _read_events(directory: str, name: str = "memory.events") -> dict[str, int]:
-    events = _flat_keyed(_read_text(os.path.join(directory, name)))
+def _read_events(path: str, read: Reader = _read_text) -> dict[str, int]:
+    events = _flat_keyed(read(path))
     return {k: events[k] for k in _EVENT_KEYS if k in events}
 
 
-def read_cgroup(cg: Cgroup) -> dict:
+def read_cgroup(cg: Cgroup, read: Reader = _read_text) -> dict:
     """One reading of a cgroup's memory files, in version-neutral keys.
 
     cur, peak, swap: bytes. max: byte limit, None for no limit. ev: event counters
@@ -326,39 +367,39 @@ def read_cgroup(cg: Cgroup) -> dict:
             out[key] = value
 
     if cg.version == 2:
-        put("cur", _read_int(os.path.join(d, "memory.current")))
-        put("peak", _read_int(os.path.join(d, "memory.peak")))
-        put("swap", _read_int(os.path.join(d, "memory.swap.current")))
-        _read_limit(os.path.join(d, "memory.max"), out, "max")
-        ev = _read_events(d)
+        put("cur", _read_int(os.path.join(d, "memory.current"), read))
+        put("peak", _read_int(os.path.join(d, "memory.peak"), read))
+        put("swap", _read_int(os.path.join(d, "memory.swap.current"), read))
+        _read_limit(os.path.join(d, "memory.max"), out, "max", read=read)
+        ev = _read_events(os.path.join(d, "memory.events"), read)
         if ev:
             out["ev"] = ev
-        stat = _flat_keyed(_read_text(os.path.join(d, "memory.stat")))
+        stat = _flat_keyed(read(os.path.join(d, "memory.stat")))
         for key in ("anon", "file", "shmem", "kernel"):
             put(key, stat.get(key))
-        psi = parse_pressure(_read_text(os.path.join(d, "memory.pressure")))
+        psi = parse_pressure(read(os.path.join(d, "memory.pressure")))
         put("psi", psi.get("some"))
         put("psi_full", psi.get("full"))
         return out
 
-    usage = _read_int(os.path.join(d, "memory.usage_in_bytes"))
+    usage = _read_int(os.path.join(d, "memory.usage_in_bytes"), read)
     put("cur", usage)
-    put("peak", _read_int(os.path.join(d, "memory.max_usage_in_bytes")))
-    _read_limit(os.path.join(d, "memory.limit_in_bytes"), out, "max", V1_UNLIMITED)
-    memsw = _read_int(os.path.join(d, "memory.memsw.usage_in_bytes"))
+    put("peak", _read_int(os.path.join(d, "memory.max_usage_in_bytes"), read))
+    _read_limit(os.path.join(d, "memory.limit_in_bytes"), out, "max", V1_UNLIMITED, read)
+    memsw = _read_int(os.path.join(d, "memory.memsw.usage_in_bytes"), read)
     if memsw is not None and usage is not None:
         out["swap"] = max(0, memsw - usage)
     ev = {}
-    failcnt = _read_int(os.path.join(d, "memory.failcnt"))
+    failcnt = _read_int(os.path.join(d, "memory.failcnt"), read)
     if failcnt is not None:
         ev["max"] = failcnt
-    control = _flat_keyed(_read_text(os.path.join(d, "memory.oom_control")))
+    control = _flat_keyed(read(os.path.join(d, "memory.oom_control")))
     if "oom_kill" in control:
         ev["oom_kill"] = control["oom_kill"]
     if ev:
         out["ev"] = ev
     put("under_oom", control.get("under_oom"))
-    stat = _flat_keyed(_read_text(os.path.join(d, "memory.stat")))
+    stat = _flat_keyed(read(os.path.join(d, "memory.stat")))
     put("anon", stat.get("total_rss", stat.get("rss")))
     put("file", stat.get("total_cache", stat.get("cache")))
     put("shmem", stat.get("total_shmem", stat.get("shmem")))
@@ -523,16 +564,21 @@ def read_clocks() -> dict:
     """Linux: the clock to compare the times in the kernel log with.
 
     mono: CLOCK_MONOTONIC, in seconds since the machine started. The log goes by a clock that
-    starts at the same moment, but which NTP does not correct. slept: seconds that the machine
-    was suspended for since then, when it was. They are not in `mono`, and it depends on the
-    kind of suspend whether the clock of the log has them.
+    starts at the same moment, but which NTP does not correct on most machines. drift: by how
+    much a clock without these corrections is ahead of `mono` by now. slept: seconds that the
+    machine was suspended for since then, when it was. They are not in `mono`, and it depends
+    on the kind of suspend whether the clock of the log has them.
     """
     try:
         mono = time.clock_gettime(time.CLOCK_MONOTONIC)
+        drift = time.clock_gettime(time.CLOCK_MONOTONIC_RAW) - mono
         slept = time.clock_gettime(time.CLOCK_BOOTTIME) - mono
     except (AttributeError, OSError):
         return {}
-    return {"mono": round(mono, 3), **({"slept": round(slept, 3)} if slept >= 0.01 else {})}
+    out = {"mono": round(mono, 3), "drift": round(drift, 3)}
+    if slept >= 0.01:
+        out["slept"] = round(slept, 3)
+    return out
 
 
 class KernelLog:
@@ -866,8 +912,9 @@ def parse_nvidia_line(line: str) -> list[int | None] | None:
 class Probe:
     """The readers that apply on this machine, behind one sample() call."""
 
-    def __init__(self, cgroup_dir: str | None = None, root: str = "/") -> None:
+    def __init__(self, cgroup_dir: str | None = None, root: str = "/", keep: int = KEPT) -> None:
         self.root = root
+        self.files = KeptFiles(keep)
         self.notes: list[str] = []
         self.linux = sys.platform.startswith("linux")
         self.mac: MacProbe | None = None
@@ -875,7 +922,8 @@ class Probe:
         self.kernel_log: KernelLog | None = None
         self.oom_kills: dict[str, int] = {}  # as counted by the cgroup and on the host
         self.oom_killed = False  # one of the two has risen with the last reading
-        self.elsewhere: str | None = None  # the cgroup that the command has moved to
+        self.oom_elsewhere = 0  # by how much more the second one has
+        self.apart: str | None = None  # the cgroup that the command has moved to
         self.looked: list[float] = []  # when that was looked up first, and when last
         self.mem_kind = "rss"
         if cgroup_dir:
@@ -885,7 +933,7 @@ class Probe:
         elif self.linux:
             self.cgroup = locate_cgroup("self", root)
         parents = self.cgroup.ancestors if self.cgroup is not None else []
-        self.parents = [(path, _events_file(path)) for path in parents]
+        self.parents = [os.path.join(path, _events_file(path)) for path in parents]
         if self.linux:
             self.kernel_log = KernelLog(_join(root, "/dev/kmsg"))
         elif sys.platform == "darwin":
@@ -909,9 +957,10 @@ class Probe:
         """
         out: dict = {}
         if self.cgroup is not None:
-            out["cg"] = read_cgroup(self.cgroup)
+            out["cg"] = read_cgroup(self.cgroup, self.files.read)
             if self.parents:
-                out["above"] = [_read_events(*where).get("oom") for where in self.parents]
+                events = [_read_events(path, self.files.read) for path in self.parents]
+                out["above"] = [counts.get("oom") for counts in events]
         host = self.host()
         if host:
             out["host"] = host
@@ -920,7 +969,8 @@ class Probe:
         before = self.oom_kills
         now = {"cg": (out.get("cg") or {}).get("ev") or {}, "host": host}
         self.oom_kills = {k: row["oom_kill"] for k, row in now.items() if "oom_kill" in row}
-        self.oom_killed = any(self.oom_kills.get(k, 0) > count for k, count in before.items())
+        job, machine = (_rise(before.get(k), self.oom_kills.get(k)) for k in ("cg", "host"))
+        self.oom_killed, self.oom_elsewhere = bool(job or machine), max(0, machine - job)
         return out
 
     def oom_counts(self) -> list[int | None]:
@@ -928,7 +978,8 @@ class Probe:
         job = None
         if self.cgroup is not None:
             name = "memory.events" if self.cgroup.version == 2 else "memory.oom_control"
-            job = _flat_keyed(_read_text(os.path.join(self.cgroup.dir, name))).get("oom_kill")
+            text = self.files.read(os.path.join(self.cgroup.dir, name))
+            job = _flat_keyed(text).get("oom_kill")
         return [job, _host_oom_kills(self.root) if self.linux else None]
 
     def sample(self, pid: int) -> dict:
@@ -937,7 +988,8 @@ class Probe:
         dying: when an OOM-kill counter has just risen, whether `pid` had been sent SIGKILL
         by then. The kernel counts first and sends the signal at once after that.
         apart: the cgroup of `pid` when it was last looked up and these readings were not
-        about that one.
+        about that one. within: they were, for a `pid` that had been sent SIGKILL when the
+        machine had counted an OOM kill, and this cgroup had not.
         """
         out: dict = {}
         if self.linux:
@@ -946,8 +998,8 @@ class Probe:
             if shm is not None:
                 out["shm"] = shm
             self._look_for_a_move(pid)
-            if self.elsewhere is not None:
-                out["apart"] = self.elsewhere
+            if self.apart is not None:
+                out["apart"] = self.apart
         elif self.mac is not None:
             out.update(self.mac.tree(pid))
         out.update(self.environment())
@@ -955,7 +1007,26 @@ class Probe:
             dying = read_dying(pid, self.root)
             if dying is not None:
                 out["dying"] = dying
+            if dying and self.oom_elsewhere and self.apart is None:
+                self._look_again(pid, out)
         return out
+
+    def _look_again(self, pid: int, out: dict) -> None:
+        """Can it have been `pid` that the kernel killed, when the machine has counted an OOM
+        kill and this cgroup has not?
+
+        The cgroup is read before the machine, and the kill can have come in between. The kernel
+        counts in both places before it sends the signal, so by now this cgroup would have it.
+        """
+        if self.cgroup is None:
+            return
+        out["cg"] = read_cgroup(self.cgroup, self.files.read)
+        count = out["cg"].get("ev", {}).get("oom_kill")
+        self.oom_elsewhere = max(0, self.oom_elsewhere - _rise(self.oom_kills.get("cg"), count))
+        if count is not None:
+            self.oom_kills["cg"] = count
+        if self.oom_elsewhere:
+            out.update(self._whereabouts(pid))
 
     def _look_for_a_move(self, pid: int) -> None:
         """Look up whether `pid` has left whykilled's cgroup, as the command of `systemd-run
@@ -969,41 +1040,45 @@ class Probe:
         if self.looked and now < last + (last - first) + 0.4:
             return
         self.looked = [first, now]
-        self.elsewhere = None if _listed(cg.leaf or cg.dir, pid) else self._apart(pid)
+        listed = _listed(cg.leaf or cg.dir, pid)
+        self.apart = None if listed else self._whereabouts(pid).get("apart")
 
-    def apart_at_the_end(self, pid: int) -> str | None:
-        """The same for a command that has ended and that nobody has collected yet.
+    def whereabouts_at_the_end(self, pid: int) -> dict:
+        """`apart` or `within`, as in a sample, for a command that has ended and that nobody
+        has collected yet.
 
-        A move since the last look matters where an OOM kill may have ended the command: one
-        that the machine has counted and whykilled's cgroup has not.
+        It is looked up when an OOM kill may have ended the command: one that the machine has
+        counted and whykilled's cgroup has not. The command may have moved since the last look,
+        or that kill was one of another process.
         """
-        if self.elsewhere is None:
-            job, machine = self.oom_counts()
-            was_job, was_machine = (self.oom_kills.get(key) for key in ("cg", "host"))
-            rise = _rise(was_machine, machine) - _rise(was_job, job)
-            if rise > 0 or self.oom_killed:
-                return self._apart(pid)
-        return self.elsewhere
+        if self.apart is not None:
+            return {"apart": self.apart}
+        job, machine = self.oom_counts()
+        was_job, was_machine = (self.oom_kills.get(key) for key in ("cg", "host"))
+        rise = _rise(was_machine, machine) - _rise(was_job, job)
+        return self._whereabouts(pid) if self.oom_elsewhere + rise > 0 else {}
 
-    def _apart(self, pid: int) -> str | None:
-        """The cgroup of process `pid`, when the numbers read here do not include it.
+    def _whereabouts(self, pid: int) -> dict:
+        """`within` when the numbers read here include process `pid`, and otherwise `apart`
+        with its cgroup. Nothing when that is not known.
 
         This file is not one to read with every sample. The kernel took up to 13 s for it on a
         machine where other containers came and went, and whykilled can pass no signal on then.
         """
         cg = self.cgroup
         if cg is None or cg.source == "override":
-            return None
+            return {}
         text = _read_text(_join(self.root, f"/proc/{pid}/cgroup"))
         path = parse_proc_cgroup(text)[cg.version - 1] if text else None
         if path is None or (cg.version == 1 and path == "/"):
-            return None  # on v1 a process that has ended is shown in the root
+            return {}  # on v1 a process that has ended is shown in the root
         path = path.removesuffix(" (deleted)")
-        return None if cg.covers(path) else path
+        return {"within": True} if cg.covers(path) else {"apart": path}
 
     def static(self) -> dict:
         return read_cgroup_static(self.cgroup) if self.cgroup is not None else {}
 
     def close(self) -> None:
+        self.files.close()
         if self.kernel_log is not None:
             self.kernel_log.close()

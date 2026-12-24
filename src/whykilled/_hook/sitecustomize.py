@@ -90,6 +90,7 @@ _start_joinable_thread = getattr(_thread, "start_joinable_thread", None)  # Pyth
 _ThreadHandle = getattr(_thread, "_ThreadHandle", None)  # 3.13
 _set_sentinel = getattr(_thread, "_set_sentinel", None)  # before 3.13
 _get_tool = getattr(getattr(sys, "monitoring", None), "get_tool", None)  # 3.12
+_get_events = getattr(getattr(sys, "monitoring", None), "get_events", None)  # 3.12
 
 
 class _real(object):
@@ -494,7 +495,6 @@ class _Thread(object):
                 return False
         elif not _passed(self.alive, timeout):
             return False
-        _wait_gone(self.native_id)
         return True
 
 
@@ -531,6 +531,7 @@ class _Sampler(object):
         # program that are in a fork right now.
         self.holds = {}
         self.starter = {}  # the one of them that starts the sampler's thread after that
+        self.ended = None  # the id that the kernel had for the last such thread
         self.begun = None
         self.due = None  # when to take the next sample: one thread hands it on to the next
         self.ident = None
@@ -692,6 +693,10 @@ class _Sampler(object):
         self.reopened = True
         self.lost = None
         _close(self.files)
+        if not self.nbytes and self.file is not self.files[self.seq & 1]:
+            # This segment has only its start. It begins once more, in the same file, because the
+            # latest stacks are in the other one.
+            self.seq -= 1
         try:
             self.open_files(more=0)  # the last segment stays: it has the latest stacks so far
             if again:
@@ -872,8 +877,12 @@ class _Sampler(object):
         for thread in tuple(self.threads):
             thread.ask_stop()
             if thread.ends():
+                self.ended = thread.native_id
                 self.threads.pop(thread, None)
             # else it is stuck, and resume() must not start a second one beside it
+        if hold is None:  # for a fork
+            _wait_gone(self.ended)
+            self.ended = None
 
     def resume(self, hold=None):
         me = _get_ident()
@@ -933,12 +942,12 @@ def _wait_gone(tid, patience=10.0):
     a second or more on a machine with far more to run than processors. Nothing but that
     can keep the thread, so this has more patience than join().
     """
-    if sys.version_info < (3, 12):
+    if tid is None or sys.version_info < (3, 12):
         return
     if _real.access("/proc/self/task", os.F_OK):
         task = "/proc/self/task/%s" % (tid,)
         deadline = _real.monotonic() + patience  # it only has to be scheduled once more
-        while tid and _real.access(task, os.F_OK) and _real.monotonic() < deadline:
+        while _real.access(task, os.F_OK) and _real.monotonic() < deadline:
             _real.sleep(0.0001)
     elif sys.version_info < (3, 13):
         _real.sleep(0.002)  # no /proc to look at, and join() does not wait for the OS thread
@@ -1107,7 +1116,13 @@ def _wrap_fork(real, only_with_callable=False):
 
 def _profiled():
     """Is there a profiler that gets the function calls of every thread?"""
-    return _get_tool is not None and _get_tool(2) is not None
+    return _get_tool is not None and _get_tool(2) is not None and not _left_over()
+
+
+def _left_over():
+    """Has cProfile stopped without giving its number back? A signal handler of the program can
+    raise in the midst of that (see _wrap_tool_ids). It drops its events first."""
+    return _get_tool(2) == "cProfile" and not _get_events(2)
 
 
 def _wrap_tool_ids(tools):
@@ -1121,6 +1136,10 @@ def _wrap_tool_ids(tools):
     A signal handler of the program can raise in here too. That comes out of the call by which
     the program starts or stops the profiler. But cProfile of Python 3.12 and 3.13 makes a
     ValueError of all that is raised while it claims the number.
+
+    After an error at its end cProfile counts as running. It is stopped once more for its
+    results, and fails if nobody has the number then. So the number stays claimed until that
+    happens or the next profiler begins.
     """
     use, free = tools.use_tool_id, tools.free_tool_id
 
@@ -1132,6 +1151,8 @@ def _wrap_tool_ids(tools):
             raise
 
     def use_tool_id(*args):
+        if args[:1] == (2,) and _left_over():
+            free(2)
         sampler = _STATE.get("sampler")
         if sampler is None or args[:1] != (2,) or _profiled():
             return use(*args)
@@ -1147,18 +1168,19 @@ def _wrap_tool_ids(tools):
             raise
 
     def free_tool_id(*args):
-        sampler = _STATE.get("sampler")
-        if sampler is None or args != (2,) or not _profiled():
+        sampler, name = _STATE.get("sampler"), _get_tool(2)
+        if sampler is None or args != (2,) or name is None:
             return free(*args)
-        name = _get_tool(2)
+        freed = []
         try:
-            free(2)
+            freed.extend(starmap(free, (args,)))
             again(sampler)
-        except BaseException:
-            # A handler raised. After an error here cProfile counts as running, and when it is
-            # stopped once more, it gives the number back once more.
-            if not _profiled():
+        except BaseException:  # a handler raised
+            if name != "cProfile":
+                any(starmap(free, () if freed else (args,)))
+            elif _get_tool(2) is None:
                 use(2, name)
+            again(sampler)
             raise
 
     tools.use_tool_id = _looks_like(use_tool_id, use)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import shutil
@@ -11,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import GIB, MIB, v2_files, write_tree
+from conftest import GIB, LINUX, MIB, v2_files, write_tree
 from whykilled import probes
 from whykilled.probes import (
     KMSG_KILL,
@@ -35,7 +36,6 @@ from whykilled.probes import (
     read_tree_linux,
 )
 
-LINUX = sys.platform.startswith("linux")
 OOM_LINE = "Memory cgroup out of memory: Killed process 9 (python) total-vm:1kB"
 
 # mountinfo lines as the kernel prints them (fields shortened only in the device numbers)
@@ -381,7 +381,7 @@ def test_the_cgroup_of_a_command_that_has_moved_to_another_one(
     monkeypatch.setattr(sys, "platform", "linux")
     probe = Probe(root=str(tmp_path))
     assert probe.sample(100).get("apart") == apart
-    assert probe.apart_at_the_end(100) == apart
+    assert probe.whereabouts_at_the_end(100) == ({"apart": apart} if apart else {})
     probe.close()
 
 
@@ -431,27 +431,72 @@ def test_a_command_that_moves_is_looked_for_less_and_less_often(command_100, mon
     assert (sample["apart"], now) == ("/b.scope", 63.5)
 
 
+def counts(root: Path, machine: int, job: int) -> None:
+    write_tree(root, {"proc/vmstat": f"oom_kill {machine}\n"})
+    write_tree(root / "sys/fs/cgroup/a.scope", {"memory.events": f"oom_kill {job}\n"})
+
+
+@pytest.mark.parametrize("moved", [True, False])
 @pytest.mark.parametrize(
-    "machine, job, seen, apart",
+    "machine, job, seen, looked_up",
     [
-        (8, 2, False, "/b.scope"),  # an OOM kill somewhere else, perhaps of the command
-        (8, 2, True, "/b.scope"),  # the last sample has it already
-        (8, 3, False, None),  # one of whykilled's own cgroup
-        (9, 3, False, "/b.scope"),  # one of each
-        (7, 2, False, None),  # none: it does not matter where the command was
+        (8, 2, False, True),  # an OOM kill somewhere else, perhaps of the command
+        (8, 2, True, True),  # the last sample has it already
+        (8, 3, False, False),  # one of whykilled's own cgroup
+        (8, 3, True, False),
+        (9, 3, False, True),  # one of each
+        (7, 2, False, False),  # none: it does not matter where the command was
     ],
 )
 def test_the_cgroup_of_a_command_that_has_ended_is_read_after_a_foreign_oom_kill(
-    command_100, machine, job, seen, apart
+    command_100, machine, job, seen, looked_up, moved
 ):
     root, probe = command_100
     probe.sample(100)
-    moves(root)
-    write_tree(root, {"proc/vmstat": f"oom_kill {machine}\n"})
-    write_tree(root / "sys/fs/cgroup/a.scope", {"memory.events": f"oom_kill {job}\n"})
+    if moved:
+        moves(root)
+    counts(root, machine, job)
     if seen:
         probe.sample(100)
-    assert probe.apart_at_the_end(100) == apart
+    found = {"apart": "/b.scope"} if moved else {"within": True}
+    assert probe.whereabouts_at_the_end(100) == (found if looked_up else {})
+
+
+@pytest.mark.parametrize("moved", [True, False])
+def test_the_cgroup_of_a_command_that_is_dying_is_read_after_a_foreign_oom_kill(command_100, moved):
+    # A process that was killed can take seconds to be gone. When the kernel kills one of
+    # another cgroup in that time, the report took that for the end of the command.
+    root, probe = command_100
+    probe.sample(100)
+    if moved:
+        moves(root)
+    write_tree(root, {"proc/100/status": "SigPnd:\t0000000000000100\n"})
+    counts(root, 8, 2)
+    sample = probe.sample(100)
+    assert sample["dying"] is True
+    assert (sample.get("apart"), sample.get("within")) == (
+        ("/b.scope", None) if moved else (None, True)
+    )
+    assert "within" not in probe.sample(100)  # it is said once, with the kill
+
+
+def test_an_oom_kill_between_the_readings_of_the_cgroup_and_of_the_machine(
+    command_100, monkeypatch
+):
+    root, probe = command_100
+    probe.sample(100)
+    write_tree(root, {"proc/100/status": "SigPnd:\t0000000000000100\n"})
+    read = probes.read_host_linux
+
+    def killed_just_now(where: str) -> dict:
+        counts(root, 8, 3)
+        return read(where)
+
+    monkeypatch.setattr(probes, "read_host_linux", killed_just_now)
+    sample = probe.sample(100)
+    assert (sample["host"]["oom_kill"], sample["cg"]["ev"]["oom_kill"]) == (8, 3)
+    assert sample["dying"] is True and "within" not in sample
+    assert probe.whereabouts_at_the_end(100) == {}
 
 
 def test_a_cgroup_that_the_user_has_named_is_the_one_to_go_by(tmp_path, monkeypatch):
@@ -460,8 +505,61 @@ def test_a_cgroup_that_the_user_has_named_is_the_one_to_go_by(tmp_path, monkeypa
     monkeypatch.setattr(sys, "platform", "linux")
     probe = Probe(cgroup_dir=str(tmp_path / "job"), root=str(tmp_path))
     assert probe.cgroup.source == "override" and "apart" not in probe.sample(100)
-    assert probe.apart_at_the_end(100) is None
+    assert probe.whereabouts_at_the_end(100) == {}
     probe.close()
+
+
+def test_kept_files_are_opened_once_and_read_anew(tmp_path, monkeypatch):
+    opened, real = [], os.open
+    monkeypatch.setattr(os, "open", lambda path, *how: opened.append(path) or real(path, *how))
+    paths = [str(tmp_path / name) for name in ("first", "second", "third")]
+    for path in paths:
+        Path(path).write_text("1\n")
+    files = probes.KeptFiles(2)
+    for text in ("1\n", "22\n", "3 " * 30_000, ""):
+        for path in paths:
+            Path(path).write_text(text)
+        assert [files.read(path) for path in paths] == [text] * 3
+    assert opened == paths[:2]  # and the third one in the usual way
+
+    # The cgroup is gone, and later there is another one with that name.
+    def gone(*args):
+        raise OSError(errno.ENODEV, os.strerror(errno.ENODEV))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "pread", gone)
+        assert files.read(paths[0]) is None
+    assert list(files.fds) == [paths[1]]
+    assert files.read(paths[0]) == "" and opened == [*paths[:2], paths[0]]
+    assert files.read(str(tmp_path / "none")) is None
+    held = list(files.fds.values())
+    files.close()
+    for fd in held:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+
+
+def test_a_sample_opens_no_file_of_the_cgroup_again(tmp_path, monkeypatch):
+    # That took over a second on a machine where other containers were made and removed.
+    monkeypatch.setattr(sys, "platform", "linux")
+    write_tree(tmp_path / "pod/job", v2_files(oom_kill=0))
+    write_tree(tmp_path / "pod", {"memory.events": "oom 0\noom_kill 0\n"})
+    write_tree(tmp_path, {"proc/vmstat": "oom_kill 0\n"})
+    probe = Probe(cgroup_dir=str(tmp_path / "pod/job"), root=str(tmp_path))
+    probe.parents = [str(tmp_path / "pod/memory.events")]
+    probe.environment()
+    opened, real = [], os.open
+    monkeypatch.setattr(os, "open", lambda path, *how: opened.append(path) or real(path, *how))
+    write_tree(tmp_path / "pod/job", v2_files(current=7 * MIB, oom_kill=1))
+    write_tree(tmp_path / "pod", {"memory.events": "oom 1\noom_kill 1\n"})
+    sample = probe.sample(100)
+    assert sample["cg"]["cur"] == 7 * MIB and sample["cg"]["ev"]["oom_kill"] == 1
+    assert sample["above"] == [1] and probe.oom_counts() == [1, 0]
+    assert [path for path in opened if str(tmp_path / "pod") in str(path)] == [
+        str(tmp_path / "pod/job/memory.peak")  # there is none
+    ]
+    probe.close()
+    assert not probe.files.fds
 
 
 def test_the_counts_of_oom_kills_at_one_moment(tmp_path, monkeypatch):
@@ -482,13 +580,15 @@ def test_the_counts_of_oom_kills_at_one_moment(tmp_path, monkeypatch):
 
 
 def test_the_clocks_to_compare_the_kernel_log_with(monkeypatch):
-    clocks = {1: 5000.1234, 7: 5000.1235}
+    clocks = {1: 5000.1234, 4: 5000.1235, 7: 5000.1235}
     monkeypatch.setattr(probes.time, "CLOCK_MONOTONIC", 1, raising=False)
+    monkeypatch.setattr(probes.time, "CLOCK_MONOTONIC_RAW", 4, raising=False)
     monkeypatch.setattr(probes.time, "CLOCK_BOOTTIME", 7, raising=False)
     monkeypatch.setattr(probes.time, "clock_gettime", clocks.__getitem__)
-    assert read_clocks() == {"mono": 5000.123}
+    assert read_clocks() == {"mono": 5000.123, "drift": 0.0}
     clocks[7] += 3600.0
-    assert read_clocks() == {"mono": 5000.123, "slept": 3600.0}
+    clocks[4] -= 0.25
+    assert read_clocks() == {"mono": 5000.123, "drift": -0.25, "slept": 3600.0}
     monkeypatch.delattr(probes.time, "CLOCK_BOOTTIME")  # as on macOS, or with an old Python
     assert read_clocks() == {}
 

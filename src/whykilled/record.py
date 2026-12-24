@@ -866,6 +866,7 @@ _READINGS = {
     "host": _numbers,
     "above": _counts,
     "mono": _number,
+    "drift": _number,
     "slept": _number,
 }
 _EVENT_FIELDS = {
@@ -879,10 +880,12 @@ _EVENT_FIELDS = {
     "bytes": _int,
     "cpu": _number,
     "cpu_all": _number,
+    "left": _number,
     "cpu_limit": _int,
     "as_limit": _int,
     "stack_limit": _int,
     "core": lambda v: v if isinstance(v, bool) else None,
+    "within": lambda v: v if isinstance(v, bool) else None,
     "tty": lambda v: v if isinstance(v, bool) else None,
     "running": lambda v: v if isinstance(v, bool) else None,
     "crashed": lambda v: v if _ints(v) else None,
@@ -938,7 +941,7 @@ def _sample(row: dict) -> dict | None:
     took = _number(row.get("took"))
     if took is not None and took >= 0:
         out["took"] = took
-    for key in ("dying", "more"):
+    for key in ("dying", "within", "more"):
         if isinstance(row.get(key), bool):
             out[key] = row[key]
     shm = row.get("shm")

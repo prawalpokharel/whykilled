@@ -22,6 +22,7 @@ from whykilled.record import Record
 if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
     signal.signal(signal.SIGINT, signal.default_int_handler)
 
+LINUX = sys.platform.startswith("linux")  # asked here: tests put other names there
 MIB = 1 << 20
 GIB = 1 << 30
 
@@ -218,7 +219,7 @@ def fake_cgroup(tmp_path):
 def processes() -> list[tuple[int, int, int, str]]:
     """(pid, parent, process group, command line) of every process on the machine."""
     found = []
-    if sys.platform.startswith("linux"):  # slim images have no ps
+    if LINUX:  # slim images have no ps
         for entry in os.listdir("/proc"):
             try:
                 with open(f"/proc/{int(entry)}/stat") as fh:

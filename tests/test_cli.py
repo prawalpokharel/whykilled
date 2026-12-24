@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from conftest import (
+    LINUX,
     MIB,
     cli,
     external_kill,
@@ -133,7 +134,7 @@ def test_sigkill_is_diagnosed(base, tmp_path):
     external_kill(report)
     assert "Likely cause: SIGKILL sent by a process" in err
     assert "was killed by SIGKILL" in report["headline"] and "(exit status 137)" in err
-    assert "no signal reached whykilled before the kill" in report["evidence"]
+    assert "whykilled recorded no signal before the kill" in report["evidence"]
     assert any("who sent the SIGKILL" in item for item in report["not_observable"])
     assert report["facts"]["signal"] == "SIGKILL" and report["facts"]["exit_recorded"] is True
     assert stack_functions(report)[-1] == "crunch"
@@ -785,8 +786,6 @@ def test_a_wrapper_that_reports_137_for_its_child(base):
 
 
 # ------------------------------------------------------------- limits on a process (Linux)
-
-LINUX = sys.platform.startswith("linux")
 
 
 @pytest.mark.skipif(not LINUX, reason="only Linux ends a process at its hard CPU limit")

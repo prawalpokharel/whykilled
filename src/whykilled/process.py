@@ -199,12 +199,14 @@ def spawn(
     new_group: bool = False,
     foreground: int | None = None,
     die_with_parent: bool = False,
+    timer: tuple[float, float] = (0.0, 0.0),
 ) -> int:
     """fork and exec `argv`. Return the pid, or raise OSError if it cannot be started.
 
     `new_group` puts the program in a process group of its own, and `foreground`, a
     terminal descriptor, makes that group the terminal's foreground. `die_with_parent`
-    has the kernel send the program SIGKILL when this process dies (Linux only).
+    has the kernel send the program SIGKILL when this process dies (Linux only). `timer` is
+    for signal.setitimer(): fork() does not pass a timer on, and exec() does.
     """
     err_r, err_w = os.pipe()
     set_option = prctl() if die_with_parent else None
@@ -240,6 +242,8 @@ def spawn(
                     os.dup2(stdout, 1)
                 if stderr is not None:
                     os.dup2(stderr, 2)
+                if timer[0]:
+                    signal.setitimer(signal.ITIMER_REAL, *timer)
                 signal.pthread_sigmask(signal.SIG_SETMASK, mask)
                 execute(argv, env)
             except BaseException as exc:

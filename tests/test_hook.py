@@ -2181,6 +2181,39 @@ work_until(lambda: sampler.finished)
     assert reason == "closed" and rec.samples and rec.samples[-1].t < since
 
 
+def test_the_latest_stacks_stay_when_the_files_are_closed_twice_in_quick_succession(tmp_path):
+    source = """
+import os, sys, time
+sampler = sys.modules["_whykilled_hook"]._STATE["sampler"]
+write, open_files, written = sampler.appended, sampler.open_files, []
+
+def appended(data, done):
+    write(data, done)
+    written.extend(line for line in data.split(b"\\n") if line[:2] in (b"S ", b"= "))
+
+def work_until(done):
+    latest = time.monotonic() + 60
+    while time.monotonic() < latest and not done():
+        sum(range(1000))
+
+def opened(more):
+    open_files(more=more)
+    if not sampler.finished:
+        os.closerange(3, 1024)  # before there is any sample in the new segment
+
+sampler.appended = appended
+work_until(lambda: written)
+sampler.open_files = opened
+os.closerange(3, 1024)
+work_until(lambda: sampler.finished)
+"""
+    done, run_dir = run_script(tmp_path, source)
+    assert done.returncode == 0 and done.stderr == "", done.stderr
+    rec = next(iter(load_record(run_dir).py.values()))
+    since, reason = rec.blind
+    assert reason == "closed" and rec.samples and rec.samples[-1].t < since
+
+
 @pytest.mark.parametrize("most", [None, 64])
 def test_the_files_of_the_program_have_the_same_numbers_as_without_the_hook(tmp_path, most):
     source = """
@@ -2660,21 +2693,24 @@ import _whykilled_hook as hook
 class Timeout(Exception):
     pass
 
-armed = False
+armed = raised = False
 
 def handler(*_):
+    global raised
     if armed:  # else it comes late: the timer had run out just before it was stopped
+        raised = True
         raise Timeout
 
 signal.signal(signal.SIGALRM, handler)
 sampler = hook._STATE["sampler"]
+monitoring = sys.monitoring
 chance = random.Random(7)
 # What Python makes of it, also without this module. The last one while enable() runs, up to 3.13.
 expected = (Timeout, MemoryError, ValueError)
 end = time.monotonic() + 1.5
-while time.monotonic() < end:
+while time.monotonic() < end or monitoring.get_tool(2):
     profile = cProfile.Profile()
-    enabled = False
+    enabled = raised = False
     try:
         armed = True
         try:
@@ -2687,9 +2723,12 @@ while time.monotonic() < end:
             armed = False
             signal.setitimer(signal.ITIMER_REAL, 0)
     except expected as exc:
-        assert not (enabled and isinstance(exc, ValueError)), exc
+        if isinstance(exc, ValueError):
+            assert raised and not enabled and sys.version_info < (3, 14), exc
+    if chance.random() < 0.5 and not monitoring.get_events(2):
+        continue  # it has stopped, and nobody asks for its results: the next one works
     profile.disable()
-    assert sys.monitoring.get_tool(2) is None
+    assert monitoring.get_tool(2) is None
     assert hook.PROFILER not in sampler.holds
     assert [thread.asked for thread in sampler.threads] == [False]
 """
@@ -2699,6 +2738,86 @@ while time.monotonic() < end:
 def test_signals_that_come_as_a_profile_starts_or_stops(tmp_path):
     done, _ = run_script(tmp_path, SIGNALS_BESIDE_PROFILES)
     assert (done.returncode, done.stderr) == (0, ""), done.stderr
+
+
+@HOOKS_FOR_TOOLS
+@pytest.mark.parametrize("then", ["its results", "the next profile"])
+def test_a_profile_whose_end_was_interrupted(tmp_path, then):
+    # The signal can come before any line of the function that stands for free_tool_id() runs.
+    source = """
+import cProfile, pstats, sys
+import _whykilled_hook as hook
+
+class Timeout(Exception):
+    pass
+
+def interrupted(tool):
+    raise Timeout
+
+def work():
+    return sum(range(100))
+
+def stops(profile):
+    profile.disable()
+    [thread] = hook._STATE["sampler"].threads
+    return sys.monitoring.get_tool(2) is None and not thread.asked
+
+def results(profile):
+    return [name for _, _, name in pstats.Stats(profile).stats if name == "work"]
+
+first, second = cProfile.Profile(), cProfile.Profile()
+real, sys.monitoring.free_tool_id = sys.monitoring.free_tool_id, interrupted
+first.enable()
+work()
+try:
+    first.disable()
+except Timeout:
+    print(sys.monitoring.get_tool(2))
+sys.monitoring.free_tool_id = real
+if sys.argv[1] == "its results":
+    print(stops(first), results(first))
+second.enable()
+work()
+print(stops(second), results(second))
+"""
+    done, _ = run_script(tmp_path, source, then)
+    assert (done.returncode, done.stderr) == (0, ""), done.stderr
+    right = "True ['work']"
+    lines = ["cProfile", right, right] if then == "its results" else ["cProfile", right]
+    assert done.stdout.splitlines() == lines
+
+
+@HOOKS_FOR_TOOLS
+def test_only_a_fork_waits_until_the_kernel_has_dropped_the_thread(tmp_path):
+    # A short profile took ten times as long for that where a processor was hard to get.
+    source = """
+import cProfile, os
+import _whykilled_hook as hook
+
+def fork():
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0)
+    os.waitpid(pid, 0)
+
+waited = []
+hook._wait_gone = waited.append
+[thread] = hook._STATE["sampler"].threads
+profile = cProfile.Profile()
+profile.enable()
+profile.disable()
+print(waited)
+[thread] = hook._STATE["sampler"].threads
+profile.enable()
+fork()
+profile.disable()
+print(waited == [thread.native_id])
+fork()
+print(len(waited), None in waited)
+"""
+    done, _ = run_script(tmp_path, source, flags=("-W", "ignore"))
+    assert (done.returncode, done.stderr) == (0, ""), done.stderr
+    assert done.stdout.splitlines() == ["[]", "True", "2 False"]
 
 
 @HOOKS_FOR_TOOLS
