@@ -101,7 +101,7 @@ SETTLE = 0.05  # seconds in which a sender that goes from process to process is 
 # How many signals of one kind can wait to be passed on, which gives 2000 in a second. The kernel
 # keeps one more, and drops the others that `while kill $pid; do :; done` sends.
 WAITING = 100
-APART = 0.01  # seconds at most that late signals of one kind keep between them
+APART = 0.01  # seconds at most that late signals keep between them
 STALL = 2.0  # seconds a reader may take nothing before a stopped job stops waiting for it
 PIPE_MAX = 1 << 20  # bytes: the most that a pipe holds
 OUTPUT_LOST = 125  # exit code when all went well but for output that could not be written
@@ -159,9 +159,9 @@ class _Arrival:
     t: float  # wall clock
     due: float  # when to pass it on (monotonic)
     early: bool  # it came before the command was started, so the command cannot have it
-    number: int = 0  # ties the two entries about it in the record together
-    noted: bool = False
+    number: int = 0  # ties its entries in the record together, and is 0 before the first one
     scope: str | None = None  # whom it was sent to, as far as that is known (see witness.py)
+    told: bool = False  # nothing more about that can come from the witnesses
 
 
 @dataclass
@@ -286,7 +286,7 @@ class Supervisor:
         self.handover = False  # and gets the terminal whenever whykilled holds it
         self.witnesses: Witnesses | None = None
         self.arrived: list[_Arrival] = []  # signals still to be recorded or passed on
-        self.received = 0
+        self.received = 0  # signals that are in the record
         self.held: set[int] = set()  # blocked for now, see _on_signal()
         self.stop_asked = False
         self.spare: mmap.mmap | None = None  # see SPARE
@@ -526,14 +526,20 @@ class Supervisor:
         To block it is the first step, and one without Python code of the signal module: with
         another step in front of it, whykilled stood still for seconds before the next pause of
         the sender was long enough for both.
+
+        A kind that was blocked before is left like that. It is while whykilled forks, and the
+        child must not get it unblocked: the next signal of this kind would end a witness.
         """
-        _signal.pthread_sigmask(_signal.SIG_BLOCK, (signum,))
+        blocked = _signal.pthread_sigmask(_signal.SIG_BLOCK, (signum,))
         if self.spare is not None and signum in GIVE_BACK:
             # The mapping stays: to take it away can take memory, and this never does.
             self.spare.madvise(mmap.MADV_DONTNEED)
             if signum == REHEARSAL:
                 _signal.pthread_sigmask(_signal.SIG_UNBLOCK, (signum,))
                 return
+        if signum in blocked:
+            self._note_signal(signum)
+            return
         self.held.add(signum)
         self._note_signal(signum)
         if signum not in _signal.sigpending() and self._room_for(signum) > 0:
@@ -544,14 +550,12 @@ class Supervisor:
         return WAITING - sum(arrival.sig == signum for arrival in self.arrived)
 
     def _note_signal(self, signum: int) -> None:
-        self.received += 1
         self.arrived.append(
             _Arrival(
                 int(signum),
                 time.time(),
                 time.monotonic() + SETTLE,
                 early=self.child_pid is None,
-                number=self.received,
             )
         )
 
@@ -579,9 +583,10 @@ class Supervisor:
         assert self.writer is not None
         self._fetch_signals()
         for arrival in self.arrived:
-            if arrival.noted:
+            if arrival.number:
                 continue
-            arrival.noted = True
+            self.received += 1  # and not in the handler: one of another kind can interrupt that
+            arrival.number = self.received
             self.writer.event(
                 "signal",
                 t=arrival.t,
@@ -599,21 +604,23 @@ class Supervisor:
         if self.status is not None:
             self.arrived.clear()  # there is nobody left to pass them on to
         for _ in range(len(self.arrived)):  # and not those that come meanwhile
-            if self.arrived[0].due > time.monotonic():
+            first = self.arrived[0]
+            if not first.number or first.due > time.monotonic():
                 break
-            arrival = self.arrived.pop(0)
-            self._pass_on(arrival)
-            self._keep_apart(arrival)
+            self.arrived.pop(0)
+            self._pass_on(first)
+            self._keep_apart(first)
         self._fetch_signals()
 
     def _keep_apart(self, passed: _Arrival) -> None:
-        """Let the command take this signal before it gets the next one of its kind.
+        """Let the command take this signal before it gets the next one, and the next of its kind.
 
-        When the loop was busy, several are due at once, and the kernel would make one of them.
-        So they keep half of the distance that they came in, which still makes up for the delay.
+        When the loop was busy, several are due at once. The kernel would make one of those of one
+        kind, and the command would get the others in the order of their numbers. So they keep
+        half of the distance that they came in, which still makes up for the delay.
         """
-        following = next((other for other in self.arrived if other.sig == passed.sig), None)
-        if following is not None:
+        same = next((other for other in self.arrived if other.sig == passed.sig), passed)
+        for following in (*self.arrived[:1], same):
             apart = min((following.t - passed.t) / 2, APART)
             if apart >= 0.002:  # the loop waits for whole milliseconds on Linux
                 following.due = max(following.due, time.monotonic() + apart)
@@ -624,12 +631,20 @@ class Supervisor:
         Signals of one kind that come in quick succession, as `timeout` sends them, are only
         one at a witness that has not been asked in between. So an answer holds for each of
         them that has come by now, and a later answer can only widen it.
+
+        For one that was due when the witnesses were asked, it is the last word: its sender was
+        done by then. On a busy machine an answer takes longer than the pause between two signals
+        can be, and with a question for each, a SIGTERM behind them came seconds late.
         """
+        if arrival.told:
+            return arrival.scope
+        asked = time.monotonic()
         answer = None if self.witnesses is None else self.witnesses.scope(arrival.sig)
         self._fetch_signals()  # one that came while a witness was asked is in the answer
         for other in (arrival, *self.arrived):
-            if other.sig == arrival.sig and SCOPES.index(answer) > SCOPES.index(other.scope):
-                other.scope = answer
+            if other.sig == arrival.sig:
+                other.told = other.told or other.due <= asked
+                other.scope = max(other.scope, answer, key=SCOPES.index)
         return arrival.scope
 
     def _pass_on(self, arrival: _Arrival) -> None:

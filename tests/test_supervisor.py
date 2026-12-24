@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from whykilled import supervisor
+from whykilled import supervisor, witness
 from whykilled.classify import lost_output
 from whykilled.process import end_process, spawn
 from whykilled.record import RunWriter, load_record
@@ -298,9 +298,23 @@ def test_a_signal_that_comes_during_the_handler_waits_until_the_loop_fetches_it(
     assert sent == [*three, signal.SIGTERM] and not sup.arrived and not sup.held
 
 
+def test_the_handler_leaves_a_kind_blocked_that_was_blocked_before(receiver):
+    # All are while a witness is forked, and the handler for one that came just before can still
+    # run then. The witness would get this kind unblocked, and the next one would end it.
+    sup, _ = receiver
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, signal.valid_signals())
+    try:
+        sup._on_signal(signal.SIGTERM, None)
+        assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    assert [arrival.sig for arrival in sup.arrived] == [signal.SIGTERM] and not sup.held
+
+
 @pytest.mark.parametrize("apart, wait", [(0.1, 0.01), (0.008, 0.004), (0.003, 0.0), (0.0, 0.0)])
-def test_late_signals_of_one_kind_keep_a_distance(receiver, clock, apart, wait):
-    # In one go, the command would get them as one signal.
+def test_late_signals_keep_a_distance(receiver, clock, apart, wait):
+    # In one go, the command would get those of one kind as one signal, and the last one could
+    # overtake them.
     sup, sent = receiver
     for sig in (signal.SIGUSR1, signal.SIGUSR1, signal.SIGUSR1, signal.SIGTERM):
         signal.raise_signal(sig)
@@ -311,9 +325,70 @@ def test_late_signals_of_one_kind_keep_a_distance(receiver, clock, apart, wait):
         clock[0] = max(clock[0], sup.arrived[0].due)
         sup._handle_signals()
         turns.append(len(sent))
-    assert turns == ([1, 2, 4] if wait else [4])
+    assert turns == ([1, 2, 3, 4] if wait else [4])
     assert sent == [*3 * [signal.SIGUSR1], signal.SIGTERM]
-    assert clock[0] == pytest.approx(101.0 + 4 * apart + 2 * wait)
+    assert clock[0] == pytest.approx(101.0 + 4 * apart + 3 * wait)
+
+
+def test_a_kind_keeps_its_distance_across_another_one(receiver, clock):
+    # The two pauses are too short to be kept, and not both of them together.
+    sup, sent = receiver
+    for sig in (signal.SIGUSR1, signal.SIGTERM, signal.SIGUSR1):
+        signal.raise_signal(sig)
+        clock[0] += 0.003
+    clock[0] += 1.0
+    sup._handle_signals()
+    assert sent == [signal.SIGUSR1, signal.SIGTERM]
+    clock[0] += 0.003
+    sup._handle_signals()
+    assert sent == [signal.SIGUSR1, signal.SIGTERM, signal.SIGUSR1]
+
+
+def test_a_stop_request_behind_many_signals_is_not_late_on_a_busy_machine(receiver, clock):
+    # A witness needs 0.1 s for an answer there. It was asked about each signal by itself, and
+    # a SIGTERM behind 100 of them reached the command 8 seconds late.
+    sup, sent = receiver
+    coming = [(100.0 + n * 0.02, signal.SIGUSR1) for n in range(100)]
+    coming.append((102.0, signal.SIGTERM))
+
+    def wait_until(then: float) -> None:
+        while coming and coming[0][0] <= then:
+            clock[0] = max(clock[0], coming[0][0])
+            signal.raise_signal(coming.pop(0)[1])
+        clock[0] = max(clock[0], then)
+
+    class Busy:
+        renamed = True
+
+        def scope(self, sig: int) -> str:
+            wait_until(clock[0] + 0.1)
+            return "process"
+
+    sup.witnesses = Busy()
+    while coming or sup.arrived:
+        wait_until(min([at for at, _ in coming[:1]] + [first.due for first in sup.arrived[:1]]))
+        sup._handle_signals()
+    assert sent == [*100 * [signal.SIGUSR1], signal.SIGTERM]
+    assert clock[0] < 102.6
+
+
+def test_two_signals_never_have_the_same_number(receiver, clock, monkeypatch, tmp_path):
+    # The report ties what is known about a signal together by its number.
+    sup, _ = receiver
+    also = iter([signal.SIGTERM])
+
+    def now() -> float:
+        for sig in also:  # it comes in the middle of the handler for another kind
+            signal.raise_signal(sig)
+        return clock[0]
+
+    monkeypatch.setattr(supervisor.time, "time", now)
+    signal.raise_signal(signal.SIGUSR1)
+    clock[0] += supervisor.SETTLE
+    sup._handle_signals()
+    rec = load_record(tmp_path)
+    assert [(ev["n"], ev["name"]) for ev in rec.all("signal")] == [(1, "SIGTERM"), (2, "SIGUSR1")]
+    assert [ev["n"] for ev in rec.all("passed")] == [1, 2]
 
 
 def test_many_signals_of_one_kind_are_all_passed_on(receiver):
@@ -451,6 +526,26 @@ def test_a_burst_of_signals_to_the_group_is_answered_as_one(tmp_path, monkeypatc
     sup.writer.close()
     passed = [(ev["n"], ev["scope"], ev["to"]) for ev in load_record(tmp_path).all("passed")]
     assert passed == [*((n, "group", "nobody") for n in range(1, 6)), (6, "process", "command")]
+
+
+def test_both_witnesses_are_asked_before_one_of_them_answers(monkeypatch):
+    # On a busy machine each has to wait for its turn, and they can do that at the same time.
+    steps: list[str] = []
+
+    class Noting:
+        def __init__(self, signals, apart: bool, earlier: Noting | None = None) -> None:
+            self.name = "far" if apart else "near"
+
+        def ask(self, sig: int) -> None:
+            steps.append(f"question to {self.name}")
+
+        def answer(self, deadline: float) -> bool:
+            steps.append(f"answer of {self.name}")
+            return self.name == "near"
+
+    monkeypatch.setattr(witness, "Witness", Noting)
+    assert witness.Witnesses([signal.SIGTERM], apart=True).scope(signal.SIGTERM) == "group"
+    assert steps == ["question to near", "question to far", "answer of near", "answer of far"]
 
 
 def test_an_answer_holds_for_all_that_came_while_the_witness_was_asked(

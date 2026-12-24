@@ -104,12 +104,17 @@ class Witness:
             raise ConnectionError("the witness has gone")
         return answer != b"\0"
 
-    def saw(self, sig: int, deadline: float) -> bool | None:
-        """Has `sig` come since this was last asked? None when there is no answer."""
+    def ask(self, sig: int) -> None:
+        """Ask whether `sig` has come since this was last asked."""
+        if self.pid is not None and not self.silent:
+            with contextlib.suppress(OSError):  # answer() finds that the witness has gone
+                self.sock.sendall(bytes([sig]))
+
+    def answer(self, deadline: float) -> bool | None:
+        """The answer to ask(), or None when there is none."""
         if self.pid is None or self.silent:
             return None
         try:
-            self.sock.sendall(bytes([sig]))
             if self.renamed is None:
                 self.renamed = self._read(deadline)
             return self._read(deadline)
@@ -152,8 +157,11 @@ class Witnesses:
         """Who `sig`, which whykilled has received, was sent to: "process" for whykilled
         alone, "group", "all", or None when there is no witness to tell."""
         deadline = time.monotonic() + ANSWER
-        near = self.near.saw(sig, deadline)
-        far = self.far.saw(sig, deadline) if self.far is not None else False
+        self.near.ask(sig)
+        if self.far is not None:  # before the first one answers: each has to wait for its turn
+            self.far.ask(sig)
+        near = self.near.answer(deadline)
+        far = self.far.answer(deadline) if self.far is not None else False
         if far:
             return "all"
         return None if near is None else "group" if near else "process"
