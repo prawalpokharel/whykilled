@@ -1965,16 +1965,19 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
     if v.fatal(kills, wrapped) and not v.before(kills, stop):
         late = wrapped and not v.tied(kills, LAUNCHER)
         return _oom(v, prefix, victim, inferred=late)
-    if v.fatal(host_kills, wrapped) and not v.before(host_kills, stop):
-        if kills is None:
+    if v.fatal(host_kills, wrapped):
+        window = OOM_WINDOW if _remote_client(v) else LAUNCHER
+        if v.before(host_kills, stop):
+            pass  # the command went on until something else asked it to stop
+        elif kills is None:
             return _oom_by_host(v, prefix, victim, sure=not wrapped and bool(v.dying(host_kills)))
-        if wrapped and v.tied(host_kills, OOM_WINDOW if _remote_client(v) else LAUNCHER):
+        elif wrapped and v.tied(host_kills, window):
             note = (
                 f"{v.name('oom_kill')} of this job's own cgroup stayed at {kills.last}: "
                 "the process that was killed ran in another cgroup"
             )
             return _oom(v, prefix, victim, elsewhere=True, after=[note])
-        if wrapped:
+        if wrapped and kills is not None:
             foreign = v.when(host_kills)
 
     diagnosis = _killed_by_a_process(v, wrapped, prefix, victim, cpu, stop, stale)

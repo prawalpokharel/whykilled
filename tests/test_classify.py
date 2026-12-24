@@ -1358,6 +1358,7 @@ SHORT = host(300 * MIB)  # hardly any memory is left
     [
         ({}, "The record shows no out-of-memory kill", ("medium", "low")),
         ({"stop": 20.0}, "waited 20.0 s, and then sent SIGKILL", ("high", "medium")),
+        ({"stop": 5.0}, "waited 5.00 s, and then sent SIGKILL", ("high", "medium")),
         ({"cpu": 1800.3}, "CPU time", ("medium", "low")),
         ({"mem": 11 * GIB, "seen": SHORT}, "while memory was running out", ("medium", "low")),
         ({"mem": 15 * MIB, "seen": SHORT}, "it was an unlikely pick", ("low", "low")),
@@ -1366,7 +1367,7 @@ SHORT = host(300 * MIB)  # hardly any memory is left
     ],
 )
 def test_an_oom_kill_in_another_cgroup_is_named_beside_every_other_cause(case, said, levels):
-    # Only the first of these reports had it.
+    # Only the first of these reports had it. The stop requests come before and after the kill.
     seen, mem = case.get("seen", ROOMY), case.get("mem", 60 * MIB)
     for kills, confidence in enumerate(levels):
         b = RecordBuilder(argv=("bash", "train.sh")).baseline(cg=cg(mem, None, swap=0), host=seen)
