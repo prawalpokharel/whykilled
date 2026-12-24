@@ -32,6 +32,26 @@ main()
 """
 
 
+# For a program that has to get stacks: it goes on until it has them. Beside a busy thread the
+# sampler waits for the interpreter lock, and how long that takes depends on the machine.
+STACKS = """
+import glob, os, time
+
+def stacks():
+    # how many of this process are in its record
+    count = 0
+    for path in glob.glob(os.path.join(os.environ["WHYKILLED_RUN_DIR"], "py-%d.*" % os.getpid())):
+        with open(path, "rb") as file:
+            count += sum(line[:2] in (b"S ", b"= ") for line in file)
+    return count
+
+def compute_until(enough):  # two more than there are: the first can be of what came before
+    end = time.monotonic() + 30
+    while stacks() < enough and time.monotonic() < end:
+        sum(range(100_000))
+"""
+
+
 def hook_env(run_dir, **extra):
     env = dict(os.environ)
     env["PYTHONPATH"] = HOOK_DIR
@@ -83,7 +103,12 @@ def outer():
 
 outer()
 """
-    done, run_dir = run_script(tmp_path, source)
+    end = """
+for _ in range(20):
+    if stacks() < 5:
+        outer()
+"""
+    done, run_dir = run_script(tmp_path, source + STACKS + end)
     assert done.returncode == 0, done.stderr
     records = load_record(run_dir).py
     assert len(records) == 1
@@ -300,24 +325,21 @@ def test_a_broken_sitecustomize_fails_the_same_way_as_without_the_hook(tmp_path)
 
 
 def test_forked_children_get_their_own_record_and_fork_stays_quiet(tmp_path):
-    source = """
-import os, time
-
+    source = (
+        STACKS
+        + """
 def child_work():
-    deadline = time.time() + 0.4
-    while time.time() < deadline:
-        pass
+    compute_until(stacks() + 2)
 
 pid = os.fork()
 if pid == 0:
     child_work()
     os._exit(0)
 os.waitpid(pid, 0)
-deadline = time.time() + 0.2
-while time.time() < deadline:
-    pass
+compute_until(stacks() + 2)
 print(os.getpid(), pid)
 """
+    )
     # -W always shows Python 3.12's "fork in a multi-threaded process" warning every time.
     # (-W error does not help: the interpreter clears that warning when it is an error.)
     done, run_dir = run_script(tmp_path, source, flags=("-W", "always"))
@@ -984,7 +1006,7 @@ def deep(n):
     return deep(n - 1) if n else sum(range(1000))
 
 hook._real.write = on_a_full_disk
-end = time.monotonic() + 10.0
+end = time.monotonic() + 40.0
 while not failed and time.monotonic() < end:
     deep(30)
 time.sleep(0.2)  # one stack all the time: short lines, so no further segment begins
@@ -1020,7 +1042,7 @@ def deep(n):
     return deep(n - 1) if n else sum(range(1000))
 
 hook._real.write = on_a_full_disk
-end = time.monotonic() + 10.0
+end = time.monotonic() + 40.0
 while not state["failing"] and time.monotonic() < end:
     deep(30)
 began = time.monotonic()
@@ -1552,8 +1574,10 @@ def test_a_fork_with_no_python_function_below_it(tmp_path):
 
 
 def test_a_fork_that_c_code_makes_stays_quiet(tmp_path):
-    source = """
-import os, subprocess, sys, time
+    source = (
+        STACKS
+        + """
+import subprocess, sys
 
 def child_setup():
     os.write(1, b"set up\\n")
@@ -1563,16 +1587,18 @@ while time.monotonic() < end:
     pass
 for _ in range(20):
     subprocess.run([sys.executable, "-S", "-c", "pass"], preexec_fn=child_setup, check=True)
-end = time.monotonic() + 0.3
-while time.monotonic() < end:
-    pass
+print(time.time())
+compute_until(stacks() + 2)
 """
+    )
     done, run_dir = run_script(tmp_path, source, flags=("-W", "always"), timeout=300)
-    assert done.returncode == 0 and done.stdout == "set up\n" * 20, done.stderr
+    assert done.returncode == 0, done.stderr
+    *each, after = done.stdout.splitlines()
+    assert each == ["set up"] * 20
     stray = 1 if sys.platform == "darwin" else 0  # see test_many_forks_in_a_row_stay_quiet
     assert done.stderr.count("is multi-threaded") <= stray, done.stderr
     parent = min(load_record(run_dir).py.values(), key=lambda rec: rec.started)
-    assert parent.exit_t - parent.samples[-1].t < 0.2
+    assert parent.samples[-1].t > float(after)  # its stacks go on
 
 
 @pytest.mark.skipif(not hasattr(os, "unshare"), reason="Python 3.12 and later on Linux have it")
@@ -2366,13 +2392,19 @@ def test_faulthandler_is_set_up_while_a_profile_is_on(tmp_path):
     assert load_record(run_dir).watched == {int(pid)}
 
 
-FORKS_WHERE_NO_THREAD_IS_ALLOWED = """
-import os, sys, threading, time
+FORKS_WHERE_NO_THREAD_IS_ALLOWED = (
+    STACKS
+    + """
+import sys, threading
+
+allowed = False
 
 def crunch():
     end = time.monotonic() + 0.3
     while time.monotonic() < end:
         sum(range(100))
+    if allowed:
+        compute_until(stacks() + 2)
 
 def child():
     pid = os.fork()
@@ -2386,9 +2418,11 @@ crunch()
 first = child()
 if sys.argv[1] == "allow":
     threading.stack_size(0)  # the usual one
+    allowed = True
 print(os.getpid(), first, child())
 crunch()
 """
+)
 
 
 @pytest.mark.parametrize("later", ["allow", "refuse"])
@@ -2748,7 +2782,9 @@ def test_the_numbers_of_a_profile_are_right(tmp_path):
     assert done.stdout.splitlines() == ["leaf 0", "fork 0"]
 
 
-PROFILED = """
+PROFILED = (
+    STACKS
+    + """
 import cProfile, os, signal, sys, time
 
 def spin(seconds):
@@ -2757,7 +2793,7 @@ def spin(seconds):
         sum(range(1000))
 
 def before():
-    spin(0.2)
+    compute_until(stacks() + 2)
 
 def during():
     spin(0.2)
@@ -2772,7 +2808,7 @@ def during():
     os.waitpid(pid, 0)
 
 def after():
-    spin(0.2)
+    compute_until(stacks() + 2)
 
 profile = cProfile.Profile()
 before()
@@ -2787,6 +2823,7 @@ except (TypeError, ValueError):
     pass
 after()
 """
+)
 
 
 @HOOKS_FOR_TOOLS
@@ -2991,19 +3028,20 @@ print(len(waited), None in waited)
 
 @HOOKS_FOR_TOOLS
 def test_a_tool_that_is_no_profiler_does_not_stop_the_stacks(tmp_path):
-    source = """
-import sys, time
+    source = (
+        STACKS
+        + """
+import sys
 
 def covered():
-    end = time.monotonic() + 0.3
-    while time.monotonic() < end:
-        sum(range(1000))
+    compute_until(stacks() + 2)
 
 sys.monitoring.use_tool_id(sys.monitoring.COVERAGE_ID, "coverage")
 covered()
 sys.monitoring.free_tool_id(sys.monitoring.COVERAGE_ID)
 print(sys.monitoring.use_tool_id.__name__, sys.monitoring.free_tool_id.__name__)
 """
+    )
     done, run_dir = run_script(tmp_path, source)
     assert (done.returncode, done.stderr) == (0, ""), done.stderr
     assert done.stdout == "use_tool_id free_tool_id\n"
