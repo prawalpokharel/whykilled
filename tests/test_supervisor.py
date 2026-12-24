@@ -248,18 +248,72 @@ def receiver(tmp_path, monkeypatch):
     assert not blocked and not ours  # one that still waited is not for the program around us
 
 
-def test_a_second_signal_of_a_kind_waits_until_the_loop_fetches_it(receiver):
+@pytest.fixture
+def clock(monkeypatch):
+    """The time as the supervisor reads it. Only the test moves it on."""
+    now = [100.0]
+    monkeypatch.setattr(supervisor.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(supervisor.time, "time", lambda: now[0])
+    return now
+
+
+def test_signals_of_one_kind_are_all_noted_while_the_loop_is_busy(receiver, clock):
+    # The kernel kept one of those that came until the loop had asked the witnesses.
     sup, sent = receiver
-    for sig in (signal.SIGTERM, signal.SIGTERM, signal.SIGUSR1, signal.SIGTERM):
+    four = [signal.SIGTERM, signal.SIGTERM, signal.SIGUSR1, signal.SIGTERM]
+    for sig in four:
         signal.raise_signal(sig)
-    assert [arrival.sig for arrival in sup.arrived] == [signal.SIGTERM, signal.SIGUSR1]
+    assert [arrival.sig for arrival in sup.arrived] == four and not sup.held
+    clock[0] += supervisor.SETTLE
     sup._handle_signals()
+    assert sent == four and not sup.arrived and not sup.held
+
+
+def follow(sup, monkeypatch, count):
+    """The next `count` signals each come while the one before is noted."""
+    note, left = sup._note_signal, iter(range(count))
+
+    def and_the_next_one_is_there(sig: int) -> None:
+        note(sig)
+        if next(left, None) is not None:
+            signal.raise_signal(sig)
+
+    monkeypatch.setattr(sup, "_note_signal", and_the_next_one_is_there)
+
+
+def test_a_signal_that_comes_during_the_handler_waits_until_the_loop_fetches_it(
+    receiver, clock, monkeypatch
+):
+    sup, sent = receiver
+    follow(sup, monkeypatch, 1)
+    signal.raise_signal(signal.SIGTERM)
+    assert len(sup.arrived) == 1 and sup.held == {signal.SIGTERM}
+    signal.raise_signal(signal.SIGUSR1)
     three = [signal.SIGTERM, signal.SIGUSR1, signal.SIGTERM]
+    sup._handle_signals()
     assert [arrival.sig for arrival in sup.arrived] == three and not sup.held
     signal.raise_signal(signal.SIGTERM)
-    time.sleep(supervisor.SETTLE)
+    clock[0] += supervisor.SETTLE
     sup._handle_signals()
     assert sent == [*three, signal.SIGTERM] and not sup.arrived and not sup.held
+
+
+@pytest.mark.parametrize("apart, wait", [(0.1, 0.01), (0.008, 0.004), (0.003, 0.0), (0.0, 0.0)])
+def test_late_signals_of_one_kind_keep_a_distance(receiver, clock, apart, wait):
+    # In one go, the command would get them as one signal.
+    sup, sent = receiver
+    for sig in (signal.SIGUSR1, signal.SIGUSR1, signal.SIGUSR1, signal.SIGTERM):
+        signal.raise_signal(sig)
+        clock[0] += apart
+    clock[0] += 1.0  # the loop was busy
+    turns = []
+    while sup.arrived:
+        clock[0] = max(clock[0], sup.arrived[0].due)
+        sup._handle_signals()
+        turns.append(len(sent))
+    assert turns == ([1, 2, 4] if wait else [4])
+    assert sent == [*3 * [signal.SIGUSR1], signal.SIGTERM]
+    assert clock[0] == pytest.approx(101.0 + 4 * apart + 2 * wait)
 
 
 def test_many_signals_of_one_kind_are_all_passed_on(receiver):
@@ -273,23 +327,17 @@ def test_many_signals_of_one_kind_are_all_passed_on(receiver):
     assert sent == [signal.SIGUSR1] * 80 and not sup.held
 
 
-def test_only_some_signals_of_one_kind_wait_to_be_passed_on(receiver, monkeypatch):
+def test_only_some_signals_of_one_kind_wait_to_be_passed_on(receiver, clock, monkeypatch):
     # `while kill $pid; do :; done` sends more than whykilled can pass on.
     sup, sent = receiver
-    note = sup._note_signal
-
-    def and_the_next_one_is_there(sig: int) -> None:
-        note(sig)
-        signal.raise_signal(sig)
-
-    monkeypatch.setattr(sup, "_note_signal", and_the_next_one_is_there)
+    follow(sup, monkeypatch, 10_000)
     signal.raise_signal(signal.SIGTERM)
     some = [signal.SIGTERM] * supervisor.WAITING
     for turn in range(3):
         sup._handle_signals()
         assert sent == turn * some
         assert [arrival.sig for arrival in sup.arrived] == some and sup.held == {signal.SIGTERM}
-        time.sleep(supervisor.SETTLE)
+        clock[0] += supervisor.SETTLE
     sup.status = 0  # the command has ended
     sup._handle_signals()
     assert sent == 2 * some
@@ -403,6 +451,32 @@ def test_a_burst_of_signals_to_the_group_is_answered_as_one(tmp_path, monkeypatc
     sup.writer.close()
     passed = [(ev["n"], ev["scope"], ev["to"]) for ev in load_record(tmp_path).all("passed")]
     assert passed == [*((n, "group", "nobody") for n in range(1, 6)), (6, "process", "command")]
+
+
+def test_an_answer_holds_for_all_that_came_while_the_witness_was_asked(
+    receiver, clock, monkeypatch
+):
+    # The witness keeps one of them, and has none for the next question.
+    sup, _ = receiver
+    sup.witnesses, sup.own_group = Pending(), True
+    groups: list[bool] = []
+    monkeypatch.setattr(sup, "_send", lambda sig, group: groups.append(group) or True)
+    ask = sup.witnesses.scope
+
+    def two_more_come(sig: int) -> str:
+        sup.witnesses.scope = ask
+        sup.witnesses.waiting = True
+        follow(sup, monkeypatch, 1)
+        signal.raise_signal(sig)
+        assert sup.held  # the second one came during the handler for the first
+        return ask(sig)
+
+    sup.witnesses.scope = two_more_come
+    signal.raise_signal(signal.SIGTERM)
+    while sup.arrived:
+        clock[0] += supervisor.SETTLE
+        sup._handle_signals()
+    assert groups == [True] * 3
 
 
 def test_without_witnesses_the_command_gets_the_signal(tmp_path, monkeypatch):

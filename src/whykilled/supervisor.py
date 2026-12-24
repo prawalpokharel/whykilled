@@ -101,6 +101,7 @@ SETTLE = 0.05  # seconds in which a sender that goes from process to process is 
 # How many signals of one kind can wait to be passed on, which gives 2000 in a second. The kernel
 # keeps one more, and drops the others that `while kill $pid; do :; done` sends.
 WAITING = 100
+APART = 0.01  # seconds at most that late signals of one kind keep between them
 STALL = 2.0  # seconds a reader may take nothing before a stopped job stops waiting for it
 PIPE_MAX = 1 << 20  # bytes: the most that a pipe holds
 OUTPUT_LOST = 125  # exit code when all went well but for output that could not be written
@@ -517,10 +518,14 @@ class Supervisor:
         deals with it, also with one that came before the command was started.
 
         Signals can come faster than a process can run a handler for each, and it does nothing
-        else then. So this kind of signal is blocked from here on. The loop fetches those that
-        come next, and unblocks it when there are none. To block it is the first step, and one
-        without Python code of the signal module: with another step in front of it, whykilled
-        stood still for seconds before the next pause of the sender was long enough for both.
+        else then. So this kind of signal is blocked in here, and stays blocked when the next one
+        is there by the end. The loop fetches that one and those that come after it, and unblocks
+        the kind when there are none. At other times the next one has its own handler at once: the
+        loop can be busy for longer than a moment, and the kernel keeps only one of a kind.
+
+        To block it is the first step, and one without Python code of the signal module: with
+        another step in front of it, whykilled stood still for seconds before the next pause of
+        the sender was long enough for both.
         """
         _signal.pthread_sigmask(_signal.SIG_BLOCK, (signum,))
         if self.spare is not None and signum in GIVE_BACK:
@@ -531,6 +536,12 @@ class Supervisor:
                 return
         self.held.add(signum)
         self._note_signal(signum)
+        if signum not in _signal.sigpending() and self._room_for(signum) > 0:
+            self._release((signum,))
+
+    def _room_for(self, signum: int) -> int:
+        """How many more signals of this kind can wait to be passed on?"""
+        return WAITING - sum(arrival.sig == signum for arrival in self.arrived)
 
     def _note_signal(self, signum: int) -> None:
         self.received += 1
@@ -548,7 +559,7 @@ class Supervisor:
         """Afterwards each kind that is still blocked has some that wait to be passed on, and the
         loop comes back for them."""
         for sig in tuple(self.held):
-            for _ in range(WAITING - sum(arrival.sig == sig for arrival in self.arrived)):
+            for _ in range(self._room_for(sig)):
                 if sig not in signal.sigpending():
                     self._release((sig,))
                     break
@@ -557,7 +568,7 @@ class Supervisor:
 
     def _release(self, signals: Collection[int]) -> None:
         self.held.difference_update(signals)  # first: the handler can run in the next line
-        signal.pthread_sigmask(signal.SIG_UNBLOCK, signals)
+        _signal.pthread_sigmask(_signal.SIG_UNBLOCK, signals)
 
     def _handle_signals(self) -> None:
         """Record the signals that have arrived, and pass them on.
@@ -590,8 +601,22 @@ class Supervisor:
         for _ in range(len(self.arrived)):  # and not those that come meanwhile
             if self.arrived[0].due > time.monotonic():
                 break
-            self._pass_on(self.arrived.pop(0))
+            arrival = self.arrived.pop(0)
+            self._pass_on(arrival)
+            self._keep_apart(arrival)
         self._fetch_signals()
+
+    def _keep_apart(self, passed: _Arrival) -> None:
+        """Let the command take this signal before it gets the next one of its kind.
+
+        When the loop was busy, several are due at once, and the kernel would make one of them.
+        So they keep half of the distance that they came in, which still makes up for the delay.
+        """
+        following = next((other for other in self.arrived if other.sig == passed.sig), None)
+        if following is not None:
+            apart = min((following.t - passed.t) / 2, APART)
+            if apart >= 0.002:  # the loop waits for whole milliseconds on Linux
+                following.due = max(following.due, time.monotonic() + apart)
 
     def _scope(self, arrival: _Arrival) -> str | None:
         """Whom a signal was sent to.
@@ -601,6 +626,7 @@ class Supervisor:
         them that has come by now, and a later answer can only widen it.
         """
         answer = None if self.witnesses is None else self.witnesses.scope(arrival.sig)
+        self._fetch_signals()  # one that came while a witness was asked is in the answer
         for other in (arrival, *self.arrived):
             if other.sig == arrival.sig and SCOPES.index(answer) > SCOPES.index(other.scope):
                 other.scope = answer

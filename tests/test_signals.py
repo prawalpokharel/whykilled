@@ -151,13 +151,33 @@ def test_a_limit_on_cpu_time_counts_for_the_job_and_not_for_whykilled(base, tmp_
     assert not load_record(list_runs(base)[-1]).all("signal")
 
 
-def test_signals_without_a_pause_do_not_keep_whykilled_from_ending(base):
-    job = "trap '' TERM; echo ready; sleep 0.5; exit 7"
+def test_signals_that_come_while_whykilled_is_busy_all_reach_the_job(base, tmp_path):
+    # The kernel keeps one of a kind until whykilled takes it. A witness that gets no CPU time
+    # kept whykilled from that, so that 3 of these 6 reached the job.
+    proc = start_cli("run", "--", PY, script(tmp_path, COUNTS), base=base, start_new_session=True)
+    job = int(read_line(proc, "pid ").split()[0])
+    witnesses = [p for p, parent, _, _ in processes() if parent == proc.pid and p != job]
+    assert len(witnesses) == 2
+    for pid in witnesses:
+        os.kill(pid, signal.SIGSTOP)
+    for _ in range(6):
+        os.kill(proc.pid, signal.SIGUSR1)
+        time.sleep(0.1)
+    for pid in witnesses:
+        os.kill(pid, signal.SIGCONT)
+    got = counted(proc)
+    assert got in (6 * ["SIGUSR1"], 5 * ["SIGUSR1"])  # one can be lost on a busy machine
+
+
+def test_signals_without_a_pause_do_not_keep_whykilled_from_ending(base, tmp_path):
+    begun = tmp_path / "begun"
+    job = f"trap '' TERM; echo ready; until [ -e {begun} ]; do sleep 0.05; done; sleep 0.5; exit 7"
     proc = start_cli("run", "--", "sh", "-c", job, base=base, start_new_session=True)
     try:
         read_line(proc, "ready")
-        until_it_is_gone = 'while kill "$0" 2>/dev/null; do :; done'
-        with subprocess.Popen(["sh", "-c", until_it_is_gone, str(proc.pid)]) as sender:
+        until_it_is_gone = 'kill "$0" && : > "$1"; while kill "$0" 2>/dev/null; do :; done'
+        sending = ["sh", "-c", until_it_is_gone, str(proc.pid), str(begun)]
+        with subprocess.Popen(sending) as sender:
             try:
                 assert proc.wait(60) == 7
             finally:
