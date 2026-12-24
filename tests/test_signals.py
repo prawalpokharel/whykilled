@@ -107,6 +107,22 @@ def test_the_job_gets_signals_that_were_blocked_when_whykilled_was_started(base,
     assert proc.returncode == 0
 
 
+def test_whykilled_ends_by_sigint_also_where_that_was_blocked(base, tmp_path):
+    job = script(
+        tmp_path,
+        "import os, signal; signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
+        "signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})\n"
+        "os.kill(os.getpid(), signal.SIGINT)\n",
+    )
+    usual = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    try:
+        proc = start_cli("run", "--", PY, job, base=base, start_new_session=True)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, usual)
+    proc.communicate(timeout=60)
+    assert proc.returncode == -signal.SIGINT  # as the shell would see the job itself
+
+
 @pytest.mark.parametrize("name", ["ALRM", "XCPU"])
 def test_the_signals_of_a_time_limit_reach_the_job(base, name):
     # Perl's `alarm 60; exec @ARGV` sends the first one, and a batch system the other.

@@ -139,6 +139,7 @@ def _end_by_interrupt() -> int:
         with contextlib.suppress(OSError, ValueError, AttributeError):
             stream.flush()
     signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})  # it can have been at the start
     os.kill(os.getpid(), signal.SIGINT)
     return 128 + signal.SIGINT
 
