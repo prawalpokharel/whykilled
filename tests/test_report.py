@@ -374,6 +374,8 @@ def test_a_process_whose_stacks_ended_early_says_why(reason, words):
     assert f"note: no stack was taken after that: {words}" in text
     assert "no sample was taken in the last" not in text
     assert to_json(b.build(), classify(b.build()))["no_stack_because"].startswith(words)
+    # The record has when a profile was on, and not when it ended.
+    assert ("a native call that came right after it" in text) is (reason == "profiler")
     b.py[100] = python(100, [], blind=(START, reason))
     assert f"none: {words}" in flat(text_of(b))
 
