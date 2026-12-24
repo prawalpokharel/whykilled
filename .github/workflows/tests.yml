@@ -246,6 +246,39 @@ jobs:
           name: ${{ env.RECORD }}
           path: ${{ env.RECORD }}.txt
 
+  # The numbers for signals in quick succession, much output and profiles, for
+  # recorded/limits.log. Only when a run by hand asks for it.
+  limits:
+    name: limits (${{ matrix.os }})
+    if: inputs.overhead
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-26.04]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: python -m pip install .
+      - name: Wait until the runner is done with its own start
+        run: |
+          for _ in $(seq 90); do
+            python -c "import os, sys; sys.exit(os.getloadavg()[0] >= 1.5)" && break
+            sleep 10
+          done
+      - run: |
+          { lsb_release --short --description
+            python scripts/limits.py busy idle flood output profile; } > limits.log 2>&1 || failed=1
+          cat limits.log
+          exit "${failed:-0}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: limits-${{ matrix.os }}
+          path: limits.log
+
   # Builds the package the way a release does and installs the result, so that a
   # packaging mistake fails here and not on the day of a release.
   package:
