@@ -273,9 +273,11 @@ CHECK_NATIVE = [
     "or let it leave a core dump (`ulimit -c unlimited`).",
 ]
 CHECK_CORE = [
-    "The crash left a core dump. To see where in the native code it was, open that in a debugger "
-    "such as gdb or lldb. /proc/sys/kernel/core_pattern says where it went, and where that names "
-    "systemd-coredump, `coredumpctl debug` opens the last one.",
+    "The kernel made a core dump of the crash. To see where in the native code it was, open that "
+    "in a debugger such as gdb or lldb. /proc/sys/kernel/core_pattern names the file, or after a "
+    "`|` the program on the host that got the dump. Where that is systemd-coredump, `coredumpctl "
+    "debug` opens the last one. Ubuntu's apport often keeps none: run the job once more after "
+    "`ulimit -c unlimited` then, or under the debugger.",
 ]
 CHECK_CORE_MAC = [
     "The crash left a core dump. To see where in the native code it was, open that in lldb. macOS "
@@ -1130,8 +1132,8 @@ class _View:
 
     @cached_property
     def _crashed(self) -> float | None:
-        """The earliest time that the command can have crashed at, when it left a core dump: the
-        kernel writes that before the process ends. After a crash comes no more output from it,
+        """The earliest time that the command can have crashed at, when the kernel made a core
+        dump: it writes that before the process ends. After a crash comes no more output from it,
         and no Python stack. Without a core dump this is the end."""
         if self.end is None or not (self.exit or {}).get("core"):
             return self.end
@@ -3055,10 +3057,22 @@ def _crash(v: _View, name: str, prefix: list[str], extra: list[str]) -> Diagnosi
             "faulthandler wrote the Python stack of another process that crashed (shown below)"
         )
     evidence += _signal_lines(v)
-    said = {hint.kind for hint in hints if v.near_end(hint.t)}
+    near = [hint for hint in hints if v.near_end(hint.t)]
+    said = {hint.kind for hint in near}
+    # With a core dump, a message from long before the end counts as well, but less: the program
+    # may have got over what it says, and nothing shows how long the kernel took for the dump.
+    kind = next((kind for kind in ("alloc", "heap", "shm") if kind in said), None)
+    age = min((v.end - hint.t for hint in near if hint.kind == kind), default=0.0)
+    when = "just before the end"
+    if age > OOM_WINDOW:
+        when = (
+            f"{fmt_secs(age)} before the end (the kernel can have been writing the core dump "
+            "since then)"
+        )
     title = f"crash in native code ({name})"
     # An exit code that stands for the signal (`prefix`) is less than the signal itself.
-    confidence = "high" if not prefix or noted or said else "medium"
+    sure = (not prefix or noted or said) and age <= OOM_WINDOW
+    confidence = "high" if sure else "medium"
     if noted:
         checks = ["The Python stack at the crash shows which call entered the native code."]
     else:
@@ -3078,9 +3092,9 @@ def _crash(v: _View, name: str, prefix: list[str], extra: list[str]) -> Diagnosi
     if "alloc" in said:
         title = f"a memory allocation failed, and the process ended with {name}"
         summary = (
-            "The output reports a failed memory allocation just before the end. The process "
-            f"was refused memory and did not go on without it: it ended with {name}. An OOM "
-            "kill is something else: it is a SIGKILL, and the process cannot print anything."
+            f"The output reports a failed memory allocation {when}. The process was refused "
+            f"memory and did not go on without it: it ended with {name}. An OOM kill is "
+            "something else: it is a SIGKILL, and the process cannot print anything."
         )
         limit = _limit_line(v)
         evidence += [line for line in (limit, _usage_line(v), _host_line(v)) if line]
@@ -3089,7 +3103,7 @@ def _crash(v: _View, name: str, prefix: list[str], extra: list[str]) -> Diagnosi
         title = f"the JavaScript heap was full, and the process ended with {name}"
         summary = (
             "V8, the JavaScript engine of Node.js, has a limit of its own for the heap. The "
-            "output reports that the heap was full just before the end, and V8 then ends the "
+            f"output reports that the heap was full {when}, and V8 then ends the "
             "process itself. An OOM kill is something else: it is a SIGKILL, and the process "
             "cannot print anything."
         )
@@ -3100,7 +3114,8 @@ def _crash(v: _View, name: str, prefix: list[str], extra: list[str]) -> Diagnosi
             f"The process ended with {name}, which is what it gets for writing to shared "
             "memory when /dev/shm is full."
         )
-        confidence = "high" if "shm" in said and shm is not None and shm[1] else "medium"
+        sure = "shm" in said and age <= OOM_WINDOW and shm is not None and shm[1]
+        confidence = "high" if sure else "medium"
         checks = CHECK_SHM
     else:
         # A program that has turned faulthandler on for itself has its words in the output.

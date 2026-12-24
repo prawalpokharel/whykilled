@@ -542,7 +542,8 @@ def test_kept_files_are_opened_once_and_read_anew(tmp_path, monkeypatch):
         for path in paths:
             Path(path).write_text(text)
         assert [files.read(path) for path in paths] == [text] * 3
-    assert opened == paths[:2]  # and the third one in the usual way
+    assert opened == [*paths, *paths[2:] * 3]  # there was no room for the third one
+    opened.clear()
 
     # The cgroup is gone, and later there is another one with that name.
     def gone(*args):
@@ -552,7 +553,7 @@ def test_kept_files_are_opened_once_and_read_anew(tmp_path, monkeypatch):
         patch.setattr(os, "pread", gone)
         assert files.read(paths[0]) is None
     assert list(files.fds) == [paths[1]]
-    assert files.read(paths[0]) == "" and opened == [*paths[:2], paths[0]]
+    assert files.read(paths[0]) == "" and opened == paths[:1]
     held = list(files.fds.values())
     files.close()
     for fd in held:
@@ -574,7 +575,6 @@ def test_a_file_that_the_kernel_does_not_have_is_looked_for_once(tmp_path, monke
     monkeypatch.setattr(os, "pread", not_supported)
     for most in (2, 0):
         files, opened[:] = probes.KeptFiles(most), []
-        monkeypatch.setattr(probes, "_read_text", lambda path: opened.append(path))
         assert [files.read(path) for path in (none, off, none, off)] == [None] * 4
         assert opened == [none, off] and not files.fds
     # One that was there can come back with its cgroup.
@@ -588,6 +588,25 @@ def test_a_file_that_the_kernel_does_not_have_is_looked_for_once(tmp_path, monke
     monkeypatch.setattr(os, "pread", real_read)
     assert files.read(off) == "1\n"
     files.close()
+
+
+@pytest.mark.parametrize("most", [2, 0])
+def test_a_file_is_not_given_up_for_an_error_that_passes(tmp_path, monkeypatch, most):
+    path = tmp_path / "memory.events"
+    path.write_text("oom_kill 0\n")
+    files, real, closed = probes.KeptFiles(most), (os.open, os.pread, os.close), []
+
+    def fails(*args):
+        raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+
+    monkeypatch.setattr(os, "close", lambda fd: closed.append(fd) or real[2](fd))
+    for name, what in (("open", real[0]), ("pread", real[1])):
+        monkeypatch.setattr(os, name, fails)
+        assert files.read(str(path)) is None
+        monkeypatch.setattr(os, name, what)
+        assert files.read(str(path)) == "oom_kill 0\n"
+    files.close()
+    assert len(closed) == (2 if most else 3)  # each that was opened
 
 
 def test_a_sample_opens_no_file_of_the_cgroup_again(tmp_path, monkeypatch):

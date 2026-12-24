@@ -2571,14 +2571,50 @@ def test_a_report_says_no_more_about_the_place_of_a_crash_than_the_record_shows(
 
 
 def test_the_advice_goes_by_whether_there_is_a_core_dump():
-    advice = "let it leave a core dump"
-    for platform, where in (("linux", "/proc/sys/kernel/core_pattern"), ("darwin", "/cores")):
+    # On Linux the kernel says that there was one also when the program that got it has thrown it
+    # away. Ubuntu's apport does that with `ulimit -c 0`, for a program that is in no package.
+    advice, made = "let it leave a core dump", "The kernel made a core dump of the crash."
+    for platform, words in (
+        ("linux", [made, "/proc/sys/kernel/core_pattern", "keeps none", "`ulimit -c unlimited`"]),
+        ("darwin", ["The crash left a core dump.", "/cores"]),
+    ):
         without, (first, *_) = (
             crash_that_nothing_noted(signum=6, core=core, platform=platform).checks
             for core in (False, True)
         )
-        assert advice in without[0] and where not in without[0]
-        assert advice not in first and "The crash left a core dump" in first and where in first
+        assert advice in without[0] and words[1] not in without[0]
+        assert advice not in first and all(word in first for word in words)
+
+
+@pytest.mark.parametrize(
+    "message, name, says",
+    [
+        ("warning: Cannot allocate memory, no cache", "SIGSEGV", "allocation failed"),
+        ("FATAL ERROR: JavaScript heap out of memory", "SIGABRT", "heap was full"),
+        (SHM_LINE, "SIGBUS", "shared memory"),
+    ],
+)
+def test_a_message_from_before_a_long_core_dump_is_no_sure_sign(message, name, says):
+    # The program may have got over it, and have crashed for another reason much later.
+    def crash(before: float, core: bool) -> Diagnosis:
+        b = RecordBuilder(argv=("./solver",)).baseline(host=ROOMY)
+        for t in range(10, 600, 10):
+            b.sample(float(t), mem=GIB, host=ROOMY, shm=[63 * MIB, 64 * MIB])
+        b.out(600.0 - before, message, stream="e")
+        b.exit(600.0, signal={"SIGSEGV": 11, "SIGABRT": 6, "SIGBUS": 7}[name], name=name, core=core)
+        return classify(b.final(host=ROOMY).build())
+
+    for core in (False, True):
+        d = crash(20.0, core)
+        assert d.confidence == "high" and says in d.title
+        assert ("just before the end" in d.summary) == (name != "SIGBUS")
+    d = crash(85.0, True)
+    assert d.confidence == "medium" and says in d.title
+    dump = "(the kernel can have been writing the core dump since then)"
+    assert (f"1 min 25 s before the end {dump}" in d.summary) == (name != "SIGBUS")
+    if name != "SIGBUS":  # that /dev/shm was full shows in the samples as well
+        d = crash(85.0, False)
+        assert "crash in native code" in d.title and "before the end" not in d.summary
 
 
 @pytest.mark.parametrize("last", [29.9, 9.0, None])

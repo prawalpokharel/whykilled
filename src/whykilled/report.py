@@ -141,8 +141,8 @@ def _silence(
     `last`: nothing of the stack record comes after the span. A write that found no room
     leaves its mark at the start of the next one, so only then do whykilled's own writes
     have to tell. And only then may Python have been gone: the kernel takes a while to end a
-    process with much memory, and os.exec() turns it into another program. `dumped`: it left
-    a core dump at its end.
+    process with much memory, and os.exec() turns it into another program. `dumped`: the
+    kernel made a core dump of it at its end.
     """
     alive = py.pid == rec.child_pid if alive is None else alive
     if torn or _failed(py, *span) or (last and _no_room(rec, *span)):
@@ -161,9 +161,9 @@ def _silence(
         )
     elif dumped:
         why = (
-            "The crash left a core dump. The kernel writes that before the process ends, which "
-            "can take seconds for each GiB of memory. Or one native call held the interpreter "
-            f"lock before the crash, {busy}, or the process was stalled."
+            "The kernel made a core dump before the process ended, which can take seconds for "
+            "each GiB of memory. Or one native call held the interpreter lock before the crash, "
+            f"{busy}. Or the process was stalled or had turned into another program."
         )
     elif last:
         why = (

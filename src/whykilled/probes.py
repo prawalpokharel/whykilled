@@ -8,6 +8,7 @@ value that cannot be read is left out of the result.
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import re
 import shutil
@@ -49,38 +50,41 @@ class KeptFiles:
     whykilled passes no signal on in that time. To read an open file again took milliseconds.
 
     It takes as long to find that there is no such file, and each kernel lacks some of them. So
-    one that could not be read the first time is not looked for again. One that could may come
-    back, when its cgroup is made anew.
+    one that is not there the first time is not looked for again. One that was there may come
+    back, when its cgroup is made anew. Other errors may pass.
     """
 
     def __init__(self, most: int = KEPT) -> None:
         self.most = most
         self.fds: dict[str, int] = {}
-        self.known: dict[str, bool] = {}  # could it be read the first time?
+        self.known: dict[str, bool] = {}  # was it there the first time?
 
     def read(self, path: str) -> str | None:
         if self.known.get(path) is False:
             return None
-        text = self._read(path)
-        self.known.setdefault(path, text is not None)
-        return text
+        try:
+            data = self._read(path)
+        except OSError as err:
+            if err.errno in (errno.ENOENT, errno.EOPNOTSUPP):  # the second for psi=0
+                self.known.setdefault(path, False)
+            return None
+        self.known[path] = True
+        return data.decode("ascii", "replace")
 
-    def _read(self, path: str) -> str | None:
-        if path not in self.fds:
-            if len(self.fds) >= self.most:
-                return _read_text(path)
-            try:
-                self.fds[path] = os.open(path, os.O_RDONLY)
-            except OSError:
-                return None
+    def _read(self, path: str) -> bytes:
+        fd = self.fds.pop(path, None)
+        if fd is None:
+            fd = os.open(path, os.O_RDONLY)
         data = b""
         try:
-            while chunk := os.pread(self.fds[path], 1 << 14, len(data)):
+            while chunk := os.pread(fd, 1 << 14, len(data)):
                 data += chunk
-        except OSError:  # the cgroup was removed, or the kernel does not count this
-            os.close(self.fds.pop(path))
-            return None
-        return data.decode("ascii", "replace")
+            if len(self.fds) < self.most:
+                self.fds[path] = fd
+        finally:
+            if path not in self.fds:  # no room, or the cgroup was removed
+                os.close(fd)
+        return data
 
     def close(self) -> None:
         while self.fds:

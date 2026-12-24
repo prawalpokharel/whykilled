@@ -222,15 +222,15 @@ def test_a_core_dump_explains_a_gap_before_the_end():
     command, _, other = flat(text_of(b, all_stacks=True)).partition(" pid 200, ")
     other, _, _ = other.partition(" Last output ")
     assert (
-        "note: no sample was taken in the last 20.2 s. The crash left a core dump. The kernel "
-        "writes that before the process ends, which can take seconds for each GiB of memory. "
-        "Or one native call held the interpreter lock before the crash, or several Python "
-        "threads kept it busy, or the process was stalled. The stack shows"
+        "note: no sample was taken in the last 20.2 s. The kernel made a core dump before the "
+        "process ended, which can take seconds for each GiB of memory. Or one native call held "
+        "the interpreter lock before the crash, or several Python threads kept it busy. Or the "
+        "process was stalled or had turned into another program. The stack shows"
     ) in command
     assert "core dump" not in other and "Either this process had ended" in other
     core["core"] = False
     text = flat(text_of(b))
-    assert "left a core dump" not in text and "so one native call probably held it" in text
+    assert "made a core dump" not in text and "so one native call probably held it" in text
 
 
 def test_stacks_that_are_missing_because_the_disk_was_full():
