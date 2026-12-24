@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import os
+import resource
 import shutil
 import signal
 import sys
@@ -200,6 +201,7 @@ def spawn(
     foreground: int | None = None,
     die_with_parent: bool = False,
     timer: tuple[float, float] = (0.0, 0.0),
+    cpu_limit: tuple[int, int] | None = None,
     held: Collection[int] = (),
 ) -> int:
     """fork and exec `argv`. Return the pid, or raise OSError if it cannot be started.
@@ -207,8 +209,9 @@ def spawn(
     `new_group` puts the program in a process group of its own, and `foreground`, a
     terminal descriptor, makes that group the terminal's foreground. `die_with_parent`
     has the kernel send the program SIGKILL when this process dies (Linux only). `timer` is
-    for signal.setitimer(): fork() does not pass a timer on, and exec() does. `held` are signals
-    that this process has blocked for itself alone.
+    for signal.setitimer(): fork() does not pass a timer on, and exec() does. `cpu_limit` is the
+    RLIMIT_CPU that the program gets, and `held` are signals that it gets unblocked: this
+    process has changed both for itself alone.
     """
     err_r, err_w = os.pipe()
     set_option = prctl() if die_with_parent else None
@@ -246,6 +249,8 @@ def spawn(
                     os.dup2(stderr, 2)
                 if timer[0]:
                     signal.setitimer(signal.ITIMER_REAL, *timer)
+                if cpu_limit is not None:
+                    resource.setrlimit(resource.RLIMIT_CPU, cpu_limit)
                 signal.pthread_sigmask(signal.SIG_SETMASK, mask.difference(held))
                 execute(argv, env)
             except BaseException as exc:

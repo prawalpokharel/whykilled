@@ -1389,6 +1389,11 @@ class Supervisor:
         timer = signal.setitimer(signal.ITIMER_REAL, 0) if opts.leaving else (0.0, 0.0)
         if timer[0]:
             self.writer.event("timer", left=round(timer[0], 3))
+        # A limit on CPU time counts for each process. At the soft one the kernel would send
+        # whykilled a SIGXCPU for its own use of it, and the command would get that passed on.
+        cpu_limit = resource.getrlimit(resource.RLIMIT_CPU)
+        if opts.leaving:
+            resource.setrlimit(resource.RLIMIT_CPU, (cpu_limit[1], cpu_limit[1]))
         try:
             try:
                 ours = self.handover and self._foreground() == os.getpgrp()
@@ -1402,6 +1407,7 @@ class Supervisor:
                     foreground=self.ctty if ours else None,
                     die_with_parent=True,
                     timer=timer,
+                    cpu_limit=cpu_limit,
                     held=self.held,
                 )
             except OSError as exc:

@@ -115,6 +115,41 @@ def test_a_timer_that_was_set_before_whykilled_started_goes_on_to_the_job(base, 
     assert 3600 - spent - 1 <= timer["left"] <= 3600
 
 
+A_BUSY_WHYKILLED = """
+import resource, sys, time
+from pathlib import Path
+from whykilled.cli import main
+from whykilled.probes import Probe
+
+def busy(self, pid):
+    while time.process_time() < 1.5:
+        pass
+    Path(sys.argv[-1]).touch()
+    return sample(self, pid)
+
+sample, Probe.sample = Probe.sample, busy
+resource.setrlimit(resource.RLIMIT_CPU, (1, resource.getrlimit(resource.RLIMIT_CPU)[1]))
+sys.exit(main())
+"""
+
+
+def test_a_limit_on_cpu_time_counts_for_the_job_and_not_for_whykilled(base, tmp_path):
+    # The kernel counts for each process, and sent whykilled a SIGXCPU for its own use. The job,
+    # which had used next to nothing, got that passed on.
+    job = 'while [ ! -e "$0" ]; do sleep 0.05; done; sleep 0.3; ulimit -St; exit 5'
+    whykilled = [PY, script(tmp_path, A_BUSY_WHYKILLED, "busy.py")]
+    done = subprocess.run(
+        [*whykilled, "run", "--", "sh", "-c", job, str(tmp_path / "busy")],
+        env=dict(os.environ, WHYKILLED_DIR=str(base)),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert (done.returncode, done.stdout) == (5, "1\n"), done.stderr
+    assert not load_record(list_runs(base)[-1]).all("signal")
+
+
 def test_signals_without_a_pause_do_not_keep_whykilled_from_ending(base):
     job = "trap '' TERM; echo ready; sleep 0.5; exit 7"
     proc = start_cli("run", "--", "sh", "-c", job, base=base, start_new_session=True)
