@@ -10,7 +10,6 @@ from __future__ import annotations
 import ctypes
 import os
 import re
-import resource
 import shutil
 import signal
 import socket
@@ -48,13 +47,25 @@ class KeptFiles:
     To open one, the kernel takes a lock that it also needs to make and to remove cgroups. On a
     machine where other containers came and went, that could take seconds for one sample, and
     whykilled passes no signal on in that time. To read an open file again took milliseconds.
+
+    It takes as long to find that there is no such file, and each kernel lacks some of them. So
+    one that could not be read the first time is not looked for again. One that could may come
+    back, when its cgroup is made anew.
     """
 
     def __init__(self, most: int = KEPT) -> None:
         self.most = most
         self.fds: dict[str, int] = {}
+        self.known: dict[str, bool] = {}  # could it be read the first time?
 
     def read(self, path: str) -> str | None:
+        if self.known.get(path) is False:
+            return None
+        text = self._read(path)
+        self.known.setdefault(path, text is not None)
+        return text
+
+    def _read(self, path: str) -> str | None:
         if path not in self.fds:
             if len(self.fds) >= self.most:
                 return _read_text(path)
@@ -66,7 +77,7 @@ class KeptFiles:
         try:
             while chunk := os.pread(self.fds[path], 1 << 14, len(data)):
                 data += chunk
-        except OSError:  # the cgroup was removed
+        except OSError:  # the cgroup was removed, or the kernel does not count this
             os.close(self.fds.pop(path))
             return None
         return data.decode("ascii", "replace")
@@ -812,6 +823,8 @@ def exit_readings(pid: int, root: str = "/") -> dict:
             out["cpu"] = ticks / os.sysconf("SC_CLK_TCK")
         except (IndexError, ValueError, OSError):
             pass
+    import resource  # Windows has none, where the command line only says so
+
     for key, which, limit in (
         ("cpu_limit", resource.RLIMIT_CPU, 1),
         ("as_limit", resource.RLIMIT_AS, 0),

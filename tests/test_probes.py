@@ -553,12 +553,41 @@ def test_kept_files_are_opened_once_and_read_anew(tmp_path, monkeypatch):
         assert files.read(paths[0]) is None
     assert list(files.fds) == [paths[1]]
     assert files.read(paths[0]) == "" and opened == [*paths[:2], paths[0]]
-    assert files.read(str(tmp_path / "none")) is None
     held = list(files.fds.values())
     files.close()
     for fd in held:
         with pytest.raises(OSError):
             os.fstat(fd)
+
+
+def test_a_file_that_the_kernel_does_not_have_is_looked_for_once(tmp_path, monkeypatch):
+    # To look for one waits as long as to open one. Docker Desktop has no memory.pressure, and
+    # Linux before 5.19 no memory.peak.
+    opened, real, real_read = [], os.open, os.pread
+    monkeypatch.setattr(os, "open", lambda path, *how: opened.append(path) or real(path, *how))
+    none, off = str(tmp_path / "none"), str(tmp_path / "off")
+    Path(off).write_text("1\n")
+
+    def not_supported(*args):  # memory.pressure, where the kernel was started with psi=0
+        raise OSError(errno.EOPNOTSUPP, os.strerror(errno.EOPNOTSUPP))
+
+    monkeypatch.setattr(os, "pread", not_supported)
+    for most in (2, 0):
+        files, opened[:] = probes.KeptFiles(most), []
+        monkeypatch.setattr(probes, "_read_text", lambda path: opened.append(path))
+        assert [files.read(path) for path in (none, off, none, off)] == [None] * 4
+        assert opened == [none, off] and not files.fds
+    # One that was there can come back with its cgroup.
+    monkeypatch.setattr(os, "pread", real_read)
+    files = probes.KeptFiles(2)
+    assert files.read(off) == "1\n"
+    monkeypatch.setattr(os, "pread", not_supported)
+    os.rename(off, none)
+    assert files.read(off) is files.read(off) is None
+    os.rename(none, off)
+    monkeypatch.setattr(os, "pread", real_read)
+    assert files.read(off) == "1\n"
+    files.close()
 
 
 def test_a_sample_opens_no_file_of_the_cgroup_again(tmp_path, monkeypatch):
@@ -577,9 +606,8 @@ def test_a_sample_opens_no_file_of_the_cgroup_again(tmp_path, monkeypatch):
     sample = probe.sample(100)
     assert sample["cg"]["cur"] == 7 * MIB and sample["cg"]["ev"]["oom_kill"] == 1
     assert sample["above"] == [1] and probe.oom_counts() == [1, 0]
-    assert [path for path in opened if str(tmp_path / "pod") in str(path)] == [
-        str(tmp_path / "pod/job/memory.peak")  # there is none
-    ]
+    assert not (tmp_path / "pod/job/memory.peak").exists()
+    assert not [path for path in opened if str(tmp_path / "pod") in str(path)]
     probe.close()
     assert not probe.files.fds
 
