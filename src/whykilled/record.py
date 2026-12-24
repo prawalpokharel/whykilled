@@ -678,6 +678,7 @@ class Record:
     output: dict[str, list[OutLine]] = field(default_factory=dict)
     py: dict[int, PyRecord] = field(default_factory=dict)
     faults: dict[int, str] = field(default_factory=dict)
+    watched: set[int] = field(default_factory=set)  # where faulthandler was to write into those
     cut: bool = False  # the disk had no room for whykilled's last entries
 
     def first(self, kind: str) -> dict | None:
@@ -1192,6 +1193,7 @@ def _read_py(run_dir: Path) -> dict[int, PyRecord]:
 
 
 def _read_faults(run_dir: Path) -> dict[int, str]:
+    """What faulthandler wrote in each process where it was to write into the record."""
     faults: dict[int, str] = {}
     try:
         names = os.listdir(run_dir)
@@ -1206,8 +1208,7 @@ def _read_faults(run_dir: Path) -> dict[int, str]:
             continue
         text = data.decode("utf-8", "replace")
         text = "\n".join(clean_text(line) for line in text.splitlines()).strip()
-        if text:
-            faults[int(match.group(1))] = text
+        faults[int(match.group(1))] = text
     return faults
 
 
@@ -1215,7 +1216,8 @@ def load_record(path: Path) -> Record:
     path = Path(path)
     events = [ev for ev in map(_event, _read_jsonl(path / "events.jsonl")) if ev is not None]
     samples = [s for s in map(_sample, _read_jsonl(path / "samples.jsonl")) if s is not None]
-    faults = _read_faults(path)
+    watched = _read_faults(path)
+    faults = {pid: text for pid, text in watched.items() if text}
     crashed = [ev["crashed"] for ev in events if ev["k"] == "end" and ev.get("crashed") is not None]
     if crashed:  # a process that outlived the run can crash later, which is not part of it
         faults = {pid: text for pid, text in faults.items() if pid in crashed[-1]}
@@ -1227,5 +1229,6 @@ def load_record(path: Path) -> Record:
         output=_read_output(path),
         py=_read_py(path),
         faults=faults,
+        watched=set(watched),
         cut=any(_cut_short(_read_bytes(path / f"{name}.jsonl")) for name in ("events", "samples")),
     )

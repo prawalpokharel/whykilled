@@ -873,6 +873,9 @@ def test_a_memory_error_names_the_limit_on_the_process():
     (ended,) = (ev for ev in b.events if "as_limit" in ev)
     ended["stack_limit"] = 8 * MIB  # `ulimit -s`, which is also the size of a thread's stack
     assert told.format(72) in text_of(classify(b.build()))
+    assert "`--stack-interval 0` runs" in text_of(classify(b.build()))
+    b.meta["faulthandler"] = True  # a thread turns that on
+    assert "`--stack-interval 0 --no-faulthandler` runs" in text_of(classify(b.build()))
     b.meta["stack_interval"] = 0
     assert "sampler thread" not in text_of(classify(b.build()))
     b.meta["stack_interval"] = 0.1
@@ -2407,6 +2410,33 @@ def test_a_crash_without_a_python_stack_does_not_send_anyone_to_it(platform):
     d = classify(b.build())
     assert "an extension module, a library or the interpreter." in d.summary
     assert "Without `--no-faulthandler` the report has the Python stack" in d.checks[1]
+
+
+def test_a_crash_that_faulthandler_could_not_note_may_be_for_lack_of_stack():
+    def told(platform="linux", signum=11, exit_t=None, pid=100, code=None, output=None) -> bool:
+        b = RecordBuilder(platform=platform, faulthandler=True).baseline(host=ROOMY)
+        if output:
+            b.out(9.9, output, stream="e")
+        if code is None:
+            b.exit(10.0, signal=signum)
+        else:
+            b.exit(10.0, code=code)
+        b.py[pid] = PyRecord(pid=pid, started=b.START)
+        b.py[pid].exit_t = None if exit_t is None else b.START + exit_t
+        b.watched = {pid}
+        d = classify(b.final(host=ROOMY).build())
+        assert d.cause == "crash"
+        found = ["used up its stack" in d.summary, "no Python stack of the crash" in text_of(d)]
+        found.append("very deep recursion" in d.checks[0])
+        assert len(set(found)) == 1
+        return found[0]
+
+    assert told()
+    assert told(code=139, pid=200)  # sh gives the end of its child that way
+    assert not told(pid=200)  # the command itself is no Python program
+    assert not told(exit_t=9.9)  # after its end faulthandler is off
+    assert not told(signum=6) and not told(platform="darwin")
+    assert not told(output="Fatal Python error: Segmentation fault")  # it was set by the program
 
 
 def test_interrupt_from_the_terminal():

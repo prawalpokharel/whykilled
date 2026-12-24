@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import wait_for
+from conftest import USES_UP_ITS_STACK, wait_for
 from whykilled.record import load_record
 from whykilled.supervisor import HOOK_DIR, pipe_ids
 
@@ -2301,6 +2301,87 @@ def test_faulthandler_set_by_the_program_is_left_alone(tmp_path):
     assert len(list(run_dir.glob("fault-*"))) == 1
 
 
+MANY_KINDS_AT_ONCE = """
+import faulthandler, os, signal, time
+
+ends_it = {signal.SIGSEGV, signal.SIGBUS, signal.SIGFPE, signal.SIGILL, signal.SIGABRT}
+ends_it |= {signal.SIGKILL, signal.SIGSTOP}
+# SIGCONT and the signals that stop a process take each other away while they wait.
+kinds = signal.valid_signals() - ends_it - {signal.SIGCONT}
+got = []
+for kind in kinds:
+    signal.signal(kind, lambda signum, frame: got.append(signum))
+
+def all_at_once():
+    del got[:]
+    signal.pthread_sigmask(signal.SIG_BLOCK, kinds)
+    for kind in kinds:
+        os.kill(os.getpid(), kind)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, kinds)
+    end = time.monotonic() + 10  # the sampler's thread can take those of a crash, as SIGTRAP
+    while len(got) < len(kinds) and time.monotonic() < end:
+        time.sleep(0.001)
+    print(faulthandler.is_enabled(), sorted(got) == sorted(kinds), flush=True)
+
+all_at_once()
+pid = os.fork()
+if pid == 0:
+    all_at_once()
+    os._exit(0)
+signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+print(os.waitpid(pid, 0)[1])
+"""
+
+
+@pytest.mark.parametrize("interval", ["0", "0.01"])
+def test_many_kinds_of_signals_at_the_same_moment_do_not_end_the_program(tmp_path, interval):
+    # The first faulthandler.enable() gives the thread that calls it a second stack for signal
+    # handlers. On Linux that has room for about five, and the kernel then ended the program.
+    done, _ = run_script(
+        tmp_path,
+        MANY_KINDS_AT_ONCE,
+        flags=("-W", "error"),
+        WHYKILLED_STACK_INTERVAL=interval,
+        WHYKILLED_FAULTHANDLER="1",
+    )
+    assert (done.returncode, done.stderr) == (0, ""), done
+    assert done.stdout.splitlines() == ["True True", "True True", "0"]
+
+
+THEIRS_AT_THE_START = """
+import _whykilled_hook as hook
+
+if {no_threads}:
+    def refused(self):
+        raise RuntimeError("can't start new thread")
+
+    hook._Thread.start = refused
+else:
+    import cProfile
+
+    cProfile.Profile().enable()
+"""
+
+
+@pytest.mark.parametrize("no_threads", [False, True])
+def test_faulthandler_is_set_up_whatever_else_goes_on_at_the_start(tmp_path, no_threads):
+    # A thread does that on Linux. The sampler's thread waits for the end of a profile.
+    site = tmp_path / "theirs"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text(THEIRS_AT_THE_START.format(no_threads=no_threads))
+    done, run_dir = run_script(
+        tmp_path,
+        "import faulthandler, os\nprint(faulthandler.is_enabled(), os.getpid())\n",
+        PYTHONPATH=os.pathsep.join([HOOK_DIR, str(site)]),
+        WHYKILLED_STACK_INTERVAL="0",
+        WHYKILLED_FAULTHANDLER="1",
+    )
+    enabled, pid = done.stdout.split()
+    assert (done.returncode, done.stderr) == (0, ""), done
+    assert enabled == str(not no_threads or sys.platform != "linux")
+    assert load_record(run_dir).watched == {int(pid)}
+
+
 SETS_UP_FAULTHANDLER_ITSELF = """
 import faulthandler, os, shutil, sys, time
 import _whykilled_hook as hook
@@ -3318,6 +3399,14 @@ crash_here()
     assert len(faults) == 1
     text = next(iter(faults.values()))
     assert "Segmentation fault" in text and "crash_here" in text
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="macOS has room for that")
+def test_a_program_that_uses_up_its_stack_leaves_no_python_stack_of_that(tmp_path):
+    done, run_dir = run_script(tmp_path, USES_UP_ITS_STACK, WHYKILLED_FAULTHANDLER="1")
+    assert (done.returncode, done.stderr) == (-signal.SIGSEGV, ""), done
+    record = load_record(run_dir)
+    assert record.faults == {} and record.watched == {int(done.stdout)}
 
 
 @crashes

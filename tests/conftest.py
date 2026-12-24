@@ -87,6 +87,7 @@ class RecordBuilder:
         self.output: dict = {}
         self.py: dict = {}
         self.faults: dict = {}
+        self.watched: set = set()
         self.cut = False
         self.child_pid = 100
         self.child_start = None  # what process_start() gave for the command
@@ -158,6 +159,7 @@ class RecordBuilder:
             output=dict(self.output),
             py=dict(self.py),
             faults=dict(self.faults),
+            watched=self.watched | set(self.faults),
             cut=self.cut,
         )
 
@@ -250,6 +252,20 @@ def pytest_runtest_makereport(item, call):
 
 
 # ------------------------------------------------------------------------------ CLI runs
+
+
+# A crash for lack of stack, on Linux. macOS has a limit that only counts from the next exec() on.
+USES_UP_ITS_STACK = """
+import os, resource, sys
+
+print(os.getpid(), flush=True)
+sys.setrecursionlimit(1_000_000)
+resource.setrlimit(resource.RLIMIT_STACK, (256 << 10, resource.getrlimit(resource.RLIMIT_STACK)[1]))
+deep = []
+for _ in range(100_000):
+    deep = [deep]
+repr(deep)
+"""
 
 
 def cli(*args: str) -> list[str]:

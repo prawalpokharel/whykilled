@@ -12,6 +12,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from functools import cached_property
+from itertools import chain
 
 from .probes import KMSG_KILL, KernelLog, pid_space, process_start, read_host_linux
 from .record import AWAY, BESIDE, HERE, Record, pid_alive, place_of
@@ -266,6 +267,10 @@ CHECK_HEAP = [
 CHECK_NATIVE = [
     "To see where in the native code it crashed, run it under a debugger such as gdb or lldb, "
     "or let it leave a core dump (`ulimit -c unlimited`).",
+]
+CHECK_STACK = [
+    "Look for a very deep recursion. `ulimit -s` shows how large the stack of the main thread can "
+    "get. If the job gets through after `ulimit -s unlimited`, that was it.",
 ]
 CHECK_SHM = [
     "Look at `df -h /dev/shm` while the job runs. Docker gives a container 64 MiB there "
@@ -1541,9 +1546,12 @@ def _limit_line(v: _View) -> str | None:
     taken = THREAD_HEAP + (ex.get("stack_limit") or THREAD_STACK)
     sampled = v.rec.py and v.meta.get("stack_interval")
     if sampled and str(v.meta.get("libc")).startswith("glibc") and limit < 40 * taken:
+        without = "`--stack-interval 0`"
+        if v.meta.get("faulthandler"):  # another thread turns that on
+            without = "`--stack-interval 0 --no-faulthandler`"
         text += (
             f", and whykilled's sampler thread takes about {taken >> 20} MiB of that in each "
-            "Python process: `--stack-interval 0` runs the job without it"
+            f"Python process: {without} runs the job without it"
         )
     return text
 
@@ -2964,6 +2972,14 @@ def _signalled(v: _View, name: str, wrapped: bool) -> Diagnosis:
     )
 
 
+def _unnoted(v: _View, wrapped: bool) -> bool:
+    """Did a Python process crash without a word from faulthandler, which was on in it?"""
+    if v.rec.faults or any("Fatal Python error" in x.text for x in chain(*v.rec.output.values())):
+        return False  # the second is from a program that has turned it on for itself
+    pids = v.rec.watched if wrapped else v.rec.watched & {v.rec.child_pid}
+    return any(pid not in v.rec.py or v.rec.py[pid].exit_t is None for pid in pids)
+
+
 def _crash(v: _View, name: str, prefix: list[str], extra: list[str]) -> Diagnosis:
     hints = _output_hints(v)
     evidence = prefix + [f"{name} means {CRASH_SIGNALS[name]}", *(hint.text for hint in hints)]
@@ -3020,6 +3036,15 @@ def _crash(v: _View, name: str, prefix: list[str], extra: list[str]) -> Diagnosi
         if v.rec.child_pid not in v.rec.py:  # not a Python program, as far as the record shows
             where = "the program itself or a library"
         summary = f"The process crashed with {name}. The fault is in native code: {where}."
+        if v.linux and name == "SIGSEGV" and _unnoted(v, bool(prefix)):
+            evidence.append(
+                "the record has no Python stack of the crash, although faulthandler was on"
+            )
+            summary += (
+                " Or the process had used up its stack, as in a very deep recursion. faulthandler "
+                "can write nothing then."
+            )
+            checks = CHECK_STACK + checks
         if name == "SIGBUS":
             summary += (
                 " A file or shared memory that is mapped into memory gives the same signal "

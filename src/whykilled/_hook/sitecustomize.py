@@ -423,13 +423,14 @@ class _Thread(object):
     """A thread that takes no signals, and that can be joined although the threading module
     does not know it.
 
-    It rests while a profiler runs (see _wrap_use_tool_id), and it can begin and end during that.
-    So all but _main() is C code, which no profiler gets to see.
+    With `rests` it rests while a profiler runs (see _wrap_use_tool_id), and it can begin and end
+    during that. So all but _main() is C code, which no profiler gets to see.
     """
 
-    def __init__(self, target):
+    def __init__(self, target, rests=True):
         # Called with a function that waits until the thread has to stop, and whether it rested.
         self.target = target
+        self.rests = rests
         self.native_id = None
         self.started = []  # gets an item when there is a thread
         self.begun = _allocate_lock()  # held until the thread runs
@@ -485,7 +486,7 @@ class _Thread(object):
     def _rest(self):
         """An iterator. Running through it waits while there is a profiler, and until the thread
         has to stop at most. It makes no object, because the program has its collector as it is."""
-        if _get_tool is None:
+        if _get_tool is None or not self.rests:
             return iter(())
         taken = iter(partial(_get_tool, 2), None)
         waits = starmap(self.stop.acquire, repeat((True, PROFILE_CHECK)))
@@ -1293,6 +1294,31 @@ class _FaultFile(object):
         return self.fd
 
 
+def _fault_enable(stream):
+    """faulthandler.enable(), which on Linux must not be called by the main thread first.
+
+    The thread that calls it first gets a small second stack for signal handlers, so that a crash
+    can be noted when its own stack is full. From then on Python's handlers of all other signals
+    run there too, and it has room for about five of them. When more kinds of signals are due at
+    the same moment, as after a while without a processor, the kernel ends the process with
+    SIGSEGV, or on arm64 they overwrite other memory. The main thread takes the signals of the
+    program. So a thread that takes none gets that stack, and ends. The price is that nothing is
+    noted when the stack of the main thread is full.
+    """
+    import faulthandler
+
+    enable = partial(faulthandler.enable, file=stream, all_threads=True)
+    if _STATE.get("fault_stack") or not sys.platform.startswith("linux"):
+        enable()
+        return
+    thread = _Thread(lambda stopped, rested: enable(), rests=False)
+    thread.start()
+    while not thread.ends():
+        pass
+    _wait_gone(thread.native_id)
+    _STATE["fault_stack"] = faulthandler.is_enabled()
+
+
 def _fault_setup(run_dir, forked=False):
     """Send faulthandler's crash tracebacks to fault-<pid>.txt, unless the program set it up."""
     if not _STATE.get("fault_wanted"):
@@ -1318,7 +1344,7 @@ def _fault_setup(run_dir, forked=False):
         old, file = file, _open(os.path.join(run_dir, "fault-%d.txt" % _real.getpid()))
         stream = _FaultFile(file[0])
         _STATE["fault"] = (_weakref.ref(stream), file)
-        faulthandler.enable(file=stream, all_threads=True)
+        _fault_enable(stream)
         if old not in (None, file):  # the same if this was interrupted after _open() before
             _close([old])
     except Exception as exc:

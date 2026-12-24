@@ -776,7 +776,8 @@ def test_crash_stacks_from_after_the_run_are_not_part_of_it(tmp_path):
     assert set(load_record(tmp_path).faults) == {10, 20}  # nothing says which came later
     end = {"t": 60.0, "k": "end", "crashed": [10]}
     (tmp_path / "events.jsonl").write_text(json.dumps(end) + "\n")
-    assert set(load_record(tmp_path).faults) == {10}
+    rec = load_record(tmp_path)
+    assert set(rec.faults) == {10} and rec.watched == {10, 20}
 
 
 def test_stack_record_exit_marker_and_garbage(tmp_path):
@@ -793,6 +794,7 @@ def test_stack_record_exit_marker_and_garbage(tmp_path):
     assert set(rec.py) == {4242}
     assert rec.py[4242].exit_t == 10.5 and len(rec.py[4242].samples) == 1
     assert rec.faults == {4242: "Fatal Python error: Segmentation fault\n\nStack"}
+    assert rec.watched == {5, 4242}
     assert rec.last_activity() == 10.5
 
 

@@ -20,6 +20,7 @@ import pytest
 from conftest import (
     LINUX,
     MIB,
+    USES_UP_ITS_STACK,
     cli,
     external_kill,
     read_line,
@@ -819,6 +820,16 @@ def test_a_memory_error_under_an_address_space_limit(base):
         assert "sampler thread" not in evidence
     else:
         assert told.format(taken) in evidence
+
+
+@pytest.mark.skipif(not LINUX, reason="macOS has a second stack that is large enough")
+def test_a_job_that_uses_up_its_stack(base, tmp_path):
+    done = run_cli("run", "--", PY, script(tmp_path, USES_UP_ITS_STACK), base=base)
+    assert done.returncode == 128 + signal.SIGSEGV, done.stderr
+    report = why_json(base)
+    assert report["cause"] == "crash" and report["crash_tracebacks"] == {}
+    told = "the record has no Python stack of the crash, although faulthandler was on"
+    assert told in report["evidence"] and "used up its stack" in report["summary"]
 
 
 # ------------------------------------------------------------------------ why and list
