@@ -1956,7 +1956,6 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
         victim = "a process of the job"
     stop, stale = _recent_stop(v)
     kills, host_kills = v.cg_kills, v.host_kills
-    foreign = None
 
     if wrapped and v.end is not None:
         kernel = v.killed("job", since=v.end - OOM_WINDOW)
@@ -1973,6 +1972,8 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
     if v.fatal(kills, wrapped) and not v.before(kills, stop):
         late = wrapped and not v.tied(kills, LAUNCHER)
         return _oom(v, prefix, victim, inferred=late)
+    # One that came before the stop request can still be what the exit code tells of.
+    earlier = kills if wrapped and v.fatal(kills, wrapped) else None
     if v.fatal(host_kills, wrapped):
         window = OOM_WINDOW if _remote_client(v) else LAUNCHER
         if v.before(host_kills, stop):
@@ -1985,18 +1986,23 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
                 "the process that was killed ran in another cgroup"
             )
             return _oom(v, prefix, victim, elsewhere=True, after=[note])
-        if wrapped and kills is not None:
-            foreign = v.when(host_kills)
+        if wrapped and earlier is None:
+            earlier = host_kills
 
     diagnosis = _killed_by_a_process(v, wrapped, prefix, victim, cpu, stop, stale)
-    if foreign is not None:
+    if earlier is not None:
+        where, how, checks = "on this machine", "had waited for that one", CHECK_OOM_HOST
+        if earlier is kills:
+            where, checks = "of this job's cgroup", CHECK_OOM_CGROUP
+        elif kills is not None:
+            where, checks = "outside of this job's cgroup", CHECK_CLIENT
+            how = "had started that one, as in a container,"
         diagnosis.summary += (
-            f" The OOM killer killed a process outside of this job's cgroup {foreign}. If the "
-            "command had started that one, as in a container, and then took that long to end, "
-            "that kill was the reason."
+            f" The OOM killer killed a process {where} {v.when(earlier)}. If the command {how} "
+            "and then took that long to end, that kill was the reason."
         )
         diagnosis.confidence = "medium" if diagnosis.confidence == "high" else "low"
-        diagnosis.checks += [check for check in CHECK_CLIENT if check not in diagnosis.checks]
+        diagnosis.checks += [check for check in checks if check not in diagnosis.checks]
     return diagnosis
 
 
@@ -2015,16 +2021,17 @@ def _killed_by_a_process(
     if stop is not None and v.end is not None:
         gap = v.end - stop["t"]
         evidence = prefix + _signal_lines(v)
+        end = "left with exit code 137" if wrapped else "was killed by SIGKILL"
         evidence.append(
-            f"the command kept running for {fmt_secs(gap)} after {stop.get('name')} "
-            "and was then killed by SIGKILL"
+            f"the command kept running for {fmt_secs(gap)} after {stop.get('name')} and then {end}"
         )
         hint = _grace_hint(gap)
         if hint:
             evidence.append(hint)
+        whom = f" to {victim}" if wrapped else ""
         summary = (
             f"Something asked the job to stop with {stop.get('name')}, waited "
-            f"{fmt_secs(gap)}, and then sent SIGKILL. This is how an orchestrator stop, "
+            f"{fmt_secs(gap)}, and then sent SIGKILL{whom}. This is how an orchestrator stop, "
             "a preemption or a time limit ends a job that does not exit in time."
         )
         doubt = _doubt(stop)

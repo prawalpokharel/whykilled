@@ -969,7 +969,7 @@ def test_sigterm_then_sigkill_after_the_docker_grace_period():
     d = classify(b.build())
     assert d.cause == "term-then-kill" and d.confidence == "high"
     assert d.facts["stop_signal"] == "SIGTERM" and d.facts["grace"] == 10.02
-    assert "kept running for 10.0 s after SIGTERM and was then killed by SIGKILL" in text_of(d)
+    assert "kept running for 10.0 s after SIGTERM and then was killed by SIGKILL" in text_of(d)
     assert "default grace period of `docker stop` (10 s)" in text_of(d)
     assert "memory.events oom_kill stayed at 0 from the start to after the end" in text_of(d)
     assert any(KILL_UNSEEN in item for item in d.unseen)
@@ -1387,6 +1387,39 @@ def test_an_oom_kill_in_another_cgroup_is_named_beside_every_other_cause(case, s
         named = "outside of this job's cgroup 10.0 s before the end. If the command had started"
         assert (named in d.summary) is bool(kills)
         assert any("docker inspect" in item for item in d.checks) is bool(kills)
+
+
+@pytest.mark.parametrize(
+    "own, where, check",
+    [
+        (1, "of this job's cgroup", "Raise the memory limit"),
+        (0, "outside of this job's cgroup", "Run whykilled inside the container"),
+        (None, "on this machine", "On the host, `dmesg -T"),
+    ],
+)
+def test_an_oom_kill_before_a_stop_request_can_be_what_exit_code_137_tells_of(own, where, check):
+    # A script waits for a worker, goes on after its OOM kill, is asked to stop, and leaves with
+    # the exit code of the worker. /proc/vmstat counts the kills of every cgroup.
+    def job(end) -> RecordBuilder:
+        def reading(t):
+            risen = t >= 10.0
+            own_cgroup = {} if own is None else {"cg": cg(80 * MIB, oom_kill=own * risen)}
+            return {**own_cgroup, "host": {**ROOMY, "oom_kill": int(risen)}}
+
+        b = RecordBuilder(argv=("bash", "train.sh")).baseline(**reading(0.0))
+        for i in range(1, 30):
+            b.sample(i * 0.5, mem=60 * MIB, **reading(i * 0.5))
+        return b.signal(12.5).exit(14.8, **end).final(**reading(14.8))
+
+    d = classify(job({"code": 137}).build())
+    assert (d.cause, d.confidence) == ("term-then-kill", "medium")
+    named = f"The OOM killer killed a process {where} 4.80 s before the end. If the command had "
+    assert named in d.summary and "sent SIGKILL to a process of the job." in d.summary
+    assert "2.30 s after SIGTERM and then left with exit code 137" in text_of(d)
+    assert any(item.startswith(check) for item in d.checks)
+    # An end by the signal itself is that of the command, which went on after the OOM kill.
+    d = classify(job({"signal": 9}).build())
+    assert d.cause == "term-then-kill" and "The OOM killer killed" not in d.summary
 
 
 # ---------------------------------------------------------- the record simply stops

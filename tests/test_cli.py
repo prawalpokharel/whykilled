@@ -172,7 +172,7 @@ def test_sigterm_then_sigkill_is_diagnosed(base, tmp_path):
     assert 1.1 <= report["facts"]["grace"] <= 10.0
     evidence = "\n".join(report["evidence"])
     assert "whykilled received SIGTERM" in evidence and "forwarded it to the command" in evidence
-    assert "after SIGTERM and was then killed by SIGKILL" in evidence
+    assert "after SIGTERM and then was killed by SIGKILL" in evidence
     assert "save_checkpoint" in stack_functions(report)
     assert report["output"]["stdout"][-1] == "got SIGTERM, still saving"
 
