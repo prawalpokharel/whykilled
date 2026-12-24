@@ -135,7 +135,7 @@ class RecordBuilder:
         fields = {"pid": self.child_pid, "signal": signal, "code": code, **more}
         if signal is not None:
             fields["name"] = name or names.get(signal, f"signal {signal}")
-            fields["core"] = False
+            fields.setdefault("core", False)
         self._exit_t = t
         return self._event(t, "exit", **fields)
 
@@ -253,6 +253,12 @@ def pytest_runtest_makereport(item, call):
 
 # ------------------------------------------------------------------------------ CLI runs
 
+
+crashes = pytest.mark.skipif(
+    sys.platform == "darwin" and not os.environ.get("WHYKILLED_TEST_CRASH"),
+    reason="a deliberate crash leaves a report in ~/Library/Logs/DiagnosticReports; "
+    "set WHYKILLED_TEST_CRASH=1 to run it",
+)
 
 # A crash for lack of stack, on Linux. macOS has a limit that only counts from the next exec() on.
 USES_UP_ITS_STACK = """

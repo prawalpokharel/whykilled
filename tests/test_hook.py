@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import USES_UP_ITS_STACK, wait_for
+from conftest import USES_UP_ITS_STACK, crashes, wait_for
 from whykilled.record import load_record
 from whykilled.supervisor import HOOK_DIR, pipe_ids
 
@@ -2378,7 +2378,7 @@ def test_faulthandler_is_set_up_whatever_else_goes_on_at_the_start(tmp_path, no_
     )
     enabled, pid = done.stdout.split()
     assert (done.returncode, done.stderr) == (0, ""), done
-    assert enabled == str(not no_threads or sys.platform != "linux")
+    assert enabled == "True"
     assert load_record(run_dir).watched == {int(pid)}
 
 
@@ -3376,13 +3376,6 @@ def test_without_the_gil_no_stacks_are_taken(tmp_path):
         assert rec.blind[1] == "no-gil" and rec.samples == [] and rec.exit_t is not None
 
 
-crashes = pytest.mark.skipif(
-    sys.platform == "darwin" and not os.environ.get("WHYKILLED_TEST_CRASH"),
-    reason="a deliberate crash leaves a report in ~/Library/Logs/DiagnosticReports; "
-    "set WHYKILLED_TEST_CRASH=1 to run it",
-)
-
-
 @crashes
 def test_a_crash_leaves_its_python_stack_in_the_record(tmp_path):
     source = """
@@ -3399,6 +3392,32 @@ crash_here()
     assert len(faults) == 1
     text = next(iter(faults.values()))
     assert "Segmentation fault" in text and "crash_here" in text
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="macOS does not count threads")
+@pytest.mark.skipif(os.getuid() == 0, reason="root may start any number of threads")
+@crashes
+def test_a_crash_is_noted_where_no_more_threads_are_allowed(tmp_path):
+    source = """
+import os, resource, signal, sys, _thread
+
+if len(sys.argv) == 1:
+    resource.setrlimit(resource.RLIMIT_NPROC, (1, 1))
+    os.execv(sys.executable, [sys.executable, __file__, "again"])
+try:
+    _thread.start_new_thread(print, ())
+except RuntimeError as exc:
+    print(exc, flush=True)
+
+def crash_here():
+    os.kill(os.getpid(), signal.SIGSEGV)
+
+crash_here()
+"""
+    done, run_dir = run_script(tmp_path, source, WHYKILLED_FAULTHANDLER="1")
+    assert (done.returncode, done.stdout) == (-signal.SIGSEGV, "can't start new thread\n"), done
+    (text,) = load_record(run_dir).faults.values()
+    assert "crash_here" in text
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="macOS has room for that")

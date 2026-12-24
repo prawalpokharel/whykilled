@@ -1312,10 +1312,16 @@ def _fault_enable(stream):
         enable()
         return
     thread = _Thread(lambda stopped, rested: enable(), rests=False)
-    thread.start()
-    while not thread.ends():
-        pass
-    _wait_gone(thread.native_id)
+    try:
+        thread.start()
+    except RuntimeError as exc:  # no more threads are allowed, as under `ulimit -u`
+        if _from_program(exc):
+            raise
+        enable()  # a crash is likelier there than so many signals at one moment
+    else:
+        while not thread.ends():
+            pass
+        _wait_gone(thread.native_id)
     _STATE["fault_stack"] = faulthandler.is_enabled()
 
 
