@@ -1350,6 +1350,41 @@ def test_exit_code_137_some_time_after_an_oom_kill_in_another_cgroup(argv, gap, 
     assert any("docker inspect" in item for item in d.checks) is (gap < 30)
 
 
+SHORT = host(300 * MIB)  # hardly any memory is left
+
+
+@pytest.mark.parametrize(
+    "case, said, levels",
+    [
+        ({}, "The record shows no out-of-memory kill", ("medium", "low")),
+        ({"stop": 20.0}, "waited 20.0 s, and then sent SIGKILL", ("high", "medium")),
+        ({"cpu": 1800.3}, "CPU time", ("medium", "low")),
+        ({"mem": 11 * GIB, "seen": SHORT}, "while memory was running out", ("medium", "low")),
+        ({"mem": 15 * MIB, "seen": SHORT}, "it was an unlikely pick", ("low", "low")),
+        ({"mem": 15 * MIB, "seen": SWAP_FULL}, "Host swap was nearly full", ("low", "low")),
+        ({"read_after": False}, "no reading of the kernel's OOM-kill counters", ("low", "low")),
+    ],
+)
+def test_an_oom_kill_in_another_cgroup_is_named_beside_every_other_cause(case, said, levels):
+    # Only the first of these reports had it.
+    seen, mem = case.get("seen", ROOMY), case.get("mem", 60 * MIB)
+    for kills, confidence in enumerate(levels):
+        b = RecordBuilder(argv=("bash", "train.sh")).baseline(cg=cg(mem, None, swap=0), host=seen)
+        for i in range(1, 121):
+            host_reading = {**seen, "oom_kill": kills if i > 100 else 0}
+            b.sample(i * 0.5, mem=mem, cg=cg(mem, None, swap=0), host=host_reading)
+        if "stop" in case:
+            b.signal(60.5 - case["stop"])
+        b.exit(60.5, code=137, cpu_limit=1800, cpu=0.01, cpu_all=case.get("cpu", 5.0))
+        if case.get("read_after", True):
+            b.final(cg=cg(mem, None, swap=0), host={**seen, "oom_kill": kills})
+        d = classify(b.build())
+        assert said in d.summary and d.confidence == confidence
+        named = "outside of this job's cgroup 10.0 s before the end. If the command had started"
+        assert (named in d.summary) is bool(kills)
+        assert any("docker inspect" in item for item in d.checks) is bool(kills)
+
+
 # ---------------------------------------------------------- the record simply stops
 
 

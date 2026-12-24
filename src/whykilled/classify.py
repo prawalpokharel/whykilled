@@ -1948,7 +1948,7 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
         victim = "a process of the job"
     stop, stale = _recent_stop(v)
     kills, host_kills = v.cg_kills, v.host_kills
-    foreign = ""
+    foreign = None
 
     if wrapped and v.end is not None:
         kernel = v.killed("job", since=v.end - OOM_WINDOW)
@@ -1975,12 +1975,30 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
             )
             return _oom(v, prefix, victim, elsewhere=True, after=[note])
         if wrapped:
-            foreign = (
-                f" The OOM killer killed a process outside of this job's cgroup "
-                f"{v.when(host_kills)}. If the command had started that one, as in a container, "
-                "and then took that long to end, that kill was the reason."
-            )
+            foreign = v.when(host_kills)
 
+    diagnosis = _killed_by_a_process(v, wrapped, prefix, victim, cpu, stop, stale)
+    if foreign is not None:
+        diagnosis.summary += (
+            f" The OOM killer killed a process outside of this job's cgroup {foreign}. If the "
+            "command had started that one, as in a container, and then took that long to end, "
+            "that kill was the reason."
+        )
+        diagnosis.confidence = "medium" if diagnosis.confidence == "high" else "low"
+        diagnosis.checks += [check for check in CHECK_CLIENT if check not in diagnosis.checks]
+    return diagnosis
+
+
+def _killed_by_a_process(
+    v: _View,
+    wrapped: bool,
+    prefix: list[str],
+    victim: str,
+    cpu: Diagnosis | None,
+    stop: dict | None,
+    stale: list[str],
+) -> Diagnosis:
+    """The part of _killed() for an end that no OOM kill in the record explains."""
     calm, strength = _no_oom(v)
     extra = [line for line in (_trend(v), _gpu_line(v)) if line]
     if stop is not None and v.end is not None:
@@ -2157,17 +2175,17 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
         elsewhere = v.host_kills is not None and v.host_kills.rise > 0
         summary = (
             f"{sender} The record shows no out-of-memory kill{' of this job' if elsewhere else ''}"
-            f", no sign of memory running out and no stop request {before}.{foreign}"
+            f", no sign of memory running out and no stop request {before}."
         )
         levels = ("high", "medium") if strength == "counters" else ("medium", "low")
         return _make(
             v,
             "sigkill",
             summary,
-            "low" if foreign else levels[1] if wrapped else levels[0],
+            levels[1] if wrapped else levels[0],
             evidence=evidence,
             unseen=_unseen(v, kill=True),
-            checks=CHECK_EXTERNAL + (CHECK_CLIENT if foreign else []),
+            checks=CHECK_EXTERNAL,
         )
     summary = (
         "The command was killed by SIGKILL, and this system exposed nothing that separates "
