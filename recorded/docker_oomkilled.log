@@ -1,0 +1,20 @@
+Ubuntu 22.04
+Docker 28.0.4 on Linux 6.8.0-1077-azure
+containers with a memory limit of 128 MiB: 120
+ended with exit code 137: 120
+out-of-memory kills that the machine counted meanwhile: 120
+docker inspect says OOMKilled true: 120, false: 0
+
+Ubuntu 24.04
+Docker 28.0.4 on Linux 7.0.0-1020-azure
+containers with a memory limit of 128 MiB: 120
+ended with exit code 137: 120
+out-of-memory kills that the machine counted meanwhile: 120
+docker inspect says OOMKilled true: 116, false: 4
+
+Ubuntu 26.04
+Docker 29.4.2 on Linux 7.0.0-1024-azure
+containers with a memory limit of 128 MiB: 120
+ended with exit code 137: 120
+out-of-memory kills that the machine counted meanwhile: 120
+docker inspect says OOMKilled true: 118, false: 2

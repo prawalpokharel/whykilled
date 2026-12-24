@@ -321,8 +321,8 @@ def test_an_oom_kill_of_the_whole_container_is_read_from_the_record(image, name)
         done = docker("run", "--name", name, *limits, *mount, image, "sh", "-c", job)
         assert done.returncode == 137, done.stderr[-2000:]
         assert "holding 16 MiB" in done.stdout and "Likely cause" not in done.stderr
-        state = docker("inspect", "-f", "{{.State.OOMKilled}}", name)
-        assert state.stdout.strip() == "true"
+        # Docker's own .State.OOMKilled is no help: it is `false` after some of these kills, as
+        # recorded/docker_oomkilled.log shows. Nothing else sends a SIGKILL here.
         report = report_from_the_volume(image, volume)
         # At the last sample the job was at its limit, or it took the rest in one go after that.
         assert report["cause"] in ("oom-cgroup", "vanished"), report["summary"]

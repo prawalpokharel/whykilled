@@ -220,9 +220,9 @@ TITLES = {
 
 CHECK_OOM_CGROUP = [
     "Raise the memory limit or lower the job's peak memory use.",
-    "To confirm from outside: `docker inspect -f '{{.State.OOMKilled}}' <container>`, "
-    "`kubectl describe pod <pod>` (Reason: OOMKilled), or on the host "
-    "`dmesg -T | grep -i 'killed process'`.",
+    "To confirm from outside: `kubectl describe pod <pod>` (Reason: OOMKilled), "
+    "`docker inspect -f '{{.State.OOMKilled}}' <container>` (Docker misses some of these kills "
+    "and says `false`), or on the host `dmesg -T | grep -i 'killed process'`.",
 ]
 CHECK_OOM_HOST = [
     "On the host, `dmesg -T | grep -i -E 'out of memory|killed process'` names the victim "
@@ -249,8 +249,9 @@ CHECK_PRESSURE = [
 CHECK_CLIENT = [
     "Run whykilled inside the container or on the remote host, around the job itself: "
     "`docker run ... whykilled run -- python train.py`.",
-    "`docker inspect -f '{{.State.OOMKilled}}' <container>` and `kubectl describe pod <pod>` "
-    "report whether a memory limit was hit.",
+    "`kubectl describe pod <pod>` (Reason: OOMKilled) and `docker inspect -f "
+    "'{{.State.OOMKilled}}' <container>` tell of a kill at a memory limit. Docker misses some of "
+    "them, so its `false` rules none out.",
 ]
 CHECK_CPU = [
     "Look for the limit where the job starts: `ulimit -t` in the shell, a batch system's CPU "
