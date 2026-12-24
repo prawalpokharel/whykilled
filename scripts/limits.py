@@ -37,10 +37,19 @@ def term(*_):
 signal.signal(signal.SIGUSR1, count)
 signal.signal(signal.SIGTERM, term)
 print("ready", flush=True)
-while got["term"] is None:
+end = time.monotonic() + 100  # it does not wait for ever
+while got["term"] is None and time.monotonic() < end:
     time.sleep(0.05)
 time.sleep(0.5)  # for signals that come after it
 print(json.dumps(got), flush=True)
+"""
+
+# Until the process that started it is gone.
+BUSY = """
+import os
+parent = os.getppid()
+while os.getppid() == parent:
+    sum(range(100_000))
 """
 
 SENDS = """
@@ -77,29 +86,32 @@ def start(argv: list[str], place: str, **how) -> subprocess.Popen:
     return subprocess.Popen(argv, env=env, stderr=subprocess.DEVNULL, start_new_session=True, **how)
 
 
-def signalled(prefix: list[str], count: int, pause: float, seed: int) -> tuple[int, float]:
+def signalled(prefix: list[str], count: int, pause: float, seed: int) -> tuple[int, float, float]:
     """Send a job SIGUSR1 `count` times, about `pause` seconds apart, and then SIGTERM. How many
-    signals did it not get, and how many seconds late was the SIGTERM?"""
+    signals did it not get, how many seconds late was the SIGTERM, and how far apart were they
+    in fact?"""
     rnd = random.Random(seed)
     with tempfile.TemporaryDirectory() as place:
         argv = [*prefix, sys.executable, "-c", COUNTS]
         job = start(argv, place, stdout=subprocess.PIPE, text=True)
         assert job.stdout is not None and job.stdout.readline() == "ready\n"
         time.sleep(0.4)
+        began = time.monotonic()
         for _ in range(count):
             job.send_signal(signal.SIGUSR1)
             time.sleep(pause * rnd.uniform(0.5, 1.5))
+        apart = (time.monotonic() - began) / count
         sent = time.time()
         job.send_signal(signal.SIGTERM)
         got = json.loads(job.communicate(timeout=120)[0])
-    return count - got["count"], got["term"] - sent
+    return count - got["count"], got["term"] - sent, apart
 
 
 def signals(rounds: int, *rates: tuple[int, float]) -> None:
     """The same with whykilled and without it, at the same time on the same machine."""
     ways = {"with whykilled": [*UNDER, "--"], "without": []}
     for count, pause in rates:
-        results: dict[str, list[tuple[int, float]]] = {name: [] for name in ways}
+        results: dict[str, list[tuple[int, float, float]]] = {name: [] for name in ways}
         for seed in range(rounds):
             with ThreadPoolExecutor() as pool:
                 runs = {
@@ -109,18 +121,19 @@ def signals(rounds: int, *rates: tuple[int, float]) -> None:
             for name, run in runs.items():
                 results[name].append(run.result())
         said = [
-            f"{name} {sum(lost for lost, _ in done)} of {count * rounds} were lost, SIGTERM came "
-            f"{max(late for _, late in done):.2f} s late at most"
+            f"{name} {sum(run[0] for run in done)} of {count * rounds} were lost, SIGTERM came "
+            f"{max(run[1] for run in done):.2f} s late at most"
             for name, done in results.items()
         ]
-        print(f"  a signal every {pause * 1000:g} ms: {'; '.join(said)}", flush=True)
+        apart = statistics.mean(run[2] for done in results.values() for run in done)
+        print(f"  a signal every {apart * 1000:.1f} ms: {'; '.join(said)}", flush=True)
 
 
 def busy() -> None:
     """Signals on a machine that has far more to run than processors."""
     count = 10 * (os.cpu_count() or 1)
     print(f"signals beside {count} busy processes", flush=True)
-    others = [subprocess.Popen([sys.executable, "-c", "while True: pass"]) for _ in range(count)]
+    others = [subprocess.Popen([sys.executable, "-c", BUSY]) for _ in range(count)]
     try:
         signals(8, (60, 0.05), (100, 0.02), (150, 0.01))
     finally:
@@ -148,6 +161,7 @@ def flood() -> None:
                 waits = 'trap "" TERM; echo > "$0"; sleep 0.3; exit 7'
                 job = start([*UNDER, "--", "sh", "-c", waits, str(go)], place)
                 while not go.exists():
+                    assert job.poll() is None, "the job did not start"
                     time.sleep(0.005)
                 began = time.monotonic()
                 flood = [subprocess.Popen([sender, str(job.pid)]) for _ in range(senders)]
@@ -228,6 +242,7 @@ def main() -> None:
         f"{platform.system()} {platform.release()}, {os.cpu_count()} processors{model}, "
         f"Python {platform.python_version()}"
     )
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # and what it has started ends
     for name in chosen:
         parts[name]()
 
