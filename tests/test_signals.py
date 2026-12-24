@@ -76,6 +76,37 @@ def test_a_signal_reaches_the_job_once(base, tmp_path, target):
     assert [ev["to"] for ev in run.all("passed")] == ["command" if target == "pid" else "group"]
 
 
+BLOCKED_BEFORE = """
+import os, signal, time
+
+got = []
+for kind in (signal.SIGTERM, signal.SIGUSR1):
+    signal.signal(kind, lambda signum, frame: got.append(signal.Signals(signum).name))
+before = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGUSR1})
+print("pid", os.getpid(), *sorted(signal.Signals(kind).name for kind in before), flush=True)
+end = time.monotonic() + 30
+while not (got and signal.sigpending()) and time.monotonic() < end:
+    time.sleep(0.02)
+print("got", *got, *("waiting " + signal.Signals(kind).name for kind in signal.sigpending()))
+"""
+
+
+def test_the_job_gets_signals_that_were_blocked_when_whykilled_was_started(base, tmp_path):
+    # A program that blocks signals for itself often starts others like that. They can unblock
+    # what they want to have.
+    usual = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGUSR1})
+    try:
+        job = script(tmp_path, BLOCKED_BEFORE)
+        proc = start_cli("run", "--", PY, job, base=base, start_new_session=True)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, usual)
+    assert read_line(proc, "pid ").split()[1:] == ["SIGTERM", "SIGUSR1"]
+    proc.send_signal(signal.SIGTERM)
+    proc.send_signal(signal.SIGUSR1)
+    assert counted(proc) == ["SIGUSR1", "waiting", "SIGTERM"]
+    assert proc.returncode == 0
+
+
 @pytest.mark.parametrize("name", ["ALRM", "XCPU"])
 def test_the_signals_of_a_time_limit_reach_the_job(base, name):
     # Perl's `alarm 60; exec @ARGV` sends the first one, and a batch system the other.

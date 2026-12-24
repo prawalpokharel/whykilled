@@ -288,6 +288,7 @@ class Supervisor:
         self.arrived: list[_Arrival] = []  # signals still to be recorded or passed on
         self.received = 0  # signals that are in the record
         self.held: set[int] = set()  # blocked for now, see _on_signal()
+        self.unblocked: set[int] = set()  # see _install_signals()
         self.stop_asked = False
         self.spare: mmap.mmap | None = None  # see SPARE
         self.interrupted = False  # the command was ended by SIGINT, as after Ctrl-C
@@ -409,6 +410,10 @@ class Supervisor:
         os.set_blocking(self.wake_r, False)
         os.set_blocking(self.wake_w, False)
         self.old_wakeup = signal.set_wakeup_fd(self.wake_w, warn_on_full_buffer=False)
+        # Whoever started whykilled can have blocked some of them. The command gets it like that,
+        # and may unblock what it wants to have. Here such a signal would wait for good.
+        blocked = signal.pthread_sigmask(signal.SIG_UNBLOCK, self.previous)
+        self.unblocked = {int(sig) for sig in blocked if sig in self.previous}
 
     def _restore_signals(self) -> None:
         """Undo _install_signals. When the process ends now, it ignores signals until then:
@@ -429,6 +434,7 @@ class Supervisor:
             except (ValueError, OSError, TypeError):
                 pass
         self._release(tuple(self.held))
+        signal.pthread_sigmask(signal.SIG_BLOCK, self.unblocked)
         for fd in (self.wake_r, self.wake_w):
             if fd >= 0:
                 try:
@@ -1448,6 +1454,7 @@ class Supervisor:
                     die_with_parent=True,
                     timer=timer,
                     held=self.held,
+                    unblocked=self.unblocked,
                 )
             except OSError as exc:
                 _warn(f"cannot run {opts.argv[0]!r}: {exc.strerror or exc}")
