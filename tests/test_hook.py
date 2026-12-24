@@ -2696,13 +2696,15 @@ for times in (1, 10):
 for first in (0, hook._FAR + 1, 1 << 30):
     gc.set_threshold(first, 7, 8)
     print({threshold[0] for _, threshold in watch(0.5)} == {first})
+    gc.set_threshold(hook._FAR, *mine[1:])  # read before that, and put back now
+    print(settled((7000, *mine[1:])))
 """
 
 
 def test_the_collector_stays_as_the_program_has_set_it(tmp_path):
     done, _ = run_script(tmp_path, SETTINGS_OF_THE_COLLECTOR, WHYKILLED_STACK_INTERVAL="0.001")
     assert (done.returncode, done.stderr) == (0, ""), done.stderr
-    assert done.stdout.splitlines() == ["True True True"] * 5 + ["True"] * 5
+    assert done.stdout.splitlines() == ["True True True"] * 5 + ["True"] * 8
 
 
 @pytest.mark.parametrize("limit", [0, 1 << 30])

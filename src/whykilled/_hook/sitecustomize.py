@@ -361,8 +361,9 @@ def _raised(found):
     if not found:
         return
     known = _THRESHOLDS[0]
-    if found[0] != known:
+    if found[0] != known and (_LOW[0](found[0][0]) or _LOW[1](found[0][0])):
         # A program can also have read the raised one, and set that or a multiple of it later.
+        # In between it may have turned the collector off, so a 0 is not taken for its limit.
         _THRESHOLDS[0] = known = tuple(
             [
                 old * (now // _FAR) if now and now % _FAR == 0 else now
