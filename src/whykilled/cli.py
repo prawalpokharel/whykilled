@@ -42,6 +42,7 @@ examples:
 Records are kept under ~/.local/state/whykilled. Set WHYKILLED_DIR or pass --dir to move
 them, for example onto a volume that outlives the container.
 """
+DIR_HELP = "where records are kept (default: $WHYKILLED_DIR, else ~/.local/state/whykilled)"
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -61,9 +62,10 @@ def _parser() -> argparse.ArgumentParser:
         "or 128 plus the signal number when a signal ended it. After Ctrl-C whykilled ends by "
         "SIGINT as the command did, which stops a script or a loop around it too. The exit "
         "code is 125 when the command exited with 0 but a part of its output could not be "
-        "written. Pagers, full-screen programs and an interactive bash need --no-capture.",
+        "written. Pagers, an interactive bash and many programs that fill the screen need "
+        "--no-capture.",
     )
-    run.add_argument("--dir", help="where records are kept (default: $WHYKILLED_DIR)")
+    run.add_argument("--dir", help=DIR_HELP)
     run.add_argument(
         "--interval",
         type=float,
@@ -113,7 +115,7 @@ def _parser() -> argparse.ArgumentParser:
 
     why = sub.add_parser("why", help="explain how a recorded run ended (default: the most recent)")
     why.add_argument("run", nargs="?", help="run id, a unique prefix of one, or a record directory")
-    why.add_argument("--dir", help="where records are kept (default: $WHYKILLED_DIR)")
+    why.add_argument("--dir", help=DIR_HELP)
     why.add_argument("--json", action="store_true", help="print the report as JSON")
     why.add_argument(
         "--all", action="store_true", help="print every thread and every Python process"
@@ -123,7 +125,7 @@ def _parser() -> argparse.ArgumentParser:
     )
 
     ls = sub.add_parser("list", help="list recorded runs")
-    ls.add_argument("--dir", help="where records are kept (default: $WHYKILLED_DIR)")
+    ls.add_argument("--dir", help=DIR_HELP)
     return parser
 
 
