@@ -20,9 +20,10 @@ Ctrl-Z that stops the command stops whykilled too, so the shell gets the termina
 Otherwise the command stays in whykilled's own group, as when a script or a program waits
 for whykilled. It may then make a session of its own, which the leader of a group cannot.
 `whykilled run -- job | less` at a terminal is treated the same, because the other programs
-of the pipeline are in whykilled's group and may need the terminal. A signal to the group,
-such as Ctrl-C, reaches the command directly, as it would without whykilled, and whykilled
-passes on only what was sent to whykilled alone.
+of the pipeline are in whykilled's group and may need the terminal. So is a job that its shell
+has left behind in the background: to read the terminal is an error there. A signal to the
+group, such as Ctrl-C, reaches the command directly, as it would without whykilled, and
+whykilled passes on only what was sent to whykilled alone.
 
 When whykilled is killed, the command is killed as well, so it does not run on without a
 record. The kernel does that on Linux (PR_SET_PDEATHSIG), and a witness on macOS.
@@ -262,6 +263,16 @@ def child_env(opts: Options, run_dir: Path, pipes: str, hook_dir: str | None) ->
     return env
 
 
+def _orphaned() -> bool:
+    """Has whykilled's process group nobody left in its session who could continue it? Then the
+    kernel does not stop it for the terminal: Ctrl-Z does nothing, and reading it is an error."""
+    try:
+        parent = os.getppid()
+        return parent == 0 or os.getsid(parent) != os.getsid(0)
+    except OSError:
+        return True
+
+
 class Supervisor:
     def __init__(self, opts: Options) -> None:
         self.opts = opts
@@ -284,6 +295,8 @@ class Supervisor:
         self.ctty: int | None = None  # whykilled's controlling terminal, opened as /dev/tty
         self.own_group = True  # the command runs in a process group of its own
         self.handover = False  # and gets the terminal whenever whykilled holds it
+        self.pause = 0.0  # seconds that a stopped job waits to be continued, see _job_stopped()
+        self.again: float | None = None  # and when that is over (monotonic)
         self.witnesses: Witnesses | None = None
         self.arrived: list[_Arrival] = []  # signals still to be recorded or passed on
         self.received = 0  # signals that are in the record
@@ -683,7 +696,7 @@ class Supervisor:
         )
 
     def _start_witnesses(self) -> None:
-        signals = [getattr(signal, name) for name in FORWARDED]
+        signals = [*(getattr(signal, name) for name in FORWARDED), *JOB_CONTROL_STOPS]
         try:
             self.witnesses = Witnesses(signals, apart=self.own_group)
         except OSError as exc:
@@ -708,7 +721,10 @@ class Supervisor:
             self.ctty = None
         leader = os.getpgrp() == os.getpid()  # a shell started whykilled as a job
         pipeline = any(is_pipe(fd) for fd in (0, 1, 2))  # with other programs, perhaps
-        self.own_group = leader and (self.ctty is None or not pipeline)
+        # A job that its shell has left in the background: to read the terminal is an error for
+        # it. The command has to be in the same group for that, or it would be stopped.
+        left = self.ctty is not None and self._foreground() != os.getpgrp() and _orphaned()
+        self.own_group = leader and (self.ctty is None or not (pipeline or left))
         self.handover = self.own_group and self.ctty is not None
 
     def _foreground(self) -> int | None:
@@ -737,6 +753,10 @@ class Supervisor:
         if self._foreground() == os.getpgrp():
             self._give_terminal(self.child_pid)
             cont = True  # as a shell does with `fg`: a job may have stopped for input
+        if self.again is not None and (cont or time.monotonic() >= self.again):
+            assert self.writer is not None
+            self.writer.event("cont")
+            self.again, cont = None, True
         if cont:
             try:
                 os.killpg(self.child_pid, signal.SIGCONT)
@@ -748,18 +768,24 @@ class Supervisor:
         the background), stop whykilled as well, so the shell sees its job stop."""
         assert self.writer is not None
         self.writer.event("stop", sig=sig, name=signal_name(sig))
-        if not self.handover or sig not in JOB_CONTROL_STOPS:
+        if sig not in JOB_CONTROL_STOPS:
             return  # a SIGSTOP: whoever sent it will continue the command
-        if self._foreground() == self.child_pid:
-            self._give_terminal(os.getpgrp())
         # whykilled ignores SIGTTOU, and it can have been started with each of them ignored or
         # blocked. The command may have changed that for itself.
         ignored = signal.getsignal(sig) == signal.SIG_IGN
+        if not self.handover:
+            # In one group with the command, the terminal stops whykilled as well otherwise.
+            deaf = ignored or sig in signal.pthread_sigmask(signal.SIG_BLOCK, ())
+            if self.own_group or not deaf or not self._group_got(sig):
+                return
+        elif self._foreground() == self.child_pid:
+            self._give_terminal(os.getpgrp())
         if ignored:
             signal.signal(sig, signal.SIG_DFL)
         mask = signal.pthread_sigmask(signal.SIG_BLOCK, {sig})
         try:
-            os.kill(0, sig)  # our group, as the terminal would have done
+            # Our group, as the terminal would have done. The others in a pipeline have it.
+            os.kill(0 if self.handover else os.getpid(), sig)
             signal.pthread_sigmask(signal.SIG_UNBLOCK, {sig})  # and here whykilled stops
         except OSError:
             pass
@@ -767,9 +793,20 @@ class Supervisor:
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
             if ignored:
                 signal.signal(sig, signal.SIG_IGN)
+        if self.handover and sig != signal.SIGTSTP and _orphaned():
+            # whykilled was not stopped: no shell is there any more to continue it. The command
+            # wants the terminal, which it will not get, and would ask again at once.
+            self.pause = min(5.0, 2 * self.pause or 0.1)
+            self.again = time.monotonic() + self.pause
+            return
         # Running again: continued by the shell, or at once when the stop was not allowed.
         self.writer.event("cont")
         self._sync_terminal(cont=True)
+
+    def _group_got(self, sig: int) -> bool:
+        """Was this signal, which has stopped the command, sent to whykilled's whole group?"""
+        time.sleep(SETTLE)  # the witness may be the last one to get it
+        return self.witnesses is not None and self.witnesses.scope(sig) == "group"
 
     def _reclaim_terminal(self) -> None:
         """Take the terminal back from the command's group once the command has ended."""

@@ -1152,6 +1152,125 @@ def test_ctrl_z_stops_the_job_and_whykilled_and_fg_resumes_both(base, tmp_path, 
     assert kinds.count("stop") == 1 and kinds.count("cont") == 1
 
 
+GOES_ON = """
+import os, signal, sys, time
+
+signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTSTP})
+print("pid", os.getpid(), flush=True)
+while not os.path.exists(sys.argv[1]):
+    time.sleep(0.02)
+print("went on", flush=True)
+"""
+
+
+@pytest.mark.parametrize("before", STARTED_WITH)
+def test_ctrl_z_stops_whykilled_in_a_pipeline_as_well(base, tmp_path, terminal, before):
+    # The shell waits until every process of the pipeline has stopped.
+    start = "import os, signal, sys; os.dup2(os.pipe()[0], 0)"  # `something | whykilled run ...`
+    start += f"; {STARTED_WITH[before]}; os.execv(sys.argv[1], sys.argv[1:])"
+    job = [PY, script(tmp_path, GOES_ON), str(tmp_path / "go")]
+    term = terminal(PY, "-c", start, *cli("run", "--", *job))
+    supervisor = int(term.line("shell: job "))
+    command = int(term.line("pid "))
+    term.pids += [supervisor, command]
+    assert os.getpgid(command) == supervisor
+    # One that the command got alone is none of whykilled's business.
+    os.kill(command, signal.SIGTSTP)
+    wait_for(lambda: stopped(command))
+    time.sleep(0.5)
+    assert not stopped(supervisor)
+    os.kill(command, signal.SIGCONT)
+    wait_for(lambda: not stopped(command))
+    term.type(b"\x1a")
+    assert term.line("shell: stopped by ") == "SIGTSTP"
+    assert stopped(supervisor) and stopped(command)
+    term.type(b"fg\n")
+    wait_for(lambda: not stopped(supervisor) and not stopped(command))
+    (tmp_path / "go").touch()
+    term.wait("went on")
+    assert term.finish() == "0"
+
+
+# A shell that starts whykilled in the background and ends, while its terminal lives on.
+LEAVES_IT = """
+import os, sys, time
+
+leave, over, *argv = sys.argv[1:]
+shell = os.fork()
+if shell == 0:
+    shell = os.getpid()
+    job = os.fork()
+    if job == 0:
+        os.setpgid(0, 0)
+        while leave == "first" and os.getppid() == shell:
+            time.sleep(0.01)
+        os.execv(argv[0], argv)
+    while leave != "first" and not os.path.exists(leave):
+        time.sleep(0.02)
+    os._exit(0)
+os.waitpid(shell, 0)
+print("the shell has ended", flush=True)
+while not os.path.exists(over):
+    time.sleep(0.02)
+"""
+
+ASKS = """
+import errno, os, sys, time
+
+print("pid", os.getpid(), os.getppid(), flush=True)
+over = time.monotonic() + 120  # in a test that fails nothing else may end it
+while not os.path.exists(sys.argv[1]) and time.monotonic() < over:
+    time.sleep(0.02)
+try:
+    answer = os.read(0, 100)
+except OSError as exc:
+    answer = errno.errorcode[exc.errno]
+print("answer", answer, flush=True)
+"""
+
+
+def test_a_job_left_in_the_background_gets_an_error_for_input(base, tmp_path, terminal):
+    # As without whykilled. A job that a shell could continue would be stopped.
+    ask, over = tmp_path / "ask", tmp_path / "over"
+    ask.touch()
+    job = cli("run", "--", PY, script(tmp_path, ASKS), str(ask))
+    term = terminal(PY, "-c", LEAVES_IT, "first", str(over), *job)
+    term.pids += [int(pid) for pid in term.line("pid ").split()]
+    assert term.line("answer ") == "EIO"
+    over.touch()
+    assert term.finish() == "0"
+    wait_for(lambda: load_record(list_runs(base)[-1]).exit is not None)
+    run = load_record(list_runs(base)[-1])
+    assert run.meta["job_group"] == "shared" and not run.all("stop")
+
+
+def test_a_job_whose_shell_has_gone_does_not_ask_for_input_without_a_pause(
+    base, tmp_path, terminal
+):
+    # whykilled continued it at once, a thousand times in a second.
+    ask, over, leave = (tmp_path / name for name in ("ask", "over", "leave"))
+    job = cli("run", "--", PY, script(tmp_path, ASKS), str(ask))
+    term = terminal(PY, "-c", LEAVES_IT, str(leave), str(over), *job)
+    command, supervisor = (int(pid) for pid in term.line("pid ").split())
+    term.pids += [command, supervisor]
+    leave.touch()
+    term.wait("the shell has ended")
+    ask.touch()
+
+    def stops() -> int:
+        return len(load_record(list_runs(base)[-1]).all("stop"))
+
+    wait_for(lambda: stops() >= 2)  # and it is continued now and then
+    time.sleep(2.0)
+    assert stops() < 12
+    os.kill(supervisor, signal.SIGTERM)
+    wait_for(lambda: load_record(list_runs(base)[-1]).exit is not None)
+    assert load_record(list_runs(base)[-1]).exit["name"] == "SIGTERM"
+    over.touch()
+    assert term.finish() == "0"
+
+
 def test_in_a_script_ctrl_c_reaches_the_script_and_the_job_once(base, tmp_path, terminal):
     # whykilled started by a script, not as a job of its own: the command stays in the
     # script's process group, so Ctrl-C reaches the script too, as it would without it.

@@ -168,8 +168,9 @@ class Witnesses:
 
     @property
     def renamed(self) -> bool:
-        """Can a signal sent to everything called whykilled not have reached a witness?"""
-        return all(w.renamed for w in (self.near, self.far) if w is not None)
+        """Can a signal sent to everything called whykilled not have reached a witness? One
+        that was killed before it could tell does not count."""
+        return all(w.renamed is not False for w in (self.near, self.far) if w is not None)
 
     def guard(self, pid: int) -> None:
         """Both do it: a SIGKILL to whykilled's process group takes the near one along."""

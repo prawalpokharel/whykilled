@@ -7,6 +7,7 @@ import itertools
 import mmap
 import os
 import signal
+import subprocess
 import sys
 import time
 
@@ -546,6 +547,28 @@ def test_both_witnesses_are_asked_before_one_of_them_answers(monkeypatch):
     monkeypatch.setattr(witness, "Witness", Noting)
     assert witness.Witnesses([signal.SIGTERM], apart=True).scope(signal.SIGTERM) == "group"
     assert steps == ["question to near", "question to far", "answer of near", "answer of far"]
+
+
+WITNESS_THAT_WAS_KILLED = """
+import os, signal
+from whykilled import witness
+
+both = witness.Witnesses([signal.SIGUSR1], apart=True)
+os.kill(both.near.pid, signal.SIGKILL)
+both.collected(os.waitpid(both.near.pid, 0)[0])
+os.kill(both.far.pid, signal.SIGUSR1)
+print(both.scope(signal.SIGUSR1), both.renamed)
+both.close()
+"""
+
+
+def test_a_witness_that_was_killed_does_not_count(tmp_path):
+    # Whether it had a title of its own is not known when it is killed before it has said so. The
+    # other one has, and that says who the signal was sent to: the command has got it already.
+    done = subprocess.run(
+        [sys.executable, "-c", WITNESS_THAT_WAS_KILLED], capture_output=True, text=True, timeout=60
+    )
+    assert (done.stdout, done.stderr) == ("all True\n", ""), done
 
 
 def test_an_answer_holds_for_all_that_came_while_the_witness_was_asked(
