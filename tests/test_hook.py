@@ -2660,8 +2660,11 @@ import _whykilled_hook as hook
 class Timeout(Exception):
     pass
 
+armed = False
+
 def handler(*_):
-    raise Timeout
+    if armed:  # else it comes late: the timer had run out just before it was stopped
+        raise Timeout
 
 signal.signal(signal.SIGALRM, handler)
 sampler = hook._STATE["sampler"]
@@ -2673,6 +2676,7 @@ while time.monotonic() < end:
     profile = cProfile.Profile()
     enabled = False
     try:
+        armed = True
         try:
             signal.setitimer(signal.ITIMER_REAL, chance.uniform(5e-6, 6e-4))
             profile.enable()
@@ -2680,6 +2684,7 @@ while time.monotonic() < end:
             profile.disable()
             time.sleep(0.001)
         finally:
+            armed = False
             signal.setitimer(signal.ITIMER_REAL, 0)
     except expected as exc:
         assert not (enabled and isinstance(exc, ValueError)), exc

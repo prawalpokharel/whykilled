@@ -331,10 +331,12 @@ def test_docker_kill_is_read_from_the_record_that_outlives_the_container(image, 
         state = docker("inspect", "-f", "{{.State.ExitCode}} {{.State.OOMKilled}}", name)
         assert state.stdout.split() == ["137", "false"]
         report = report_from_the_volume(image, volume)
-        # With memory short, a kill of the whole container for memory fits the record too.
-        short = any(item.startswith("at the last sample") for item in report["evidence"])
+        # A kill of the whole container for memory fits the record too when memory was short, or
+        # when the kernel has killed something else on this machine for memory since.
+        signs = ("at the last sample", "/proc/vmstat oom_kill has risen")
+        maybe = any(item.startswith(signs) for item in report["evidence"])
         assert report["cause"] == "vanished"
-        assert report["confidence"] == ("low" if short else "medium")
+        assert report["confidence"] == ("low" if maybe else "medium")
         assert report["facts"]["exit_recorded"] is False
         assert "the record stops" in report["headline"]
         assert any("oom_kill stayed at" in item for item in report["evidence"])
