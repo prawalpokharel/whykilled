@@ -2446,20 +2446,21 @@ def test_a_crash_without_a_python_stack_does_not_send_anyone_to_it(platform):
 
 
 def crash_that_nothing_noted(
-    last=9.9, pid=100, code=None, signum=11, core=False, output=None, platform="linux", **py
+    last=29.9, pid=100, code=None, signum=11, core=False, output=None, platform="linux", **py
 ) -> Diagnosis:
-    """A process crashed after 10 s, and faulthandler wrote nothing about that. The hook took the
-    last stack of process `pid` after `last` seconds, or none at all when that is None."""
+    """A process of 1 GiB crashed after 30 s, and faulthandler wrote nothing about that. The hook
+    took the last stack of process `pid` after `last` seconds, or none when that is None."""
     b = RecordBuilder(platform=platform, faulthandler=True).baseline(host=ROOMY)
+    b.sample(29.5, mem=GIB, host=ROOMY)
     if output:
-        b.out(9.9, output, stream="e")
+        b.out(29.9, output, stream="e")
     if code is None:
-        b.exit(10.0, signal=signum, core=core)
+        b.exit(30.0, signal=signum, core=core)
     else:
-        b.exit(10.0, code=code)
+        b.exit(30.0, code=code)
     b.watched = {pid}
     if last is not None:
-        b.py[pid] = PyRecord(pid=pid, started=b.START, **{"interval": 0.1, **py})
+        b.py[pid] = PyRecord(pid=pid, started=b.START - 5, **{"interval": 0.1, **py})
         b.py[pid].samples = [StackSample(b.START + last, {1: [Frame("job.py", 1, "f")]})]
     return classify(b.final(host=ROOMY).build())
 
@@ -2478,7 +2479,7 @@ def test_a_crash_that_faulthandler_could_not_note_may_be_for_lack_of_stack():
     assert "an extension module, a library or the interpreter. If it was still a" in d.summary
     assert "very deep recursion" in d.checks[0] and "debugger" in d.checks[1]
     assert tells_of_the_stack(crash_that_nothing_noted(last=None))  # --stack-interval 0
-    ended = RecordBuilder.START + 9.95
+    ended = RecordBuilder.START + 29.95
     for other in (
         {"pid": 200},  # the command itself is no Python program
         {"exit_t": ended},  # after its end faulthandler is off
@@ -2491,22 +2492,27 @@ def test_a_crash_that_faulthandler_could_not_note_may_be_for_lack_of_stack():
 
 def test_a_program_that_python_has_become_crashes_without_a_word_about_python():
     # os.execv() leaves no note. The stacks end there.
-    d = crash_that_nothing_noted(last=7.0)
+    d = crash_that_nothing_noted(last=27.0)
     assert not tells_of_the_stack(d)
     assert "in native code: the program itself or a library." in d.summary
-    # Here they may have ended for something else.
-    for other in ({"core": True}, {"interval": 1.0}, {"blind": (d.facts["ended"] - 3, "profiler")}):
-        d = crash_that_nothing_noted(last=7.0, **other)
+    # The kernel may have taken so long for a core dump, 10 s and 1 s for every 50 MiB at most.
+    d = crash_that_nothing_noted(last=0.0, core=True)
+    assert tells_of_the_stack(d) and "the program itself or a library. If it was" in d.summary
+    assert not tells_of_the_stack(crash_that_nothing_noted(last=-1.0, core=True))
+    # And here something else ended them.
+    for other in ({"interval": 1.0}, {"blind": (RecordBuilder.START + 27, "profiler")}):
+        d = crash_that_nothing_noted(last=27.0, **other)
         assert tells_of_the_stack(d) and "a library or the interpreter." in d.summary, other
 
 
 def test_a_crash_in_a_child_may_have_been_in_a_python_process():
-    d = crash_that_nothing_noted(code=139, pid=200)  # sh gives the end of its child that way
-    assert tells_of_the_stack(d) and "If it was a Python process, it may have" in d.summary
-    assert "debugger" in d.checks[0] and "very deep recursion" in d.checks[1]
-    ended = RecordBuilder.START + 9.95
+    for last in (29.9, 0.0):  # sh does not say whether its child left a core dump
+        d = crash_that_nothing_noted(code=139, pid=200, last=last)
+        assert tells_of_the_stack(d) and "If it was a Python process, it may have" in d.summary
+        assert "debugger" in d.checks[0] and "very deep recursion" in d.checks[1]
+    ended = RecordBuilder.START + 29.95
     for other in (
-        {"last": 7.0},  # a forked worker that ended by os._exit(), say
+        {"last": -1.0},  # a forked worker that ended by os._exit(), say
         {"last": None},  # without the sampler nothing shows how long it was there
         {"exit_t": ended},
     ):

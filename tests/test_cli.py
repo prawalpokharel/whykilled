@@ -833,10 +833,18 @@ def test_a_job_that_uses_up_its_stack(base, tmp_path):
     assert told in report["evidence"] and "used up its stack" in report["summary"]
 
 
+BECOMES_ANOTHER_PROGRAM = """
+import os, resource
+
+# With this limit the kernel makes no core dump, which can take longer than the pause.
+resource.setrlimit(resource.RLIMIT_CORE, (1, resource.getrlimit(resource.RLIMIT_CORE)[1]))
+os.execv("/bin/sh", ["sh", "-c", "sleep 3; kill -SEGV $$"])
+"""
+
+
 @crashes
-def test_a_crash_of_a_program_that_python_has_become(base):
-    become = "import os; os.execv('/bin/sh', ['sh', '-c', 'sleep 3; kill -SEGV $$'])"
-    done = run_cli("run", "--", PY, "-c", become, base=base)
+def test_a_crash_of_a_program_that_python_has_become(base, tmp_path):
+    done = run_cli("run", "--", PY, script(tmp_path, BECOMES_ANOTHER_PROGRAM), base=base)
     assert done.returncode == 128 + signal.SIGSEGV, done.stderr
     report = why_json(base)
     assert report["cause"] == "crash" and report["crash_tracebacks"] == {}

@@ -27,6 +27,8 @@ LAUNCHER = 5.0  # seconds after which a command surely has left when what it wai
 # when it still holds its memory this many seconds after.
 ALIVE_STACK, ALIVE_MEMORY = 0.2, 1.0
 DYING = 2.0  # seconds a killed process needs at most to be gone, if nothing else tells
+CORE_DUMP = 10.0  # seconds: a crash that leaves a core dump hardly ever takes longer than that,
+CORE_SPEED = 50 << 20  # and a second for this many bytes of memory
 NEAR_LIMIT = 0.9  # share of the limit that counts as "at the limit"
 TREND_STEP = 32 << 20  # bytes: memory changes smaller than this are not called growth
 # The signals that ask a program to stop, and how the C library describes them.
@@ -2979,15 +2981,15 @@ def _signalled(v: _View, name: str, wrapped: bool) -> Diagnosis:
     )
 
 
-def _gone(v: _View, py: PyRecord) -> bool:
-    """Do the stacks of this process end too long before the end of the run for it to have been
-    a Python process then? os.execv() makes another program of it, and os._exit() ends it, as
-    in forked workers. Neither leaves a note."""
-    if py.exit_t is not None or py.blind is not None or (v.rec.exit or {}).get("core"):
-        return False  # something else ended them, or the kernel took its time for a core dump
+def _gone(v: _View, py: PyRecord, after: float = DYING) -> bool:
+    """Do the stacks of this process end more than `after` seconds before the end of the run, so
+    that it need not have been a Python process any more? os.execv() makes another program of
+    it, and os._exit() ends it, as in forked workers. Neither leaves a note."""
+    if py.exit_t is not None or py.blind is not None:
+        return False  # something else ended them
     last = py.samples[-1].t if py.samples else py.started
-    quiet = max(DYING, 10 * (py.interval or 0.0))
-    return v.end is not None and last is not None and v.end - last > quiet
+    after = max(after, 10 * (py.interval or 0.0))
+    return v.end is not None and last is not None and v.end - last > after
 
 
 def _unnoted(v: _View, wrapped: bool) -> bool:
@@ -2995,12 +2997,16 @@ def _unnoted(v: _View, wrapped: bool) -> bool:
     turned on there? With `wrapped` it is not known which process crashed."""
     if v.rec.faults or any("Fatal Python error" in x.text for x in chain(*v.rec.output.values())):
         return False  # the second is from a program that has turned it on for itself
+    after = DYING
+    if (v.rec.exit or {}).get("core") is not False:  # it is not known of a child
+        mem = (v.rec.samples[-1].get("mem") or 0) if v.rec.samples else 0
+        after = CORE_DUMP + mem / CORE_SPEED  # the kernel writes that before the process ends
     for pid in v.rec.watched if wrapped else v.rec.watched & {v.rec.child_pid}:
         py = v.rec.py.get(pid)
         if py is None:  # without the sampler nothing shows how long it went on
             if not wrapped:
                 return True
-        elif py.exit_t is None and not _gone(v, py):
+        elif py.exit_t is None and not _gone(v, py, after):
             return True
     return False
 
@@ -3059,7 +3065,7 @@ def _crash(v: _View, name: str, prefix: list[str], extra: list[str]) -> Diagnosi
     else:
         where = "an extension module, a library or the interpreter"
         py = v.rec.py.get(v.rec.child_pid)
-        if py is None or _gone(v, py):  # not a Python program, as far as the record shows
+        if py is None or _gone(v, py):  # not surely a Python program
             where = "the program itself or a library"
         summary = f"The process crashed with {name}. The fault is in native code: {where}."
         if v.linux and name == "SIGSEGV" and _unnoted(v, bool(prefix)):

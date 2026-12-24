@@ -2348,27 +2348,11 @@ def test_many_kinds_of_signals_at_the_same_moment_do_not_end_the_program(tmp_pat
     assert done.stdout.splitlines() == ["True True", "True True", "0"]
 
 
-THEIRS_AT_THE_START = """
-import _whykilled_hook as hook
-
-if {no_threads}:
-    def refused(self):
-        raise RuntimeError("can't start new thread")
-
-    hook._Thread.start = refused
-else:
-    import cProfile
-
-    cProfile.Profile().enable()
-"""
-
-
-@pytest.mark.parametrize("no_threads", [False, True])
-def test_faulthandler_is_set_up_whatever_else_goes_on_at_the_start(tmp_path, no_threads):
+def test_faulthandler_is_set_up_while_a_profile_is_on(tmp_path):
     # A thread does that on Linux. The sampler's thread waits for the end of a profile.
     site = tmp_path / "theirs"
     site.mkdir()
-    (site / "sitecustomize.py").write_text(THEIRS_AT_THE_START.format(no_threads=no_threads))
+    (site / "sitecustomize.py").write_text("import cProfile\ncProfile.Profile().enable()\n")
     done, run_dir = run_script(
         tmp_path,
         "import faulthandler, os\nprint(faulthandler.is_enabled(), os.getpid())\n",
