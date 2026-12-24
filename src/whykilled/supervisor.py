@@ -752,14 +752,19 @@ class Supervisor:
             return  # a SIGSTOP: whoever sent it will continue the command
         if self._foreground() == self.child_pid:
             self._give_terminal(os.getpgrp())
-        ignored = sig == signal.SIGTTOU and signal.getsignal(sig) == signal.SIG_IGN
+        # whykilled ignores SIGTTOU, and it can have been started with each of them ignored or
+        # blocked. The command may have changed that for itself.
+        ignored = signal.getsignal(sig) == signal.SIG_IGN
         if ignored:
             signal.signal(sig, signal.SIG_DFL)
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {sig})
         try:
             os.kill(0, sig)  # our group, as the terminal would have done
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {sig})  # and here whykilled stops
         except OSError:
             pass
         finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
             if ignored:
                 signal.signal(sig, signal.SIG_IGN)
         # Running again: continued by the shell, or at once when the stop was not allowed.

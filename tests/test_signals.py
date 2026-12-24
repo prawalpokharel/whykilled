@@ -1115,15 +1115,27 @@ def stopped(pid: int) -> bool:
 
 
 TYPED = """
-import os, sys
+import os, signal, sys
+signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTSTP})
 print("pid", os.getpid(), flush=True)
 line = sys.stdin.readline()  # reading the terminal needs the foreground
 print("read", line.strip(), flush=True)
 """
 
 
-def test_ctrl_z_stops_the_job_and_whykilled_and_fg_resumes_both(base, tmp_path, terminal):
-    term = terminal(*cli("run", "--", PY, script(tmp_path, TYPED)))
+STARTED_WITH = {
+    "nothing": "pass",
+    "SIGTSTP blocked": "signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTSTP})",
+    "SIGTSTP ignored": "signal.signal(signal.SIGTSTP, signal.SIG_IGN)",
+}
+
+
+@pytest.mark.parametrize("before", STARTED_WITH)
+def test_ctrl_z_stops_the_job_and_whykilled_and_fg_resumes_both(base, tmp_path, terminal, before):
+    # The job has nothing blocked or ignored, whatever whykilled was started with.
+    start = f"import os, signal, sys; {STARTED_WITH[before]}; os.execv(sys.argv[1], sys.argv[1:])"
+    term = terminal(PY, "-c", start, *cli("run", "--", PY, script(tmp_path, TYPED)))
     supervisor = int(term.line("shell: job "))
     job = int(term.line("pid "))
     term.pids += [supervisor, job]
