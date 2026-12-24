@@ -42,7 +42,10 @@ examples:
 Records are kept under ~/.local/state/whykilled. Set WHYKILLED_DIR or pass --dir to move
 them, for example onto a volume that outlives the container.
 """
-DIR_HELP = "where records are kept (default: $WHYKILLED_DIR, else ~/.local/state/whykilled)"
+DIR_HELP = (
+    "where records are kept (default: $WHYKILLED_DIR, else whykilled in $XDG_STATE_HOME or "
+    "~/.local/state)"
+)
 
 
 def _parser() -> argparse.ArgumentParser:
