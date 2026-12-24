@@ -1407,6 +1407,39 @@ def test_a_pager_behind_whykilled_can_read_its_keys(base, tmp_path, terminal):
     assert load_record(list_runs(base)[-1]).meta["job_group"] == "shared"
 
 
+@pytest.mark.skipif(shutil.which("bash") is None, reason="no bash here")
+def test_an_interactive_bash_keeps_its_job_control_with_no_capture(base, tmp_path, terminal):
+    # Without that, bash takes the pseudo-terminal in between for its own.
+    bash = ["env", f"HISTFILE={tmp_path / 'history'}", "bash", "--norc", "--noprofile", "-i"]
+    term = terminal(*cli("run", "-q", "--no-capture", "--", *bash))
+    term.pids.append(int(term.line("shell: job ")))
+    term.type(b"echo b''ash=$$\n")
+    shell = int(term.line("bash="))
+    term.pids.append(shell)
+
+    def in_front(what: bool) -> None:
+        def found() -> bool:
+            term._read(0.05)  # bash goes on when what it has written has been read
+            return (term.foreground() == shell) is what
+
+        wait_for(found, timeout=30)
+
+    in_front(True)
+    term.type(b"sleep 60\n")
+    in_front(False)
+    term.pids.append(term.foreground())
+    term.type(b"\x1a")  # Ctrl-Z
+    in_front(True)
+    term.type(b"fg\n")
+    in_front(False)
+    term.type(b"\x03")  # Ctrl-C
+    in_front(True)
+    term.type(b"echo l''eft=$?\n")
+    assert term.line("left=") == "130"
+    term.type(b"exit 4\n")
+    assert term.finish() == "4"
+
+
 def test_on_a_terminal_the_report_follows_the_death(base, tmp_path, terminal):
     source = "import os, signal; print('working', flush=True); os.kill(os.getpid(), signal.SIGTERM)"
     term = terminal(*cli("run", "--", PY, "-c", source))

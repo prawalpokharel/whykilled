@@ -61,7 +61,7 @@ def _parser() -> argparse.ArgumentParser:
         "or 128 plus the signal number when a signal ended it. After Ctrl-C whykilled ends by "
         "SIGINT as the command did, which stops a script or a loop around it too. The exit "
         "code is 125 when the command exited with 0 but a part of its output could not be "
-        "written. Pagers and full-screen programs need --no-capture.",
+        "written. Pagers, full-screen programs and an interactive bash need --no-capture.",
     )
     run.add_argument("--dir", help="where records are kept (default: $WHYKILLED_DIR)")
     run.add_argument(
