@@ -477,7 +477,29 @@ def test_the_cgroup_of_a_command_that_is_dying_is_read_after_a_foreign_oom_kill(
     assert (sample.get("apart"), sample.get("within")) == (
         ("/b.scope", None) if moved else (None, True)
     )
-    assert "within" not in probe.sample(100)  # it is said once, with the kill
+    # A large process takes more than one sample to be gone. "within" is said once, with the
+    # kill, and the other cgroup with each sample and with the end.
+    after = probe.sample(100)
+    assert "within" not in after and after.get("apart") == ("/b.scope" if moved else None)
+    assert probe.whereabouts_at_the_end(100) == ({"apart": "/b.scope"} if moved else {})
+
+
+def test_a_command_that_ends_is_not_taken_back_to_the_root_of_cgroup_v1(tmp_path, monkeypatch):
+    now = 0.0
+    monkeypatch.setattr(probes.time, "monotonic", lambda: now)
+    monkeypatch.setattr(sys, "platform", "linux")
+    write_tree(tmp_path, {"proc/self/cgroup": "9:memory:/a\n0::/\n", "proc/self/mountinfo": ""})
+    files = {"memory.usage_in_bytes": "5\n", "cgroup.procs": ME}
+    write_tree(tmp_path / "sys/fs/cgroup/memory/a", files)
+    write_tree(tmp_path, {"proc/100/cgroup": "9:memory:/b\n0::/\n"})
+    probe = Probe(root=str(tmp_path))
+    assert probe.sample(100)["apart"] == "/b"
+    for shown in ("9:memory:/\n0::/\n", ""):  # the kernel frees its memory, and then it is gone
+        now += 60
+        write_tree(tmp_path, {"proc/100/cgroup": shown})
+        assert probe.sample(100)["apart"] == "/b"
+    assert probe.whereabouts_at_the_end(100) == {"apart": "/b"}
+    probe.close()
 
 
 def test_an_oom_kill_between_the_readings_of_the_cgroup_and_of_the_machine(

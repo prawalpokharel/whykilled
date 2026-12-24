@@ -52,6 +52,7 @@ GRACE_MAX = 900.0  # seconds: one further back is not counted as the first step 
 # Seconds of stack samples after whykilled's last entry that show that the job ran on, unless
 # whykilled was that slow before: this many of its longest recent waits between two samples.
 OUTLIVED, OUTLIVED_WAITS = 5.0, 3.0
+STANDSTILL = 60.0  # seconds that whykilled may have stood still for, where memory is short
 AT_ONCE = 1.0  # seconds: a record that stops this soon after a stop signal shows no grace period
 SOON = 60.0  # seconds: an OOM kill on the machine this soon after the last sample may be ours
 REACTION = 5.0  # seconds: a stop request this soon after an OOM kill is an answer to it
@@ -1333,8 +1334,10 @@ def _no_oom(v: _View) -> tuple[list[str], str]:
             lines.append(line)
         else:
             line = f"/proc/vmstat oom_kill rose by {host_kills.rise} on the host during the run"
+            if not v.dying_then:
+                line += f", the last time {v.when(host_kills)}"
             if kills is None:
-                line += f", the last time {v.when(host_kills)}, and not at the end"
+                line += ", and not at the end"
                 strength = "counters" if isinstance(v.final.get("host"), dict) else "partial"
             elif v.dying_then:
                 line += ", the last time when the command had already been sent SIGKILL. "
@@ -1862,8 +1865,11 @@ def _oom(
             checks=CHECK_OOM_HOST,
         )
     if level == "elsewhere":
+        kills = v.host_kills
+        at_the_end = kills is None or kills.rise_t is None or v.end is None
+        when = "as the command ended" if at_the_end or kills.rise_t >= v.end else v.when(kills)
         summary = (
-            "The kernel's OOM killer killed a process on this machine as the command ended, "
+            f"The kernel's OOM killer killed a process on this machine {when}, "
             "in a cgroup other than this job's own. A command that starts its work in a "
             "container or in a separate unit reports that kill with exit code 137. The limit "
             "that was hit belongs to that container or unit."
@@ -1942,6 +1948,7 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
         victim = "a process of the job"
     stop, stale = _recent_stop(v)
     kills, host_kills = v.cg_kills, v.host_kills
+    foreign = ""
 
     if wrapped and v.end is not None:
         kernel = v.killed("job", since=v.end - OOM_WINDOW)
@@ -1961,12 +1968,18 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
     if v.fatal(host_kills, wrapped) and not v.before(host_kills, stop):
         if kills is None:
             return _oom_by_host(v, prefix, victim, sure=not wrapped and bool(v.dying(host_kills)))
-        if wrapped:
+        if wrapped and v.tied(host_kills, OOM_WINDOW if _remote_client(v) else LAUNCHER):
             note = (
                 f"{v.name('oom_kill')} of this job's own cgroup stayed at {kills.last}: "
                 "the process that was killed ran in another cgroup"
             )
             return _oom(v, prefix, victim, elsewhere=True, after=[note])
+        if wrapped:
+            foreign = (
+                f" The OOM killer killed a process outside of this job's cgroup "
+                f"{v.when(host_kills)}. If the command had started that one, as in a container, "
+                "and then took that long to end, that kill was the reason."
+            )
 
     calm, strength = _no_oom(v)
     extra = [line for line in (_trend(v), _gpu_line(v)) if line]
@@ -2024,12 +2037,10 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
     signs = v.pressure()
     small = _small_job(v)
     earlier, survived = _earlier_oom(v, wrapped)
+    acted = _what_the_oom_killer_did(v, earlier, survived)
     if signs and small is None:
         evidence = prefix + ["at the last sample " + "; ".join(signs)] + calm + extra + quiet
         if strength == "counters":
-            acted = "did not act: its counters did not move"
-            if earlier:
-                acted = "did not do it" if survived else "probably did not do it"
             summary = (
                 "A process sent SIGKILL while memory was running out. The kernel's own OOM "
                 f"killer {acted}. A userspace memory watchdog such as systemd-oomd or earlyoom, "
@@ -2080,7 +2091,7 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
         if earlier:
             summary += earlier
         elif strength == "counters":
-            summary += " The kernel's OOM killer did not act: its counters did not move."
+            summary += f" The kernel's OOM killer {acted}."
         levels = ("medium", "low") if strength == "counters" else ("low", "low")
         return _make(
             v,
@@ -2111,9 +2122,8 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
             checks=CHECK_EXTERNAL,
         )
     if strength == "counters" and aside:
-        acted = "did not act" if not earlier else "did not do it"
         summary = (
-            f"{sender} The kernel's OOM killer {acted if survived else 'probably ' + acted}, and "
+            f"{sender} The kernel's OOM killer {acted.partition(':')[0]}, and "
             f"no stop request came {before}. Host swap was nearly full, but this job held "
             "almost none of it and RAM was still available, which makes a kill for memory "
             f"unlikely.{earlier}"
@@ -2147,17 +2157,17 @@ def _killed(v: _View, wrapped: bool) -> Diagnosis:
         elsewhere = v.host_kills is not None and v.host_kills.rise > 0
         summary = (
             f"{sender} The record shows no out-of-memory kill{' of this job' if elsewhere else ''}"
-            f", no sign of memory running out and no stop request {before}."
+            f", no sign of memory running out and no stop request {before}.{foreign}"
         )
         levels = ("high", "medium") if strength == "counters" else ("medium", "low")
         return _make(
             v,
             "sigkill",
             summary,
-            levels[1] if wrapped else levels[0],
+            "low" if foreign else levels[1] if wrapped else levels[0],
             evidence=evidence,
             unseen=_unseen(v, kill=True),
-            checks=CHECK_EXTERNAL,
+            checks=CHECK_EXTERNAL + (CHECK_CLIENT if foreign else []),
         )
     summary = (
         "The command was killed by SIGKILL, and this system exposed nothing that separates "
@@ -2200,6 +2210,18 @@ def _earlier_oom(v: _View, wrapped: bool) -> tuple[str, bool]:
     ), False
 
 
+def _what_the_oom_killer_did(v: _View, earlier: str, survived: bool) -> str:
+    """For a job that it did not kill, as the kernel's counters show. See _earlier_oom()."""
+    if earlier:
+        return "did not do it" if survived else "probably did not do it"
+    kills, host = v.cg_kills, v.host_kills
+    if not (kills and kills.rise) and not (host and host.rise):
+        return "did not act: its counters did not move"
+    if kills is None:
+        return "killed nothing at the end"
+    return "killed no process of this job's cgroup" + (" at the end" if kills.rise else "")
+
+
 def _still_running(v: _View) -> tuple[int, str] | None:
     """(pid, what) of a process of the job that is still alive, when `why` runs on its host.
 
@@ -2240,6 +2262,10 @@ def _outlived(v: _View) -> tuple[float, float, int, bool] | None:
         # The kernel kills that one with whykilled. So whykilled was there for as long, even if
         # it wrote nothing: on a machine that is short of memory it can stand still for long.
         last = max([last, *(s.t for s in command.samples[-1:]), command.exit_t or last])
+    elif v.meta.get("guarded") and command is not None and command.exit_t is None:
+        # On macOS a helper process does that, and it may have been killed as well.
+        seen = max([last, *(s.t for s in command.samples[-1:])])
+        last = seen if seen - last <= STANDSTILL else last
     times = [s["t"] for s in v.rec.samples[-100:]]
     waits = [after - before for before, after in zip(times, times[1:], strict=False)]
     slack = max(OUTLIVED, OUTLIVED_WAITS * max(waits, default=0.0))
@@ -2250,7 +2276,7 @@ def _outlived(v: _View) -> tuple[float, float, int, bool] | None:
 def _supervisor_gone(
     v: _View, alive: tuple[int, str] | None, outlived: tuple[float, float, int, bool] | None
 ) -> Diagnosis:
-    last = v.rec.supervisor_last()
+    last, confidence = v.rec.supervisor_last(), "high"
     evidence = [f"whykilled's last entry in the record is at {fmt_clock(last)}, with no exit"]
     last = last if outlived is None else outlived[0]
     own = v.killed("whykilled")
@@ -2282,6 +2308,13 @@ def _supervisor_gone(
             f"whykilled was stopped at {fmt_clock(last)}, but the job ran on: a Python "
             f"process of it {ran}. How the job ended is not recorded."
         )
+        if outlived[1] - outlived[0] <= STANDSTILL:
+            confidence = "medium"
+            summary += (
+                " It is also possible that whykilled only stood still in that time, as it can "
+                "where memory is short, and was stopped later. A stop request that came in "
+                "between would then be missing in the record."
+            )
     checks = [
         "Find out what stopped whykilled: a kill of its own pid, a memory watchdog that "
         "picked it, or the end of the session that started it.",
@@ -2307,7 +2340,7 @@ def _supervisor_gone(
         v,
         "supervisor-gone",
         summary,
-        "high",
+        confidence,
         evidence=evidence,
         unseen=["how the job ended: whykilled was not running to see it", *_unseen(v, False)],
         checks=checks,

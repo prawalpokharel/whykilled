@@ -1026,7 +1026,9 @@ class Probe:
         if count is not None:
             self.oom_kills["cg"] = count
         if self.oom_elsewhere:
-            out.update(self._whereabouts(pid))
+            found = self._whereabouts(pid)
+            out.update(found)
+            self.apart = found.get("apart")  # one that needs long to die takes more samples
 
     def _look_for_a_move(self, pid: int) -> None:
         """Look up whether `pid` has left whykilled's cgroup, as the command of `systemd-run
@@ -1040,8 +1042,10 @@ class Probe:
         if self.looked and now < last + (last - first) + 0.4:
             return
         self.looked = [first, now]
-        listed = _listed(cg.leaf or cg.dir, pid)
-        self.apart = None if listed else self._whereabouts(pid).get("apart")
+        if _listed(cg.leaf or cg.dir, pid):
+            self.apart = None
+        elif found := self._whereabouts(pid):  # it stays where it was when nothing tells
+            self.apart = found.get("apart")
 
     def whereabouts_at_the_end(self, pid: int) -> dict:
         """`apart` or `within`, as in a sample, for a command that has ended and that nobody

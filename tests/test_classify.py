@@ -1314,7 +1314,40 @@ def test_wrapper_reports_137_and_an_oom_kill_happened_in_another_cgroup():
     assert d.cause == "oom-unattributed" and d.confidence == "low"
     assert "/proc/vmstat oom_kill rose from 0 to 1 on this machine" in text_of(d)
     assert "the process that was killed ran in another cgroup" in text_of(d)
-    assert "in a cgroup other than this job's own" in d.summary
+    assert "this machine as the command ended, in a cgroup other than this job's own" in d.summary
+
+
+@pytest.mark.parametrize(
+    "argv, gap, cause",
+    [
+        (("bash", "train.sh"), 2.0, "oom-unattributed"),
+        (("bash", "train.sh"), 20.0, "sigkill"),
+        (("docker", "run", "img"), 20.0, "oom-unattributed"),  # it was slow to say so, perhaps
+        (("bash", "train.sh"), 40.0, "sigkill"),
+    ],
+)
+def test_exit_code_137_some_time_after_an_oom_kill_in_another_cgroup(argv, gap, cause):
+    b = RecordBuilder(argv=argv).baseline(cg=cg(20 * MIB), host=ROOMY)
+    risen = {**ROOMY, "oom_kill": 1}
+    for i in range(1, 121):
+        at = i * 0.5
+        b.sample(at, mem=60 * MIB, cg=cg(80 * MIB), host=risen if at >= 60.5 - gap else ROOMY)
+    d = classify(b.exit(60.5, code=137).final(cg=cg(30 * MIB), host=risen).build())
+    assert d.cause == cause
+    when = f"{fmt_secs(gap)} before the end"
+    if cause == "oom-unattributed":
+        assert d.confidence == "low"
+        assert f"killed a process on this machine {when}, in a cgroup other than" in d.summary
+        return
+    assert f"/proc/vmstat oom_kill rose by 1 on the host during the run, the last time {when}" in (
+        text_of(d)
+    )
+    assert "The record shows no out-of-memory kill of this job" in d.summary
+    # The script may have started that process in a container, and cleaned up after it.
+    known = f"The OOM killer killed a process outside of this job's cgroup {when}. If the command"
+    assert (known in d.summary) is (gap < 30)
+    assert d.confidence == ("low" if gap < 30 else "medium")
+    assert any("docker inspect" in item for item in d.checks) is (gap < 30)
 
 
 # ---------------------------------------------------------- the record simply stops
@@ -2536,6 +2569,47 @@ def test_a_small_job_killed_while_the_host_was_short_is_an_external_kill():
     assert classify(wrapped.build()).confidence == "low"
 
 
+@pytest.mark.parametrize(
+    "usage, reading, cause",
+    [
+        (60 * MIB, SHORT, "sigkill"),
+        (12 * GIB, SHORT, "pressure-kill"),
+        (15 * MIB, SWAP_FULL, "sigkill"),
+    ],
+)
+@pytest.mark.parametrize("own", [True, False])
+def test_the_oom_killer_that_killed_another_process_is_not_said_to_have_done_nothing(
+    usage, reading, cause, own
+):
+    def run(*kills, limit=None, swap=0):
+        """The job is killed at 60 s. kills: (when, by which counter) of the OOM kills."""
+
+        def seen(at):
+            job = sum(when <= at and which == "job" for when, which in kills)
+            events = {"oom_kill": job} if own else None
+            host_count = sum(when <= at for when, _ in kills)
+            row = cg(usage, limit, swap=swap, **({"oom_kill": job} if events else {}))
+            if not own:
+                row.pop("ev")
+            return {"cg": row, "host": {**reading, "oom_kill": host_count}}
+
+        b = RecordBuilder().baseline(**seen(0))
+        for i in range(1, 120):
+            b.sample(i * 0.5, mem=usage, **seen(i * 0.5))
+        return classify(b.exit(60.0, signal=9).final(**seen(61)).build())
+
+    d = run()
+    assert d.cause == cause and "OOM killer did not act" in d.summary
+    d = run((10.0, "host"))
+    assert d.cause == cause and "did not act" not in d.summary
+    did = "killed no process of this job's cgroup" if own else "killed nothing at the end"
+    assert f"OOM killer {did}" in d.summary
+    if own:  # long before the end, and the job went on
+        d = run((10.0, "job"))
+        assert d.cause == cause and "did not act" not in d.summary
+        assert "OOM killer killed no process of this job's cgroup at the end" in d.summary
+
+
 def test_a_job_that_held_most_of_the_memory_in_use_is_a_pressure_kill():
     b = RecordBuilder().baseline(cg=cg(20 * MIB, None), host=ROOMY)
     steady(b, usage=12 * GIB, limit=None, host_reading=SHORT)
@@ -2732,9 +2806,16 @@ def mac_run(until=5.0):
 
 def test_stack_samples_after_whykilled_stopped_show_that_the_job_ran_on():
     b = mac_run()
-    b.py[b.child_pid] = stack_samples(b.child_pid, [1.0, 4.9, 12.0, 20.0])
+    b.py[b.child_pid] = stack_samples(b.child_pid, [1.0, 4.9, 12.0, 95.0])
     d = classify(b.build())
     assert d.cause == "supervisor-gone" and d.confidence == "high"
+    assert "stood still" not in d.summary
+    # For a shorter time, whykilled may have been there and have had no CPU time.
+    b.py[b.child_pid] = stack_samples(b.child_pid, [1.0, 4.9, 12.0, 20.0])
+    d = classify(b.build())
+    assert d.cause == "supervisor-gone" and d.confidence == "medium"
+    assert "whykilled only stood still in that time" in d.summary
+    assert "A stop request that came in between would then be missing" in d.summary
     assert d.title == TITLES["supervisor-gone"]
     assert "the job ran on" in d.summary and "15.0 s more" in d.summary
     assert f"pid {b.child_pid}, a Python process of the job, wrote stack samples" in text_of(d)
@@ -2816,6 +2897,15 @@ def test_with_a_helper_on_macos_the_command_ended_with_whykilled():
     assert d.cause == "vanished" and d.confidence == "medium"
     assert "a helper process of whykilled kills the command when whykilled is killed" in text_of(d)
     assert "So does a SIGKILL to whykilled alone, because the command dies with it" in d.summary
+    # So whykilled was there while the command ran on, and wrote nothing.
+    b.py[b.child_pid] = stack_samples(b.child_pid, [1.0, 4.9, 15.0])
+    d = classify(b.build())
+    assert d.cause == "vanished" and d.confidence == "low"
+    assert "But whykilled wrote nothing in its last 10.0 s, so a stop request" in d.summary
+    # The helper may have been killed as well. The command shows that when it runs on for long.
+    b.py[b.child_pid] = stack_samples(b.child_pid, [1.0, 4.9, 95.0])
+    d = classify(b.build())
+    assert d.cause == "supervisor-gone" and d.confidence == "high"
 
 
 @pytest.mark.parametrize("guarded", [True, False])
