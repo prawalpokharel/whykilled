@@ -3091,9 +3091,16 @@ def _crash(v: _View, name: str, prefix: list[str], extra: list[str]) -> Diagnosi
         evidence.append(shm[0])
     if "alloc" in said:
         title = f"a memory allocation failed, and the process ended with {name}"
+        refused = (
+            f"The process was refused memory and did not go on without it: it ended with {name}."
+        )
+        if age > OOM_WINDOW:
+            refused = (
+                f"The process was refused memory then, and it ended with {name}. It can also have "
+                "gone on without that memory and crashed for another reason."
+            )
         summary = (
-            f"The output reports a failed memory allocation {when}. The process was refused "
-            f"memory and did not go on without it: it ended with {name}. An OOM kill is "
+            f"The output reports a failed memory allocation {when}. {refused} An OOM kill is "
             "something else: it is a SIGKILL, and the process cannot print anything."
         )
         limit = _limit_line(v)

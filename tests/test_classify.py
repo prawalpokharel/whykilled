@@ -2608,7 +2608,11 @@ def test_a_message_from_before_a_long_core_dump_is_no_sure_sign(message, name, s
         d = crash(20.0, core)
         assert d.confidence == "high" and says in d.title
         assert ("just before the end" in d.summary) == (name != "SIGBUS")
+        assert "crashed for another reason" not in d.summary
+        assert ("did not go on without it" in d.summary) == ("allocation" in says)
     d = crash(85.0, True)
+    assert "did not go on without it" not in d.summary
+    assert ("crashed for another reason" in d.summary) == ("allocation" in says)
     assert d.confidence == "medium" and says in d.title
     dump = "(the kernel can have been writing the core dump since then)"
     assert (f"1 min 25 s before the end {dump}" in d.summary) == (name != "SIGBUS")
