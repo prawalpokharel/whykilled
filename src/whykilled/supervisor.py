@@ -1415,11 +1415,12 @@ class Supervisor:
                         os.close(fd)
                     except OSError:
                         pass
-            if opts.leaving:
+            soft, hard = resource.getrlimit(resource.RLIMIT_CPU)
+            if opts.leaving and soft != hard:
                 # A limit on CPU time counts for each process. At the soft one the kernel would send
                 # whykilled a SIGXCPU for its own use, and the command would get that passed on.
-                hard = resource.getrlimit(resource.RLIMIT_CPU)[1]
-                resource.setrlimit(resource.RLIMIT_CPU, (hard, hard))
+                with contextlib.suppress(OSError, ValueError):
+                    resource.setrlimit(resource.RLIMIT_CPU, (hard, hard))
             self.writer.event("spawn", pid=self.child_pid, start=process_start(self.child_pid))
             if opts.title:
                 # `pkill -f train.py` then finds the command and not whykilled too, which

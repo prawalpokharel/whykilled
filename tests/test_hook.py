@@ -88,7 +88,8 @@ outer()
     records = load_record(run_dir).py
     assert len(records) == 1
     rec = next(iter(records.values()))
-    assert rec.argv[-1].endswith("job.py") and rec.exe == sys.executable
+    assert rec.argv[-1].endswith("job.py")
+    assert os.path.normpath(rec.exe) == os.path.normpath(sys.executable)
     assert rec.interval == 0.01 and rec.forked_from is None
     assert len(rec.samples) >= 5
     busy = [s for s in rec.samples if funcs(s)[:3] == ["inner", "outer", "<module>"]]
@@ -2709,6 +2710,7 @@ chance = random.Random(7)
 expected = (Timeout, MemoryError, ValueError)
 end = time.monotonic() + 1.5
 while time.monotonic() < end or monitoring.get_tool(2):
+    left_over = monitoring.get_tool(2)  # by the last one, see below
     profile = cProfile.Profile()
     enabled = raised = False
     try:
@@ -2728,7 +2730,8 @@ while time.monotonic() < end or monitoring.get_tool(2):
     if chance.random() < 0.5 and not monitoring.get_events(2):
         continue  # it has stopped, and nobody asks for its results: the next one works
     profile.disable()
-    assert monitoring.get_tool(2) is None
+    # The signal can come before enable() has taken away what the last one had left.
+    assert monitoring.get_tool(2) is None or (left_over and raised and not enabled)
     assert hook.PROFILER not in sampler.holds
     assert [thread.asked for thread in sampler.threads] == [False]
 """
