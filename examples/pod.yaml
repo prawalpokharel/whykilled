@@ -8,8 +8,12 @@
 # But its record is in a volume of the pod. That is still there when the kubelet starts the
 # container again, and the first command then prints the report.
 #
-# The image is built from the Dockerfile of the repository. For your own job, install
-# whykilled in your image and change the last command.
+# The image is built from the Dockerfile of the repository, and has to be on the node already:
+#
+#     docker build -t whykilled-dev --target runtime .
+#     kind load docker-image whykilled-dev    # or: minikube image load whykilled-dev
+#
+# For your own job, install whykilled in your image and change the last command.
 apiVersion: v1
 kind: Pod
 metadata:
