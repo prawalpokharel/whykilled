@@ -105,7 +105,7 @@ class RecordBuilder:
     def baseline(self, cg=None, host=None, static=None, **more):
         fields = self._reading(0.0, cg, host, more)
         self._event(0.0, "baseline", static=static or {}, **fields)
-        return self._event(0.01, "spawn", pid=self.child_pid, start=self.child_start)
+        return self._event(0.0, "spawn", pid=self.child_pid, start=self.child_start)
 
     def sample(self, t, mem=None, cg=None, host=None, **more):
         self.samples.append(

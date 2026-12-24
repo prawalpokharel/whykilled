@@ -903,8 +903,13 @@ class _Sampler(object):
             return
         try:
             thread.start()
+        except RuntimeError as exc:
+            # At a limit, as with `ulimit -u`. The interpreter itself refuses it at its shutdown.
+            if str(exc) == "can't start new thread" and not _from_program(exc):
+                self.note("no-thread")
+            raise
         finally:
-            if not thread.started:  # no more threads allowed, or a signal handler raised
+            if not thread.started:  # for that reason, or because a signal handler raised
                 self.threads.pop(thread, None)
         # It blocks its signals first of all. From then on none meant for the program can
         # go to it. And faulthandler shows no stack of any thread (Python 3.14) if the
@@ -1025,6 +1030,17 @@ def _from_program(exc):
     return trace is not None  # else it was raised here, or by C code that was called from here
 
 
+def _first_start(sampler):
+    """Start the sampler in a process that it is new in. The rest of this module works for the
+    process even if it gets no thread, and after a fork another one may."""
+    try:
+        sampler.start()
+    except RuntimeError as exc:
+        if _from_program(exc):
+            raise
+        _debug("no thread for the sampler: %r" % (exc,))
+
+
 def _resume(sampler, hold=None):
     """Start the sampler after a fork or a profile."""
     try:
@@ -1069,7 +1085,7 @@ def _start_in_child(old):
             new.steps_left = 2
         if new.steps_left == 2:
             if not new.threads:
-                new.start()
+                _first_start(new)
             new.steps_left = 1
         if new.steps_left == 1:
             _fault_setup(new.run_dir, forked=True)
@@ -1303,12 +1319,14 @@ def _fault_enable(stream):
     the same moment, as after a while without a processor, the kernel ends the process with
     SIGSEGV, or on arm64 they overwrite other memory. The main thread takes the signals of the
     program. So a thread that takes none gets that stack, and ends. The price is that nothing is
-    noted when the stack of the main thread is full.
+    noted when the stack of the main thread is full. Before Python 3.10 its handlers did not run on
+    a second stack.
     """
     import faulthandler
 
     enable = partial(faulthandler.enable, file=stream, all_threads=True)
-    if _STATE.get("fault_stack") or not sys.platform.startswith("linux"):
+    linux = sys.platform.startswith("linux")
+    if _STATE.get("fault_stack") or not linux or sys.version_info < (3, 10):
         enable()
         return
     thread = _Thread(lambda stopped, rested: enable(), rests=False)
@@ -1440,7 +1458,7 @@ def _start(run_dir, home):
     )
     sampler.open_files()
     _STATE["sampler"] = sampler
-    sampler.start()
+    _first_start(sampler)
     atexit.register(_at_exit)
     if hasattr(os, "register_at_fork"):
         hooks = {"after_in_child": _after_c_fork_child}

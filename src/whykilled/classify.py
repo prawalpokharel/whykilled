@@ -27,8 +27,9 @@ LAUNCHER = 5.0  # seconds after which a command surely has left when what it wai
 # when it still holds its memory this many seconds after.
 ALIVE_STACK, ALIVE_MEMORY = 0.2, 1.0
 DYING = 2.0  # seconds a killed process needs at most to be gone, if nothing else tells
-CORE_DUMP = 10.0  # seconds: a crash that leaves a core dump hardly ever takes longer than that,
-CORE_SPEED = 50 << 20  # and a second for this many bytes of memory
+# The kernel writes a core dump before the process ends. That hardly ever takes longer than these
+# seconds, even on a machine with far too much to do, and one more for so many bytes of memory.
+CORE_DUMP, CORE_SPEED = 60.0, 50 << 20
 NEAR_LIMIT = 0.9  # share of the limit that counts as "at the limit"
 TREND_STEP = 32 << 20  # bytes: memory changes smaller than this are not called growth
 # The signals that ask a program to stop, and how the C library describes them.
@@ -270,6 +271,15 @@ CHECK_NATIVE = [
     "To see where in the native code it crashed, run it under a debugger such as gdb or lldb, "
     "or let it leave a core dump (`ulimit -c unlimited`).",
 ]
+CHECK_CORE = [
+    "The crash left a core dump. To see where in the native code it was, open that in a debugger "
+    "such as gdb or lldb. /proc/sys/kernel/core_pattern says where it went, and where that names "
+    "systemd-coredump, `coredumpctl debug` opens the last one.",
+]
+CHECK_CORE_MAC = [
+    "The crash left a core dump. To see where in the native code it was, open that in lldb. macOS "
+    "keeps them in /cores.",
+]
 CHECK_STACK = [
     "Look for a very deep recursion. `ulimit -s` shows how large the stack of the main thread can "
     "get, in KiB. If the job gets through after `ulimit -s 1000000`, that was it.",
@@ -407,7 +417,8 @@ class _View:
         self.rec = rec
         self.meta = rec.meta
         self.now = time.time() if now is None else now
-        self.start = rec.started
+        # From the start of the command. whykilled's own can take long on a busy machine.
+        self.start = (rec.first("spawn") or {}).get("t", rec.started)
         self.exit = rec.exit
         self.last_t = rec.last_activity()
         self.end = self.exit["t"] if self.exit and "t" in self.exit else self.last_t
@@ -1109,8 +1120,27 @@ class _View:
             attempt.insert(0, sig)
         return attempt
 
+    @property
+    def dump(self) -> float:
+        """How many seconds it can have taken to write a core dump of the job. The last sample
+        often shows no memory any more."""
+        mem = max((sample.get("mem") or 0 for sample in self.rec.samples), default=0)
+        return CORE_DUMP + mem / CORE_SPEED
+
+    @cached_property
+    def _crashed(self) -> float | None:
+        """The earliest time that the command can have crashed at, when it left a core dump: the
+        kernel writes that before the process ends. After a crash comes no more output from it,
+        and no Python stack. Without a core dump this is the end."""
+        if self.end is None or not (self.exit or {}).get("core"):
+            return self.end
+        signs = [lines[-1].t for lines in self.rec.output.values() if lines]
+        py = self.rec.py.get(self.rec.child_pid)
+        signs += [sample.t for sample in py.samples[-1:]] if py is not None else []
+        return min(self.end, max([self.end - self.dump, *signs]))
+
     def near_end(self, t: float) -> bool:
-        return self.end is not None and t >= self.end - OOM_WINDOW
+        return self._crashed is not None and t >= self._crashed - OOM_WINDOW
 
 
 # ----------------------------------------------------------------------- evidence lines
@@ -2981,50 +3011,59 @@ def _signalled(v: _View, name: str, wrapped: bool) -> Diagnosis:
     )
 
 
-def _gone(v: _View, py: PyRecord, after: float = DYING) -> bool:
+def _gone(v: _View, py: PyRecord, after: float) -> bool:
     """Do the stacks of this process end more than `after` seconds before the end of the run, so
-    that it need not have been a Python process any more? os.execv() makes another program of
-    it, and os._exit() ends it, as in forked workers. Neither leaves a note."""
-    if py.exit_t is not None or py.blind is not None:
+    that it may well have been no Python process any more? os.execv() makes another program of
+    it, and os._exit() ends it, as in forked workers. Neither leaves a note. But a native call
+    that holds the interpreter lock ends the stacks as well."""
+    if py.blind is not None:
         return False  # something else ended them
     last = py.samples[-1].t if py.samples else py.started
     after = max(after, 10 * (py.interval or 0.0))
     return v.end is not None and last is not None and v.end - last > after
 
 
+def _noted(v: _View, wrapped: bool) -> bool:
+    """Did faulthandler write down the Python stack of the crash that ended the run? If the
+    command has crashed and is a Python process, only its own note counts: the job can have got
+    over the crash of another one. `timeout` and others pass on the crash of the job as theirs."""
+    command = v.rec.child_pid
+    if not wrapped and command in v.rec.watched:
+        return command in v.rec.faults
+    return bool(v.rec.faults)
+
+
 def _unnoted(v: _View, wrapped: bool) -> bool:
     """Can a Python process have crashed without a word from faulthandler, which whykilled had
-    turned on there? With `wrapped` it is not known which process crashed."""
-    if v.rec.faults or any("Fatal Python error" in x.text for x in chain(*v.rec.output.values())):
-        return False  # the second is from a program that has turned it on for itself
-    after = DYING
-    if (v.rec.exit or {}).get("core") is not False:  # it is not known of a child
-        mem = (v.rec.samples[-1].get("mem") or 0) if v.rec.samples else 0
-        after = CORE_DUMP + mem / CORE_SPEED  # the kernel writes that before the process ends
-    for pid in v.rec.watched if wrapped else v.rec.watched & {v.rec.child_pid}:
-        py = v.rec.py.get(pid)
-        if py is None:  # without the sampler nothing shows how long it went on
-            if not wrapped:
-                return True
-        elif py.exit_t is None and not _gone(v, py, after):
-            return True
-    return False
+    turned on there? With `wrapped` it was not the command itself, and not known which it was."""
+    if not wrapped:
+        py = v.rec.py.get(v.rec.child_pid)
+        return v.rec.child_pid in v.rec.watched and (py is None or py.exit_t is None)
+    there = [v.rec.py[pid] for pid in v.rec.watched if pid in v.rec.py]
+    return any(py.exit_t is None and not _gone(v, py, v.dump) for py in there)
 
 
 def _crash(v: _View, name: str, prefix: list[str], extra: list[str]) -> Diagnosis:
     hints = _output_hints(v)
     evidence = prefix + [f"{name} means {CRASH_SIGNALS[name]}", *(hint.text for hint in hints)]
-    if v.rec.faults:
+    noted = _noted(v, bool(prefix))
+    if noted:
         evidence.append("faulthandler wrote the Python stack at the crash (shown below)")
+    elif v.rec.faults:
+        evidence.append(
+            "faulthandler wrote the Python stack of another process that crashed (shown below)"
+        )
     evidence += _signal_lines(v)
     said = {hint.kind for hint in hints if v.near_end(hint.t)}
     title = f"crash in native code ({name})"
     # An exit code that stands for the signal (`prefix`) is less than the signal itself.
-    confidence = "high" if not prefix or v.rec.faults or said else "medium"
-    if v.rec.faults:
+    confidence = "high" if not prefix or noted or said else "medium"
+    if noted:
         checks = ["The Python stack at the crash shows which call entered the native code."]
     else:
         checks = CHECK_NATIVE.copy()
+        if (v.exit or {}).get("core"):
+            checks = CHECK_CORE_MAC.copy() if v.mac else CHECK_CORE.copy()
         if v.mac:
             checks[0] += (
                 " macOS also writes a crash report with the native stack into "
@@ -3063,18 +3102,27 @@ def _crash(v: _View, name: str, prefix: list[str], extra: list[str]) -> Diagnosi
         confidence = "high" if "shm" in said and shm is not None and shm[1] else "medium"
         checks = CHECK_SHM
     else:
+        # A program that has turned faulthandler on for itself has its words in the output.
+        lines = chain(*v.rec.output.values())
+        told = noted or any("Fatal Python error" in x.text and v.near_end(x.t) for x in lines)
+        command = v.rec.child_pid
+        py = v.rec.py.get(command)
         where = "an extension module, a library or the interpreter"
-        py = v.rec.py.get(v.rec.child_pid)
-        if py is None or _gone(v, py):  # not surely a Python program
-            where = "the program itself or a library"
+        if not told:
+            if prefix or (py is None and command not in v.rec.watched):
+                where = "the program itself or a library"
+            elif py is None or py.exit_t is None:
+                where += ", or another program if os.exec() had put one in its place"
         summary = f"The process crashed with {name}. The fault is in native code: {where}."
-        if v.linux and name == "SIGSEGV" and _unnoted(v, bool(prefix)):
+        if v.linux and name == "SIGSEGV" and not told and _unnoted(v, bool(prefix)):
             evidence.append("faulthandler wrote no Python stack of the crash into the record")
             summary += (
-                f" If it was {'' if prefix else 'still '}a Python process, it may have used up its "
-                "stack, as in a very deep recursion. faulthandler cannot write anything then."
+                f" If it was {'a Python process' if prefix else 'still Python'}, it may have used "
+                "up its stack, as in a very deep recursion. faulthandler cannot write anything "
+                "then."
             )
-            checks = checks + CHECK_STACK if prefix else CHECK_STACK + checks
+            unlikely = prefix or (py is not None and _gone(v, py, 5 * DYING))
+            checks = checks + CHECK_STACK if unlikely else CHECK_STACK + checks
         if name == "SIGBUS":
             summary += (
                 " A file or shared memory that is mapped into memory gives the same signal "
@@ -3243,7 +3291,7 @@ def _classify(v: _View) -> Diagnosis:
         return _exit_code(v, -1)
     names = {**SIGNAL_NUMBERS, **(MACOS_SIGNAL_NUMBERS if v.mac else LINUX_SIGNAL_NUMBERS)}
     name = names.get(code - 128)
-    if name is None or (name in STOP_SIGNALS and _asked(v) is not None):
+    if name is None or (name in STOP_SIGNALS and _stopped(v, code) is not None):
         return _exit_code(v, code)
     if name == "SIGHUP" and not v.before_end(name):
         # A hangup of the terminal or the session reaches whykilled as well.

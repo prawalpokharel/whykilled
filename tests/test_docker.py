@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import external_kill
+from conftest import USES_UP_ITS_STACK, external_kill
 
 pytestmark = pytest.mark.docker
 
@@ -217,6 +217,23 @@ def test_a_job_on_a_python_that_is_too_old_for_whykilled(image):
     assert [f["func"] for f in report["stack"]["frames"]] == ["<module>", "train", "crunch"]
     # The two workers of the pool, which were forked.
     assert "+ 2 more Python processes left a stack record" in done.stderr
+    # Before Python 3.10 its handlers do not run on the second stack that faulthandler needs, so
+    # the main thread has that, and a crash for lack of the first one is noted.
+    done = docker(
+        "run",
+        "--rm",
+        "-i",
+        "-e",
+        "LD_LIBRARY_PATH=/opt/old/lib",
+        tag,
+        "sh",
+        "-c",
+        "cat > job.py; whykilled run -- /opt/old/bin/python3.7 job.py" + THEN_REPORT,
+        input=USES_UP_ITS_STACK,
+    )
+    assert done.returncode == 139, done.stderr[-2000:]
+    (text,) = report_of(done.stdout)["crash_tracebacks"].values()
+    assert "Segmentation fault" in text and "job.py" in text
 
 
 def test_sigkill_sent_from_outside_the_job(image, name):

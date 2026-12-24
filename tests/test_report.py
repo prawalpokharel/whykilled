@@ -211,6 +211,28 @@ def test_a_killed_command_that_takes_long_to_end_is_not_blamed_on_a_native_call(
         assert "note: no sample was taken in the last 1.25 s. The sampler needs the" in text
 
 
+def test_a_core_dump_explains_a_gap_before_the_end():
+    b = RecordBuilder().baseline(host=ROOMY)
+    for i in range(1, 60):
+        b.sample(i * 0.5, mem=4 * GIB, host=ROOMY)
+    b.py[100] = python(100, [StackSample(START + 9.8, {1: stack("crunch", "<module>")})])
+    b.py[200] = python(200, [StackSample(START + 9.8, {1: stack("load", "<module>")})])
+    core = b.exit(30.0, signal=11, core=True).final(host=ROOMY).events[-3]
+    assert core["k"] == "exit"
+    command, _, other = flat(text_of(b, all_stacks=True)).partition(" pid 200, ")
+    other, _, _ = other.partition(" Last output ")
+    assert (
+        "note: no sample was taken in the last 20.2 s. The crash left a core dump. The kernel "
+        "writes that before the process ends, which can take seconds for each GiB of memory. "
+        "Or one native call held the interpreter lock before the crash, or several Python "
+        "threads kept it busy, or the process was stalled. The stack shows"
+    ) in command
+    assert "core dump" not in other and "Either this process had ended" in other
+    core["core"] = False
+    text = flat(text_of(b))
+    assert "left a core dump" not in text and "so one native call probably held it" in text
+
+
 def test_stacks_that_are_missing_because_the_disk_was_full():
     old = [StackSample(START + 4.0, {1: stack("step", "<module>")})]
     b = killed()
@@ -364,6 +386,7 @@ def test_a_process_without_a_sample_is_explained_by_how_long_it_ran():
         ("interpreters", "the process had more than one interpreter"),
         ("profiler", "a profiler such as cProfile was on. Since Python 3.12 that gets the calls"),
         ("closed", "the program closed every open file for the second time"),
+        ("no-thread", "the system refused one more thread, which the sampler needs"),
     ],
 )
 def test_a_process_whose_stacks_ended_early_says_why(reason, words):

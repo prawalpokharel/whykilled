@@ -47,6 +47,8 @@ NO_STACKS = {
     "interpreter lock, which the sampler needs",
     "closed": "the program closed every open file for the second time, the files for the "
     "stacks among them",
+    "no-thread": "the system refused one more thread, which the sampler needs. That happens at a "
+    "limit on processes and threads, such as `ulimit -u` or pids.max of a cgroup",
 }
 
 
@@ -130,6 +132,7 @@ def _silence(
     torn: bool = False,
     alive: bool | None = None,
     last: bool = False,
+    dumped: bool = False,
 ) -> str:
     """That there is no sample in this span, and what can have kept the sampler from one.
 
@@ -138,7 +141,8 @@ def _silence(
     `last`: nothing of the stack record comes after the span. A write that found no room
     leaves its mark at the start of the next one, so only then do whykilled's own writes
     have to tell. And only then may Python have been gone: the kernel takes a while to end a
-    process with much memory, and os.exec() turns it into another program.
+    process with much memory, and os.exec() turns it into another program. `dumped`: it left
+    a core dump at its end.
     """
     alive = py.pid == rec.child_pid if alive is None else alive
     if torn or _failed(py, *span) or (last and _no_room(rec, *span)):
@@ -154,6 +158,12 @@ def _silence(
             "Either this process had ended or had turned into another program, or one native "
             f"call held the interpreter lock, which the sampler needs, {busy}, or the process "
             "was stalled."
+        )
+    elif dumped:
+        why = (
+            "The crash left a core dump. The kernel writes that before the process ends, which "
+            "can take seconds for each GiB of memory. Or one native call held the interpreter "
+            f"lock before the crash, {busy}, or the process was stalled."
         )
     elif last:
         why = (
@@ -248,7 +258,9 @@ def _process_block(
         when = f"in the last {fmt_secs(last_entry - sample.t)}"
         killed = _killed_by(rec, py)
         if killed is None:
-            silence = _silence(rec, py, (sample.t, last_entry), when, torn=py.cut, last=True)
+            dumped = py.pid == rec.child_pid and bool((rec.exit or {}).get("core"))
+            span = (sample.t, last_entry)
+            silence = _silence(rec, py, span, when, torn=py.cut, last=True, dumped=dumped)
         elif killed - sample.t > quiet:
             when = f"in the {fmt_secs(killed - sample.t)} before the kill showed"
             silence = _silence(rec, py, (sample.t, killed), when, torn=py.cut, last=True)

@@ -2366,6 +2366,59 @@ def test_faulthandler_is_set_up_while_a_profile_is_on(tmp_path):
     assert load_record(run_dir).watched == {int(pid)}
 
 
+FORKS_WHERE_NO_THREAD_IS_ALLOWED = """
+import os, sys, threading, time
+
+def crunch():
+    end = time.monotonic() + 0.3
+    while time.monotonic() < end:
+        sum(range(100))
+
+def child():
+    pid = os.fork()
+    if pid == 0:
+        crunch()
+        os._exit(0)
+    os.waitpid(pid, 0)
+    return pid
+
+crunch()
+first = child()
+if sys.argv[1] == "allow":
+    threading.stack_size(0)  # the usual one
+print(os.getpid(), first, child())
+crunch()
+"""
+
+
+@pytest.mark.parametrize("later", ["allow", "refuse"])
+def test_a_process_that_gets_no_thread_for_the_sampler_says_so(tmp_path, later):
+    # As at the limit of `ulimit -u` or of a cgroup. No machine has room for such a stack.
+    site = tmp_path / "theirs"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text("import threading\nthreading.stack_size(1 << 48)\n")
+    done, run_dir = run_script(
+        tmp_path,
+        FORKS_WHERE_NO_THREAD_IS_ALLOWED,
+        later,
+        PYTHONPATH=os.pathsep.join([HOOK_DIR, str(site)]),
+        WHYKILLED_FAULTHANDLER="1",
+    )
+    assert (done.returncode, done.stderr) == (0, ""), done
+    record = load_record(run_dir)
+    pids = [int(pid) for pid in done.stdout.split()]
+    assert record.watched == set(record.py) == set(pids)  # a crash would be noted in each
+    parent, first, second = (record.py[pid] for pid in pids)
+    assert first.blind[1] == "no-thread" and not first.samples
+    assert parent.exit_t is not None
+    for rec in (parent, second):  # the sampler of the parent starts anew after each fork
+        if later == "allow":
+            assert rec.blind is None
+            assert any("crunch" in funcs(sample) for sample in rec.samples)
+        else:
+            assert rec.blind[1] == "no-thread" and not rec.samples
+
+
 SETS_UP_FAULTHANDLER_ITSELF = """
 import faulthandler, os, shutil, sys, time
 import _whykilled_hook as hook
@@ -2879,7 +2932,7 @@ sys.monitoring.use_tool_id(mine, "test")
 wanted = (events.PY_START, events.PY_RETURN, events.CALL)
 for event in wanted:
     sys.monitoring.register_callback(mine, event, look)
-profile = cProfile.Profile()
+profile, rests = cProfile.Profile(), []
 for _ in range(3):
     profile.enable()
     sys.monitoring.set_events(mine, sum(wanted))
@@ -2887,13 +2940,14 @@ for _ in range(3):
     fork()  # the thread ends for that, and a new one begins
     spin(0.25)
     sys.monitoring.set_events(mine, 0)
+    rests += [len(thread.resting) for thread in hook._STATE["sampler"].threads]
     profile.disable()
-print(seen, [len(thread.resting) for thread in hook._STATE["sampler"].threads])
+print(seen, rests)
 after()
 """
     done, run_dir = run_script(tmp_path, source, flags=("-W", "error"))
     assert (done.returncode, done.stderr) == (0, ""), done.stderr
-    assert done.stdout == "[] [1]\n"
+    assert done.stdout == "[] [1, 1, 1]\n"
     parent = min(load_record(run_dir).py.values(), key=lambda rec: rec.started)
     first = next(sample for sample in parent.samples if "after" in funcs(sample))
     assert first.lag < 0.4  # it was not due while the profile ran

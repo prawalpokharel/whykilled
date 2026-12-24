@@ -843,6 +843,36 @@ def test_an_abort_after_a_failed_allocation_is_not_called_a_bug_in_native_code()
 JS_HEAP = "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory"
 
 
+@pytest.mark.parametrize(
+    "line, title",
+    [
+        ("terminate called after throwing an instance of 'std::bad_alloc'", "a memory allocation"),
+        (JS_HEAP, "the JavaScript heap was full"),
+    ],
+)
+def test_a_core_dump_puts_time_between_the_last_words_and_the_end(line, title):
+    def crash(took: float, core=True, later: float | None = None, stack: float | None = None):
+        b = RecordBuilder().baseline(host=ROOMY)
+        b.sample(299.4, mem=10 * GIB, host=ROOMY).sample(299.9, mem=MIB, host=ROOMY)
+        b.out(300.0 - took, line, stream="e")
+        if later is not None:
+            b.out(300.0 - later, "epoch 7", stream="o")
+        if stack is not None:
+            b.py[100] = PyRecord(pid=100, started=b.START, interval=0.1)
+            b.py[100].samples = [StackSample(b.START + 300.0 - stack, {})]
+        b.exit(300.0, signal=6, core=core)
+        return classify(b.final(host=ROOMY).build()).title
+
+    native = "crash in native code (SIGABRT)"
+    assert crash(29.0, core=False).startswith(title) and crash(31.0, core=False) == native
+    # The kernel took 17 s for 4 GiB. The process ends only after that.
+    assert crash(45.0).startswith(title) and crash(200.0).startswith(title)
+    assert crash(299.0) == native
+    # It went on after those words, so something else ended it.
+    assert crash(45.0, later=5.0) == native and crash(45.0, stack=5.0) == native
+    assert crash(45.0, later=44.0, stack=44.9).startswith(title)
+
+
 @pytest.mark.parametrize("end", [{"signal": 6}, {"code": 134}])
 def test_a_full_javascript_heap_is_not_called_a_bug_in_native_code(end):
     b = RecordBuilder(argv=("node", "build.js")).baseline(cg=cg(20 * MIB, None), host=ROOMY)
@@ -2296,6 +2326,28 @@ def test_an_error_that_is_not_recognised_after_a_signal_with_two_uses():
             assert f"Some programs take {name} for something else, such as {use}" in d.summary
 
 
+@pytest.mark.parametrize("code, name", [(143, "SIGTERM"), (130, "SIGINT")])
+def test_a_code_for_another_signal_than_the_one_that_came(code, name):
+    # A shell went on after SIGHUP, and then `kill` ended what it waited for.
+    b = exits_with(code, signals=[(50.0, "SIGHUP")], length=60.0)
+    d = classify(b.build())
+    assert d.title == f"exit code {code}, which stands for {name}" and d.confidence == "medium"
+    assert "whykilled received SIGHUP at" in text_of(d) and "Nothing killed it" not in d.summary
+    # So soon after a request it is the way that the command left.
+    b = exits_with(code, signals=[(59.5, "SIGHUP")], length=60.0)
+    assert classify(b.build()).title == "stopped on request (SIGHUP)"
+
+
+def test_the_length_of_a_run_is_that_of_the_command():
+    # On a machine with far too much to do whykilled needed 34 s for its own start.
+    b = RecordBuilder(started=RecordBuilder.START - 34.2).baseline(cg=cg(20 * MIB), host=ROOMY)
+    d = classify(steady(b).exit(10.0, code=3).final().build())
+    assert d.headline == "`python train.py` exited with code 3 after 10.0 s"
+    assert (d.facts["started"], d.facts["duration"]) == (RecordBuilder.START, 10.0)
+    b.events = [ev for ev in b.events if ev["k"] != "spawn"]  # a record with a damaged line
+    assert classify(b.build()).facts["duration"] == 44.2
+
+
 def test_a_request_that_did_not_reach_the_command_is_not_why_it_left():
     # `sudo` runs as root: whykilled may not send it a signal.
     b = RecordBuilder().baseline(cg=cg(20 * MIB), host=ROOMY)
@@ -2441,17 +2493,22 @@ def test_a_crash_without_a_python_stack_does_not_send_anyone_to_it(platform):
     b = crashed(faulthandler=False)
     b.py[100] = PyRecord(pid=100, started=b.START, samples=[StackSample(b.START + 9.9, {})])
     d = classify(b.build())
-    assert "an extension module, a library or the interpreter." in d.summary
+    assert "an extension module, a library or the interpreter, or another program" in d.summary
     assert "Without `--no-faulthandler` the report has the Python stack" in d.checks[1]
 
 
 def crash_that_nothing_noted(
     last=29.9, pid=100, code=None, signum=11, core=False, output=None, platform="linux", **py
 ) -> Diagnosis:
+    return classify(native_crash(last, pid, code, signum, core, output, platform, **py).build())
+
+
+def native_crash(last, pid, code, signum, core, output, platform, **py) -> RecordBuilder:
     """A process of 1 GiB crashed after 30 s, and faulthandler wrote nothing about that. The hook
     took the last stack of process `pid` after `last` seconds, or none when that is None."""
     b = RecordBuilder(platform=platform, faulthandler=True).baseline(host=ROOMY)
     b.sample(29.5, mem=GIB, host=ROOMY)
+    b.sample(29.95, mem=MIB, host=ROOMY)  # the kernel has taken most of its memory back
     if output:
         b.out(29.9, output, stream="e")
     if code is None:
@@ -2462,7 +2519,7 @@ def crash_that_nothing_noted(
     if last is not None:
         b.py[pid] = PyRecord(pid=pid, started=b.START - 5, **{"interval": 0.1, **py})
         b.py[pid].samples = [StackSample(b.START + last, {1: [Frame("job.py", 1, "f")]})]
-    return classify(b.final(host=ROOMY).build())
+    return b.final(host=ROOMY)
 
 
 def tells_of_the_stack(d: Diagnosis) -> bool:
@@ -2473,12 +2530,16 @@ def tells_of_the_stack(d: Diagnosis) -> bool:
     return found[0]
 
 
-def test_a_crash_that_faulthandler_could_not_note_may_be_for_lack_of_stack():
-    d = crash_that_nothing_noted()
-    assert tells_of_the_stack(d)
-    assert "an extension module, a library or the interpreter. If it was still a" in d.summary
-    assert "very deep recursion" in d.checks[0] and "debugger" in d.checks[1]
-    assert tells_of_the_stack(crash_that_nothing_noted(last=None))  # --stack-interval 0
+@pytest.mark.parametrize("core", [False, True])
+def test_a_crash_that_faulthandler_could_not_note_may_be_for_lack_of_stack(core):
+    # The last stack can be old: the kernel had a core dump to write, or a native call held the
+    # interpreter lock before it used up the stack. None: there is no sampler.
+    for last in (29.9, 0.0, -1000.0, None):
+        d = crash_that_nothing_noted(last=last, core=core)
+        assert tells_of_the_stack(d)
+        assert "If it was still Python, it may have used up its stack" in d.summary
+        first = 0 if last in (29.9, None) else 1  # with an old one it may be another program
+        assert "very deep recursion" in d.checks[first] and "debugger" in d.checks[1 - first]
     ended = RecordBuilder.START + 29.95
     for other in (
         {"pid": 200},  # the command itself is no Python program
@@ -2487,32 +2548,74 @@ def test_a_crash_that_faulthandler_could_not_note_may_be_for_lack_of_stack():
         {"platform": "darwin"},
         {"output": "Fatal Python error: Segmentation fault"},  # it was set by the program
     ):
-        assert not tells_of_the_stack(crash_that_nothing_noted(**other)), other
+        assert not tells_of_the_stack(crash_that_nothing_noted(core=core, **other)), other
 
 
-def test_a_program_that_python_has_become_crashes_without_a_word_about_python():
-    # os.execv() leaves no note. The stacks end there.
-    d = crash_that_nothing_noted(last=27.0)
+def test_a_report_says_no_more_about_the_place_of_a_crash_than_the_record_shows():
+    python = "in native code: an extension module, a library or the interpreter"
+    perhaps = python + ", or another program if os.exec() had put one in its place."
+    ended = RecordBuilder.START + 29.95
+    for record, place in (
+        ({}, perhaps),  # os.exec() leaves no note, and the new program can crash at once
+        ({"last": 0.0}, perhaps),
+        ({"last": None}, perhaps),
+        ({"exit_t": ended}, python + "."),  # it crashed as the interpreter shut down
+        ({"output": "Fatal Python error: Segmentation fault"}, python + "."),
+        ({"pid": 200}, "in native code: the program itself or a library."),
+        # It was a child of this process, and that can have been any program.
+        ({"code": 139}, "in native code: the program itself or a library."),
+        ({"code": 139, "exit_t": ended}, "in native code: the program itself or a library."),
+        ({"code": 139, "output": "Fatal Python error: Aborted"}, python + "."),
+    ):
+        assert place in crash_that_nothing_noted(**record).summary, record
+
+
+def test_the_advice_goes_by_whether_there_is_a_core_dump():
+    advice = "let it leave a core dump"
+    for platform, where in (("linux", "/proc/sys/kernel/core_pattern"), ("darwin", "/cores")):
+        without, (first, *_) = (
+            crash_that_nothing_noted(signum=6, core=core, platform=platform).checks
+            for core in (False, True)
+        )
+        assert advice in without[0] and where not in without[0]
+        assert advice not in first and "The crash left a core dump" in first and where in first
+
+
+@pytest.mark.parametrize("last", [29.9, 9.0, None])
+@pytest.mark.parametrize("code, pid", [(None, 100), (139, 200)])
+def test_a_python_stack_of_the_crash_shows_that_python_was_there(last, code, pid):
+    # However old the last sample is: the kernel had a core dump to write, native code held the
+    # interpreter lock for a while, or there was no sampler.
+    b = native_crash(last, pid, code, 11, True, None, "linux")
+    b.faults[pid] = "Fatal Python error: Segmentation fault"
+    d = classify(b.build())
+    assert "faulthandler wrote the Python stack at the crash" in text_of(d)
+    assert "in native code: an extension module, a library or the interpreter." in d.summary
     assert not tells_of_the_stack(d)
-    assert "in native code: the program itself or a library." in d.summary
-    # The kernel may have taken so long for a core dump, 10 s and 1 s for every 50 MiB at most.
-    d = crash_that_nothing_noted(last=0.0, core=True)
-    assert tells_of_the_stack(d) and "the program itself or a library. If it was" in d.summary
-    assert not tells_of_the_stack(crash_that_nothing_noted(last=-1.0, core=True))
-    # And here something else ended them.
-    for other in ({"interval": 1.0}, {"blind": (RecordBuilder.START + 27, "profiler")}):
-        d = crash_that_nothing_noted(last=27.0, **other)
-        assert tells_of_the_stack(d) and "a library or the interpreter." in d.summary, other
+
+
+def test_the_python_stack_of_another_crash_is_not_taken_for_that_of_the_command():
+    b = native_crash(29.9, 100, None, 11, False, None, "linux")
+    b.faults[200] = "Fatal Python error: Aborted"  # a worker, and the job went on
+    d = classify(b.build())
+    assert "wrote the Python stack of another process that crashed (shown below)" in text_of(d)
+    assert "stack at the crash" not in " ".join([*d.evidence, *d.checks]) and tells_of_the_stack(d)
+    # `timeout` is no Python process. It ends by the signal that ended the job.
+    b = native_crash(29.9, 200, None, 11, False, None, "linux")
+    b.faults[200] = "Fatal Python error: Segmentation fault"
+    d = classify(b.build())
+    assert "faulthandler wrote the Python stack at the crash (shown below)" in text_of(d)
+    assert "in native code: an extension module, a library or the interpreter." in d.summary
 
 
 def test_a_crash_in_a_child_may_have_been_in_a_python_process():
-    for last in (29.9, 0.0):  # sh does not say whether its child left a core dump
+    for last in (29.9, -45.0):  # sh does not say whether its child left a core dump
         d = crash_that_nothing_noted(code=139, pid=200, last=last)
         assert tells_of_the_stack(d) and "If it was a Python process, it may have" in d.summary
         assert "debugger" in d.checks[0] and "very deep recursion" in d.checks[1]
     ended = RecordBuilder.START + 29.95
     for other in (
-        {"last": -1.0},  # a forked worker that ended by os._exit(), say
+        {"last": -60.0},  # a forked worker that ended by os._exit(), say
         {"last": None},  # without the sampler nothing shows how long it was there
         {"exit_t": ended},
     ):

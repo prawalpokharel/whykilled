@@ -833,23 +833,14 @@ def test_a_job_that_uses_up_its_stack(base, tmp_path):
     assert told in report["evidence"] and "used up its stack" in report["summary"]
 
 
-BECOMES_ANOTHER_PROGRAM = """
-import os, resource
-
-# With this limit the kernel makes no core dump, which can take longer than the pause.
-resource.setrlimit(resource.RLIMIT_CORE, (1, resource.getrlimit(resource.RLIMIT_CORE)[1]))
-os.execv("/bin/sh", ["sh", "-c", "sleep 3; kill -SEGV $$"])
-"""
-
-
 @crashes
-def test_a_crash_of_a_program_that_python_has_become(base, tmp_path):
-    done = run_cli("run", "--", PY, script(tmp_path, BECOMES_ANOTHER_PROGRAM), base=base)
+def test_a_crash_of_a_program_that_python_has_become(base):
+    become = "import os; os.execv('/bin/sh', ['sh', '-c', 'kill -SEGV $$'])"
+    done = run_cli("run", "--", PY, "-c", become, base=base)
     assert done.returncode == 128 + signal.SIGSEGV, done.stderr
     report = why_json(base)
     assert report["cause"] == "crash" and report["crash_tracebacks"] == {}
-    assert "in native code: the program itself or a library." in report["summary"]
-    assert "Python" not in " ".join([report["summary"], *report["evidence"]])
+    assert "or another program if os.exec() had put one in its place." in report["summary"]
 
 
 # ------------------------------------------------------------------------ why and list
@@ -943,6 +934,29 @@ def test_json_report_shape(base):
     }
     assert report["command"][1:] == ["-c", "import sys; print('x'); sys.exit(1)"]
     assert set(report["facts"]) >= {"started", "ended", "duration", "exit_code", "signal"}
+
+
+ON_ANOTHER_SYSTEM = """
+import os, sys
+
+for name in ("fcntl", "resource", "termios"):  # Python has none of them on Windows
+    sys.modules[name] = None
+from whykilled import cli
+
+os.name = "nt"
+sys.exit(cli.main(sys.argv[1:]))
+"""
+
+
+def test_a_system_that_it_does_not_run_on_is_told_so():
+    done = subprocess.run(
+        [PY, "-c", ON_ANOTHER_SYSTEM, "run", "--", "train"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert (done.returncode, done.stdout) == (2, ""), done
+    assert done.stderr == "whykilled runs on Linux and macOS only.\n"
 
 
 def test_version_and_module_entry_point():
