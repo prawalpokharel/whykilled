@@ -30,6 +30,7 @@ record. The kernel does that on Linux (PR_SET_PDEATHSIG), and a witness on macOS
 
 from __future__ import annotations
 
+import _signal
 import contextlib
 import errno
 import fcntl
@@ -517,14 +518,17 @@ class Supervisor:
 
         Signals can come faster than a process can run a handler for each, and it does nothing
         else then. So this kind of signal is blocked from here on. The loop fetches those that
-        come next, and unblocks it when there are none.
+        come next, and unblocks it when there are none. To block it is the first step, and one
+        without Python code of the signal module: with another step in front of it, whykilled
+        stood still for seconds before the next pause of the sender was long enough for both.
         """
+        _signal.pthread_sigmask(_signal.SIG_BLOCK, (signum,))
         if self.spare is not None and signum in GIVE_BACK:
             # The mapping stays: to take it away can take memory, and this never does.
             self.spare.madvise(mmap.MADV_DONTNEED)
             if signum == REHEARSAL:
+                _signal.pthread_sigmask(_signal.SIG_UNBLOCK, (signum,))
                 return
-        signal.pthread_sigmask(signal.SIG_BLOCK, (signum,))
         self.held.add(signum)
         self._note_signal(signum)
 
