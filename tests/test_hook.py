@@ -2709,8 +2709,7 @@ chance = random.Random(7)
 # What Python makes of it, also without this module. The last one while enable() runs, up to 3.13.
 expected = (Timeout, MemoryError, ValueError)
 end = time.monotonic() + 1.5
-while time.monotonic() < end or monitoring.get_tool(2):
-    left_over = monitoring.get_tool(2)  # by the last one, see below
+while time.monotonic() < end:
     profile = cProfile.Profile()
     enabled = raised = False
     try:
@@ -2727,13 +2726,15 @@ while time.monotonic() < end or monitoring.get_tool(2):
     except expected as exc:
         if isinstance(exc, ValueError):
             assert raised and not enabled and sys.version_info < (3, 14), exc
-    if chance.random() < 0.5 and not monitoring.get_events(2):
-        continue  # it has stopped, and nobody asks for its results: the next one works
+    # It runs or it does not. One that was interrupted leaves nothing behind.
+    assert monitoring.get_tool(2) is None or monitoring.get_events(2)
     profile.disable()
-    # The signal can come before enable() has taken away what the last one had left.
-    assert monitoring.get_tool(2) is None or (left_over and raised and not enabled)
+    assert monitoring.get_tool(2) is None
     assert hook.PROFILER not in sampler.holds
     assert [thread.asked for thread in sampler.threads] == [False]
+[thread] = sampler.threads
+while thread.resting:  # the stacks come back without another profile
+    time.sleep(0.01)
 """
 
 
@@ -2744,50 +2745,93 @@ def test_signals_that_come_as_a_profile_starts_or_stops(tmp_path):
 
 
 @HOOKS_FOR_TOOLS
-@pytest.mark.parametrize("then", ["its results", "the next profile"])
-def test_a_profile_whose_end_was_interrupted(tmp_path, then):
-    # The signal can come before any line of the function that stands for free_tool_id() runs.
+def test_profiles_in_several_threads(tmp_path):
+    # Only one can run at a time, and Python refuses the others. None may take its place.
     source = """
-import cProfile, pstats, sys
+import cProfile, sys, threading, time
+
+running, wrong = [], []
+
+def profiles():
+    while time.monotonic() < end:
+        profile = cProfile.Profile()
+        try:
+            profile.enable()
+        except ValueError as exc:
+            if "already" not in str(exc):
+                wrong.append(f"enable: {exc}")
+            continue
+        running.append(profile)
+        if len(running) > 1:
+            wrong.append("two at once")
+        running.remove(profile)
+        try:
+            profile.disable()
+        except ValueError as exc:
+            wrong.append(f"disable: {exc}")
+
+sys.setswitchinterval(1e-5)
+end = time.monotonic() + 1.5
+threads = [threading.Thread(target=profiles) for _ in range(3)]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+print(wrong[:5], sys.monitoring.get_tool(2))
+"""
+    done, _ = run_script(tmp_path, source)
+    assert (done.returncode, done.stderr) == (0, ""), done.stderr
+    assert done.stdout == "[] None\n"
+
+
+@HOOKS_FOR_TOOLS
+def test_no_python_code_of_the_thread_runs_beside_a_profile(tmp_path):
+    source = """
+import cProfile, os, sys, threading, time
 import _whykilled_hook as hook
 
-class Timeout(Exception):
-    pass
+def spin(seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        sum(range(1000))
 
-def interrupted(tool):
-    raise Timeout
+def fork():
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0)
+    os.waitpid(pid, 0)
 
-def work():
-    return sum(range(100))
+def after():
+    spin(0.5)
 
-def stops(profile):
+def look(code, *_):
+    if threading.get_ident() != main:
+        seen.append(code.co_name)
+
+main, seen = threading.get_ident(), []
+mine, events = 4, sys.monitoring.events
+sys.monitoring.use_tool_id(mine, "test")
+wanted = (events.PY_START, events.PY_RETURN, events.CALL)
+for event in wanted:
+    sys.monitoring.register_callback(mine, event, look)
+profile = cProfile.Profile()
+for _ in range(3):
+    profile.enable()
+    sys.monitoring.set_events(mine, sum(wanted))
+    spin(0.25)
+    fork()  # the thread ends for that, and a new one begins
+    spin(0.25)
+    sys.monitoring.set_events(mine, 0)
     profile.disable()
-    [thread] = hook._STATE["sampler"].threads
-    return sys.monitoring.get_tool(2) is None and not thread.asked
-
-def results(profile):
-    return [name for _, _, name in pstats.Stats(profile).stats if name == "work"]
-
-first, second = cProfile.Profile(), cProfile.Profile()
-real, sys.monitoring.free_tool_id = sys.monitoring.free_tool_id, interrupted
-first.enable()
-work()
-try:
-    first.disable()
-except Timeout:
-    print(sys.monitoring.get_tool(2))
-sys.monitoring.free_tool_id = real
-if sys.argv[1] == "its results":
-    print(stops(first), results(first))
-second.enable()
-work()
-print(stops(second), results(second))
+print(seen, [len(thread.resting) for thread in hook._STATE["sampler"].threads])
+after()
 """
-    done, _ = run_script(tmp_path, source, then)
+    done, run_dir = run_script(tmp_path, source, flags=("-W", "error"))
     assert (done.returncode, done.stderr) == (0, ""), done.stderr
-    right = "True ['work']"
-    lines = ["cProfile", right, right] if then == "its results" else ["cProfile", right]
-    assert done.stdout.splitlines() == lines
+    assert done.stdout == "[] [1]\n"
+    parent = min(load_record(run_dir).py.values(), key=lambda rec: rec.started)
+    first = next(sample for sample in parent.samples if "after" in funcs(sample))
+    assert first.lag < 0.4  # it was not due while the profile ran
 
 
 @HOOKS_FOR_TOOLS
@@ -2810,8 +2854,8 @@ profile = cProfile.Profile()
 profile.enable()
 profile.disable()
 print(waited)
-[thread] = hook._STATE["sampler"].threads
 profile.enable()
+[thread] = hook._STATE["sampler"].threads
 fork()
 profile.disable()
 print(waited == [thread.native_id])
@@ -2933,7 +2977,12 @@ def sample(lag):
 
 sampler.sample = sample
 sampler.open_files()
-sampler.run(wait)
+sampler.run(wait, False)
+print(lags)
+del lags[:]
+delays[:], inside[:] = [0.0], [0.0, 0.0]
+now[0] += 5.0
+sampler.run(wait, True)  # none was due while the thread rested beside a profiler, and one is now
 hook._real.monotonic = time.monotonic
 print(lags)
 """
@@ -2942,9 +2991,9 @@ print(lags)
 def test_only_a_late_sample_is_marked_as_late(tmp_path):
     done, run_dir = run_script(tmp_path, FAKE_CLOCK)
     assert done.returncode == 0, done.stderr
-    assert done.stdout == "[0.0, 0.02, 0.0, 0.75, 0.0, 0.5, 0.0]\n"
+    assert done.stdout == "[0.0, 0.02, 0.0, 0.75, 0.0, 0.5, 0.0]\n[0.0, 0.0]\n"
     rec = next(iter(load_record(run_dir).py.values()))
-    lags = [s.lag for s in rec.samples[-7:]]
+    lags = [s.lag for s in rec.samples[-9:-2]]
     assert lags == [0.0, 0.0, 0.0, 0.75, 0.0, 0.5, 0.0]  # 0.02 s is nothing
 
 

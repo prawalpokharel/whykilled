@@ -25,8 +25,8 @@ The job has to behave as it does without this module. So the thread
     hook runs, like the KeyboardInterrupt of a Ctrl-C, is printed and dropped by the
     interpreter;
   - has ended before the interpreter finalizes at a normal exit;
-  - does not run beside a profiler on Python 3.12 and later. cProfile gets the function calls
-    of every thread there, and its numbers were wrong (see _wrap_tool_ids);
+  - runs no Python code beside a profiler on Python 3.12 and later. cProfile gets the function
+    calls of every thread there, and its numbers were wrong (see _wrap_use_tool_id);
   - runs no finalizers of the program. No garbage collection happens in it (see _FAR), and
     what it looks at, like a stack, it lets go before another thread can run (see _stacks).
     Otherwise some objects of a program with one thread would end in another one. Tk aborts
@@ -71,9 +71,10 @@ import sys
 import time
 from _functools import partial
 from _operator import attrgetter, itemgetter, methodcaller, not_
-from itertools import accumulate, chain, compress, filterfalse, repeat, starmap, takewhile
+from itertools import accumulate, chain, compress, count, filterfalse, repeat, starmap, takewhile
 
 RUN_CHECK = 5.0  # seconds between looks whether the run has ended
+PROFILE_CHECK = 0.1  # and whether a profile has
 HIGH_FD = 250  # bash uses 255, and macOS allows no number above that by default
 NO_FD = 2147483646  # no file ever has this number, and faulthandler takes it for one
 UNKNOWN = float("-inf")  # it stays that, whatever is added
@@ -90,7 +91,6 @@ _start_joinable_thread = getattr(_thread, "start_joinable_thread", None)  # Pyth
 _ThreadHandle = getattr(_thread, "_ThreadHandle", None)  # 3.13
 _set_sentinel = getattr(_thread, "_set_sentinel", None)  # before 3.13
 _get_tool = getattr(getattr(sys, "monitoring", None), "get_tool", None)  # 3.12
-_get_events = getattr(getattr(sys, "monitoring", None), "get_events", None)  # 3.12
 
 
 class _real(object):
@@ -296,6 +296,9 @@ def _every_signal():
     )
 
 
+_SIGNALS = _every_signal()
+
+
 def _frames():
     """An iterator. It calls sys._current_frames() and gives the result, or gives nothing if
     the process has more than one interpreter.
@@ -418,10 +421,15 @@ def _passed(lock, timeout):
 
 class _Thread(object):
     """A thread that takes no signals, and that can be joined although the threading module
-    does not know it."""
+    does not know it.
+
+    It rests while a profiler runs (see _wrap_use_tool_id), and it can begin and end during that.
+    So all but _main() is C code, which no profiler gets to see.
+    """
 
     def __init__(self, target):
-        self.target = target  # called with a function that waits until the thread has to stop
+        # Called with a function that waits until the thread has to stop, and whether it rested.
+        self.target = target
         self.native_id = None
         self.started = []  # gets an item when there is a thread
         self.begun = _allocate_lock()  # held until the thread runs
@@ -429,6 +437,9 @@ class _Thread(object):
         self.stop = _allocate_lock()  # held until it has to stop
         self.stop.acquire()
         self.asked = False  # to stop
+        self.resting = [True]  # empty once it may run Python code
+        self.looks = count()  # its next number: how often it has waited for a profile's end
+        self.mask = None  # the signals that were blocked before
         # How many seconds a caller waits for the end. On a machine with far more to run than
         # processors a new thread took 2 s before it ran at all.
         self.patience = 10.0
@@ -436,9 +447,17 @@ class _Thread(object):
         self.handle = _ThreadHandle() if _ThreadHandle is not None else None  # since then
 
     def start(self):
-        # The thread runs through this in C code, and _main() is the one part in Python.
+        # The thread runs through all this in C code, and any() goes on while nothing is true.
         found = []
-        whole = chain(_raise(found), starmap(self._main, ((found,),)), _lower())
+        work = chain(_raise(found), starmap(self._main, ((found,),)), _lower())
+        # By a thread that forked just before there was this one, or during the rest.
+        asked = map(getattr, (self,), ("asked",))
+        whole = chain(
+            self._begin(),
+            self._rest(),
+            starmap(self.resting.clear, _ONCE),
+            chain.from_iterable(compress((work,), map(not_, asked))),
+        )
         if self.handle is not None:
             begin = map(partial(_start_joinable_thread, handle=self.handle), (partial(any, whole),))
         else:
@@ -446,23 +465,38 @@ class _Thread(object):
         # In one go as well: either there is a thread and it is known, or there is none.
         self.started.extend(begin)
 
+    def _begin(self):
+        """An iterator. Running through it blocks the signals, and says that the thread runs."""
+        calls = [starmap(_signal.pthread_sigmask, ((_signal.SIG_BLOCK, _SIGNALS),))]
+        calls.append(starmap(_get_native_id, _ONCE))
+        locks = ()
+        if self.handle is None:
+            calls.append(starmap(_set_sentinel, _ONCE))
+            locks = map(getattr, (self,), ("alive",))
+        found = []
+        return chain(
+            _raise(found),  # these make objects
+            map(setattr, repeat(self), ("mask", "native_id", "alive"), chain.from_iterable(calls)),
+            map(not_, map(methodcaller("acquire"), locks)),
+            _change(found),
+            starmap(self.begun.release, _ONCE),
+        )
+
+    def _rest(self):
+        """An iterator. Running through it waits while there is a profiler, and until the thread
+        has to stop at most. It makes no object, because the program has its collector as it is."""
+        if _get_tool is None:
+            return iter(())
+        taken = iter(partial(_get_tool, 2), None)
+        waits = starmap(self.stop.acquire, repeat((True, PROFILE_CHECK)))
+        return map(not_, zip(taken, takewhile(not_, waits), self.looks))  # noqa: B905
+
     def _main(self, found):
         try:
             _raised(found)
-            self._run()
+            self.target(self.stop.acquire, next(self.looks) > 0)
         except BaseException as exc:  # what comes after this in the thread has to happen
             _debug("the thread failed: %r" % (exc,))
-
-    def _run(self):
-        _signal.pthread_sigmask(_signal.SIG_BLOCK, _every_signal())
-        self.native_id = _get_native_id()
-        if self.handle is None:
-            self.alive = _set_sentinel()
-            self.alive.acquire()
-        asked = self.asked  # by a thread that forked just before there was this one
-        self.begun.release()
-        if not asked:
-            self.target(self.stop.acquire)
 
     def wait_begun(self, timeout):
         """Wait until the thread runs. False if it does not after `timeout` seconds."""
@@ -527,8 +561,8 @@ class _Sampler(object):
         # These three change in single steps only, because threads of the program that fork
         # at the same time work on them, and a signal handler can raise between two steps.
         self.threads = {}  # the sampler's thread, as a key, until it is known to have ended
-        # What there may be no such thread beside, as keys: PROFILER, and the threads of the
-        # program that are in a fork right now.
+        # What there may be no such thread beside, as keys: the threads of the program that are in
+        # a fork right now, and PROFILER for as long as one begins.
         self.holds = {}
         self.starter = {}  # the one of them that starts the sampler's thread after that
         self.ended = None  # the id that the kernel had for the last such thread
@@ -718,8 +752,9 @@ class _Sampler(object):
             self.noted = reason
 
     def note_profiler(self):
-        """Once the thread has ended for a profiler. A full disk is not the program's concern."""
-        if self.threads or self.blind or self.finished:
+        """Once no thread takes samples because of a profiler. A full disk is not the program's
+        concern."""
+        if self.finished or not self.rests():
             return
         try:
             self.note(PROFILER)
@@ -727,6 +762,10 @@ class _Sampler(object):
             if _from_program(exc):
                 raise
             _debug("no note about the profiler: %r" % (exc,))
+
+    def rests(self):
+        """Is there no thread, or none that has begun to take samples?"""
+        return all([thread.resting for thread in tuple(self.threads)])
 
     def look(self):
         """The ids of the threads to show, the main thread first, and their stacks. Or None
@@ -803,7 +842,7 @@ class _Sampler(object):
             out.append("S %.3f %s\n" % (now, body))
         return "".join(out).encode("ascii", "backslashreplace")
 
-    def run(self, stopped):
+    def run(self, stopped, rested):
         """Take a sample whenever one is due, until asked to stop.
 
         A program that forks more often than samples are due stops this thread before each
@@ -812,7 +851,8 @@ class _Sampler(object):
         self.ident = _get_ident()
         interval = self.interval
         clock = _real.monotonic
-        due = max(self.due, self.begun)  # not late before this thread was started
+        # Not late before this thread was started, and not because of a profiler.
+        due = max(self.due, clock() if rested else self.begun)
         wait = due - clock()
         look = clock() + RUN_CHECK
         data = b""  # the lines of the last sample
@@ -850,10 +890,8 @@ class _Sampler(object):
         if self.blind:
             self.note("no-gil")
             return
-        if _profiled():  # by another thread, or this is a child that a profiled program forked
-            self.holds[PROFILER] = True
-            self.note(PROFILER)
-            return
+        if _get_tool is not None and _get_tool(2) is not None:
+            self.note_profiler()  # the thread rests first
         self.begun = _real.monotonic()  # the thread itself may have to wait for the lock
         if self.due is None:
             self.due = self.begun + self.interval
@@ -909,6 +947,17 @@ class _Sampler(object):
                     self.start()
             finally:
                 self.starter.pop(0, None)
+
+    def make_way(self):
+        """A profiler has the number 2, and starts when this is done. Have the thread rest until
+        nobody has that number. One that rests stays so, but one that takes samples has to end,
+        because its functions would return beside the profiler."""
+        if self.blind:
+            return
+        if not (self.threads and self.rests()):
+            self.pause(hold=PROFILER)
+            _resume(self, PROFILER)
+        self.note_profiler()
 
     def mark_exit(self):
         """Stop the thread for good, wait for it to end, then note the normal exit.
@@ -1114,77 +1163,42 @@ def _wrap_fork(real, only_with_callable=False):
     return _looks_like(fork, real)
 
 
-def _profiled():
-    """Is there a profiler that gets the function calls of every thread?"""
-    return _get_tool is not None and _get_tool(2) is not None and not _left_over()
-
-
-def _left_over():
-    """Has cProfile stopped without giving its number back? A signal handler of the program can
-    raise in the midst of that (see _wrap_tool_ids). It drops its events first."""
-    return _get_tool(2) == "cProfile" and not _get_events(2)
-
-
-def _wrap_tool_ids(tools):
-    """Python 3.12 and later: have the sampler's thread end before a profiler begins, and start
-    it again after that. `tools` is sys.monitoring.
+def _wrap_use_tool_id(tools):
+    """Python 3.12 and later: have the sampler's thread rest while a profiler runs. `tools` is
+    sys.monitoring.
 
     cProfile gets the function calls of all threads, and takes them for those of one. When a
     function of the sampler returned, it took the one that the program was in to be over. A
-    profiler claims the number 2 before it begins, and gives it back at its end.
+    profiler claims the number 2 before it begins, and gives it back at its end. That end is
+    left as it is, and the thread looks for it. Python code in there, as of a wrapper, would let
+    a signal handler of the program raise before the profiler has stopped, or another thread
+    start one.
 
-    A signal handler of the program can raise in here too. That comes out of the call by which
-    the program starts or stops the profiler. But cProfile of Python 3.12 and 3.13 makes a
-    ValueError of all that is raised while it claims the number.
-
-    After an error at its end cProfile counts as running. It is stopped once more for its
-    results, and fails if nobody has the number then. So the number stays claimed until that
-    happens or the next profiler begins.
+    A handler can raise in here too. Then the profiler does not start, and what was raised comes
+    out of the call that starts it. But cProfile of Python 3.12 and 3.13 makes a ValueError of
+    that.
     """
     use, free = tools.use_tool_id, tools.free_tool_id
 
-    def again(sampler):
-        try:
-            _resume(sampler, PROFILER)
-        except BaseException:  # a handler raised before that was done
-            _resume(sampler, PROFILER)
-            raise
-
     def use_tool_id(*args):
-        if args[:1] == (2,) and _left_over():
-            free(2)
         sampler = _STATE.get("sampler")
-        if sampler is None or args[:1] != (2,) or _profiled():
+        if sampler is None or args[:1] != (2,):
             return use(*args)
         claimed = []
         try:
-            sampler.pause(hold=PROFILER)
-            sampler.note_profiler()
             claimed.extend(starmap(use, (args,)))
-        except BaseException:  # a handler raised, or the call is wrong
+            sampler.make_way()
+        except BaseException:  # another profiler has the number, or a handler raised
             if claimed:
                 free(2)
-            again(sampler)
-            raise
-
-    def free_tool_id(*args):
-        sampler, name = _STATE.get("sampler"), _get_tool(2)
-        if sampler is None or args != (2,) or name is None:
-            return free(*args)
-        freed = []
-        try:
-            freed.extend(starmap(free, (args,)))
-            again(sampler)
-        except BaseException:  # a handler raised
-            if name != "cProfile":
-                any(starmap(free, () if freed else (args,)))
-            elif _get_tool(2) is None:
-                use(2, name)
-            again(sampler)
+                try:
+                    _resume(sampler, PROFILER)
+                except BaseException:  # a handler raised before that was done
+                    _resume(sampler, PROFILER)
+                    raise
             raise
 
     tools.use_tool_id = _looks_like(use_tool_id, use)
-    tools.free_tool_id = _looks_like(free_tool_id, free)
 
 
 def _wrap_fork_exec(module):
@@ -1409,7 +1423,7 @@ def _start(run_dir, home):
             if hasattr(os, name):
                 setattr(os, name, _wrap_fork(getattr(os, name)))
     if _get_tool is not None:
-        _wrap_tool_ids(sys.monitoring)
+        _wrap_use_tool_id(sys.monitoring)
 
 
 def _boot(hook_dir):
