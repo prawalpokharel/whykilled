@@ -11,7 +11,7 @@ import time
 import pytest
 
 from conftest import CG1, CG2, GIB, MIB, RecordBuilder, cg, cg_v1, host
-from whykilled.classify import MACHINE_PID_NS, TITLES, classify
+from whykilled.classify import MACHINE_PID_NS, TITLES, Diagnosis, classify
 from whykilled.probes import pid_space, process_start
 from whykilled.record import Frame, PyRecord, Record, StackSample
 from whykilled.text import fmt_bytes, fmt_clock, fmt_secs
@@ -2439,37 +2439,79 @@ def test_a_crash_without_a_python_stack_does_not_send_anyone_to_it(platform):
     assert "a debugger such as gdb or lldb" in d.checks[0]
     assert ("DiagnosticReports" in d.checks[0]) == (platform == "darwin")
     b = crashed(faulthandler=False)
-    b.py[100] = PyRecord(pid=100, started=b.START)
+    b.py[100] = PyRecord(pid=100, started=b.START, samples=[StackSample(b.START + 9.9, {})])
     d = classify(b.build())
     assert "an extension module, a library or the interpreter." in d.summary
     assert "Without `--no-faulthandler` the report has the Python stack" in d.checks[1]
 
 
-def test_a_crash_that_faulthandler_could_not_note_may_be_for_lack_of_stack():
-    def told(platform="linux", signum=11, exit_t=None, pid=100, code=None, output=None) -> bool:
-        b = RecordBuilder(platform=platform, faulthandler=True).baseline(host=ROOMY)
-        if output:
-            b.out(9.9, output, stream="e")
-        if code is None:
-            b.exit(10.0, signal=signum)
-        else:
-            b.exit(10.0, code=code)
-        b.py[pid] = PyRecord(pid=pid, started=b.START)
-        b.py[pid].exit_t = None if exit_t is None else b.START + exit_t
-        b.watched = {pid}
-        d = classify(b.final(host=ROOMY).build())
-        assert d.cause == "crash"
-        found = ["used up its stack" in d.summary, "no Python stack of the crash" in text_of(d)]
-        found.append("very deep recursion" in d.checks[0])
-        assert len(set(found)) == 1
-        return found[0]
+def crash_that_nothing_noted(
+    last=9.9, pid=100, code=None, signum=11, core=False, output=None, platform="linux", **py
+) -> Diagnosis:
+    """A process crashed after 10 s, and faulthandler wrote nothing about that. The hook took the
+    last stack of process `pid` after `last` seconds, or none at all when that is None."""
+    b = RecordBuilder(platform=platform, faulthandler=True).baseline(host=ROOMY)
+    if output:
+        b.out(9.9, output, stream="e")
+    if code is None:
+        b.exit(10.0, signal=signum, core=core)
+    else:
+        b.exit(10.0, code=code)
+    b.watched = {pid}
+    if last is not None:
+        b.py[pid] = PyRecord(pid=pid, started=b.START, **{"interval": 0.1, **py})
+        b.py[pid].samples = [StackSample(b.START + last, {1: [Frame("job.py", 1, "f")]})]
+    return classify(b.final(host=ROOMY).build())
 
-    assert told()
-    assert told(code=139, pid=200)  # sh gives the end of its child that way
-    assert not told(pid=200)  # the command itself is no Python program
-    assert not told(exit_t=9.9)  # after its end faulthandler is off
-    assert not told(signum=6) and not told(platform="darwin")
-    assert not told(output="Fatal Python error: Segmentation fault")  # it was set by the program
+
+def tells_of_the_stack(d: Diagnosis) -> bool:
+    assert d.cause == "crash"
+    found = ["used up its stack" in d.summary, "no Python stack of the crash" in text_of(d)]
+    found.append("very deep recursion" in " ".join(d.checks))
+    assert len(set(found)) == 1
+    return found[0]
+
+
+def test_a_crash_that_faulthandler_could_not_note_may_be_for_lack_of_stack():
+    d = crash_that_nothing_noted()
+    assert tells_of_the_stack(d)
+    assert "an extension module, a library or the interpreter. If it was still a" in d.summary
+    assert "very deep recursion" in d.checks[0] and "debugger" in d.checks[1]
+    assert tells_of_the_stack(crash_that_nothing_noted(last=None))  # --stack-interval 0
+    ended = RecordBuilder.START + 9.95
+    for other in (
+        {"pid": 200},  # the command itself is no Python program
+        {"exit_t": ended},  # after its end faulthandler is off
+        {"signum": 6},
+        {"platform": "darwin"},
+        {"output": "Fatal Python error: Segmentation fault"},  # it was set by the program
+    ):
+        assert not tells_of_the_stack(crash_that_nothing_noted(**other)), other
+
+
+def test_a_program_that_python_has_become_crashes_without_a_word_about_python():
+    # os.execv() leaves no note. The stacks end there.
+    d = crash_that_nothing_noted(last=7.0)
+    assert not tells_of_the_stack(d)
+    assert "in native code: the program itself or a library." in d.summary
+    # Here they may have ended for something else.
+    for other in ({"core": True}, {"interval": 1.0}, {"blind": (d.facts["ended"] - 3, "profiler")}):
+        d = crash_that_nothing_noted(last=7.0, **other)
+        assert tells_of_the_stack(d) and "a library or the interpreter." in d.summary, other
+
+
+def test_a_crash_in_a_child_may_have_been_in_a_python_process():
+    d = crash_that_nothing_noted(code=139, pid=200)  # sh gives the end of its child that way
+    assert tells_of_the_stack(d) and "If it was a Python process, it may have" in d.summary
+    assert "debugger" in d.checks[0] and "very deep recursion" in d.checks[1]
+    ended = RecordBuilder.START + 9.95
+    for other in (
+        {"last": 7.0},  # a forked worker that ended by os._exit(), say
+        {"last": None},  # without the sampler nothing shows how long it was there
+        {"exit_t": ended},
+    ):
+        d = crash_that_nothing_noted(code=139, pid=200, **other)
+        assert not tells_of_the_stack(d), other
 
 
 def test_interrupt_from_the_terminal():

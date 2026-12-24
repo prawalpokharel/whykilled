@@ -22,6 +22,7 @@ from conftest import (
     MIB,
     USES_UP_ITS_STACK,
     cli,
+    crashes,
     external_kill,
     read_line,
     run_cli,
@@ -830,6 +831,17 @@ def test_a_job_that_uses_up_its_stack(base, tmp_path):
     assert report["cause"] == "crash" and report["crash_tracebacks"] == {}
     told = "faulthandler wrote no Python stack of the crash into the record"
     assert told in report["evidence"] and "used up its stack" in report["summary"]
+
+
+@crashes
+def test_a_crash_of_a_program_that_python_has_become(base):
+    become = "import os; os.execv('/bin/sh', ['sh', '-c', 'sleep 3; kill -SEGV $$'])"
+    done = run_cli("run", "--", PY, "-c", become, base=base)
+    assert done.returncode == 128 + signal.SIGSEGV, done.stderr
+    report = why_json(base)
+    assert report["cause"] == "crash" and report["crash_tracebacks"] == {}
+    assert "in native code: the program itself or a library." in report["summary"]
+    assert "Python" not in " ".join([report["summary"], *report["evidence"]])
 
 
 # ------------------------------------------------------------------------ why and list

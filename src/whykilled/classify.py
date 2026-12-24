@@ -15,7 +15,7 @@ from functools import cached_property
 from itertools import chain
 
 from .probes import KMSG_KILL, KernelLog, pid_space, process_start, read_host_linux
-from .record import AWAY, BESIDE, HERE, Record, pid_alive, place_of
+from .record import AWAY, BESIDE, HERE, PyRecord, Record, pid_alive, place_of
 from .text import fmt_bytes, fmt_clock, fmt_command, fmt_pct, fmt_secs
 
 SIGKILL = 9
@@ -270,7 +270,7 @@ CHECK_NATIVE = [
 ]
 CHECK_STACK = [
     "Look for a very deep recursion. `ulimit -s` shows how large the stack of the main thread can "
-    "get. If the job gets through after `ulimit -s unlimited`, that was it.",
+    "get, in KiB. If the job gets through after `ulimit -s 1000000`, that was it.",
 ]
 CHECK_SHM = [
     "Look at `df -h /dev/shm` while the job runs. Docker gives a container 64 MiB there "
@@ -2979,12 +2979,30 @@ def _signalled(v: _View, name: str, wrapped: bool) -> Diagnosis:
     )
 
 
+def _gone(v: _View, py: PyRecord) -> bool:
+    """Do the stacks of this process end too long before the end of the run for it to have been
+    a Python process then? os.execv() makes another program of it, and os._exit() ends it, as
+    in forked workers. Neither leaves a note."""
+    if py.exit_t is not None or py.blind is not None or (v.rec.exit or {}).get("core"):
+        return False  # something else ended them, or the kernel took its time for a core dump
+    last = py.samples[-1].t if py.samples else py.started
+    quiet = max(DYING, 10 * (py.interval or 0.0))
+    return v.end is not None and last is not None and v.end - last > quiet
+
+
 def _unnoted(v: _View, wrapped: bool) -> bool:
-    """Did a Python process crash without a word from faulthandler, which had been turned on?"""
+    """Can a Python process have crashed without a word from faulthandler, which whykilled had
+    turned on there? With `wrapped` it is not known which process crashed."""
     if v.rec.faults or any("Fatal Python error" in x.text for x in chain(*v.rec.output.values())):
         return False  # the second is from a program that has turned it on for itself
-    pids = v.rec.watched if wrapped else v.rec.watched & {v.rec.child_pid}
-    return any(pid not in v.rec.py or v.rec.py[pid].exit_t is None for pid in pids)
+    for pid in v.rec.watched if wrapped else v.rec.watched & {v.rec.child_pid}:
+        py = v.rec.py.get(pid)
+        if py is None:  # without the sampler nothing shows how long it went on
+            if not wrapped:
+                return True
+        elif py.exit_t is None and not _gone(v, py):
+            return True
+    return False
 
 
 def _crash(v: _View, name: str, prefix: list[str], extra: list[str]) -> Diagnosis:
@@ -3040,16 +3058,17 @@ def _crash(v: _View, name: str, prefix: list[str], extra: list[str]) -> Diagnosi
         checks = CHECK_SHM
     else:
         where = "an extension module, a library or the interpreter"
-        if v.rec.child_pid not in v.rec.py:  # not a Python program, as far as the record shows
+        py = v.rec.py.get(v.rec.child_pid)
+        if py is None or _gone(v, py):  # not a Python program, as far as the record shows
             where = "the program itself or a library"
         summary = f"The process crashed with {name}. The fault is in native code: {where}."
         if v.linux and name == "SIGSEGV" and _unnoted(v, bool(prefix)):
             evidence.append("faulthandler wrote no Python stack of the crash into the record")
             summary += (
-                " Or the process had used up its stack, as in a very deep recursion. faulthandler "
-                "cannot write anything then."
+                f" If it was {'' if prefix else 'still '}a Python process, it may have used up its "
+                "stack, as in a very deep recursion. faulthandler cannot write anything then."
             )
-            checks = CHECK_STACK + checks
+            checks = checks + CHECK_STACK if prefix else CHECK_STACK + checks
         if name == "SIGBUS":
             summary += (
                 " A file or shared memory that is mapped into memory gives the same signal "
