@@ -828,7 +828,7 @@ def test_a_job_that_uses_up_its_stack(base, tmp_path):
     assert done.returncode == 128 + signal.SIGSEGV, done.stderr
     report = why_json(base)
     assert report["cause"] == "crash" and report["crash_tracebacks"] == {}
-    told = "the record has no Python stack of the crash, although faulthandler was on"
+    told = "faulthandler wrote no Python stack of the crash into the record"
     assert told in report["evidence"] and "used up its stack" in report["summary"]
 
 

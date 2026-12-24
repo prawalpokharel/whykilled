@@ -2980,7 +2980,7 @@ def _signalled(v: _View, name: str, wrapped: bool) -> Diagnosis:
 
 
 def _unnoted(v: _View, wrapped: bool) -> bool:
-    """Did a Python process crash without a word from faulthandler, which was on in it?"""
+    """Did a Python process crash without a word from faulthandler, which had been turned on?"""
     if v.rec.faults or any("Fatal Python error" in x.text for x in chain(*v.rec.output.values())):
         return False  # the second is from a program that has turned it on for itself
     pids = v.rec.watched if wrapped else v.rec.watched & {v.rec.child_pid}
@@ -3044,12 +3044,10 @@ def _crash(v: _View, name: str, prefix: list[str], extra: list[str]) -> Diagnosi
             where = "the program itself or a library"
         summary = f"The process crashed with {name}. The fault is in native code: {where}."
         if v.linux and name == "SIGSEGV" and _unnoted(v, bool(prefix)):
-            evidence.append(
-                "the record has no Python stack of the crash, although faulthandler was on"
-            )
+            evidence.append("faulthandler wrote no Python stack of the crash into the record")
             summary += (
                 " Or the process had used up its stack, as in a very deep recursion. faulthandler "
-                "can write nothing then."
+                "cannot write anything then."
             )
             checks = CHECK_STACK + checks
         if name == "SIGBUS":
