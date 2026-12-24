@@ -97,9 +97,9 @@ KEEP_DEAD_PROCESSES = 32  # stack files of exited Python processes kept per run
 REPORT_LINES = 5  # output lines in the report printed at the end of a run
 TERMINAL_CHECK = 0.5  # seconds between looks at the terminal's size and foreground group
 SETTLE = 0.05  # seconds in which a sender that goes from process to process is done
-# How many signals of one kind can wait to be passed on. The kernel keeps one more, and drops
-# the others that `while kill $pid; do :; done` sends.
-WAITING = 5
+# How many signals of one kind can wait to be passed on, which gives 2000 in a second. The kernel
+# keeps one more, and drops the others that `while kill $pid; do :; done` sends.
+WAITING = 100
 STALL = 2.0  # seconds a reader may take nothing before a stopped job stops waiting for it
 PIPE_MAX = 1 << 20  # bytes: the most that a pipe holds
 OUTPUT_LOST = 125  # exit code when all went well but for output that could not be written
@@ -544,7 +544,7 @@ class Supervisor:
         """Afterwards each kind that is still blocked has some that wait to be passed on, and the
         loop comes back for them."""
         for sig in tuple(self.held):
-            while sum(arrival.sig == sig for arrival in self.arrived) < WAITING:
+            for _ in range(WAITING - sum(arrival.sig == sig for arrival in self.arrived)):
                 if sig not in signal.sigpending():
                     self._release((sig,))
                     break

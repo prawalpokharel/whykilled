@@ -262,6 +262,17 @@ def test_a_second_signal_of_a_kind_waits_until_the_loop_fetches_it(receiver):
     assert sent == [*three, signal.SIGTERM] and not sup.arrived and not sup.held
 
 
+def test_many_signals_of_one_kind_are_all_passed_on(receiver):
+    # As a program sends them that tells another one of its events in this way.
+    sup, sent = receiver
+    for _ in range(80):
+        signal.raise_signal(signal.SIGUSR1)
+        sup._handle_signals()
+    while sup.arrived:
+        sup._handle_signals()
+    assert sent == [signal.SIGUSR1] * 80 and not sup.held
+
+
 def test_only_some_signals_of_one_kind_wait_to_be_passed_on(receiver, monkeypatch):
     # `while kill $pid; do :; done` sends more than whykilled can pass on.
     sup, sent = receiver
