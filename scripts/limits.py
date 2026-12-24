@@ -44,11 +44,10 @@ time.sleep(0.5)  # for signals that come after it
 print(json.dumps(got), flush=True)
 """
 
-# Until the process that started it is gone.
+# Until the process that started it, the one with this id, is gone.
 BUSY = """
-import os
-parent = os.getppid()
-while os.getppid() == parent:
+import os, sys
+while os.getppid() == int(sys.argv[1]):
     sum(range(100_000))
 """
 
@@ -133,8 +132,10 @@ def busy() -> None:
     """Signals on a machine that has far more to run than processors."""
     count = 10 * (os.cpu_count() or 1)
     print(f"signals beside {count} busy processes", flush=True)
-    others = [subprocess.Popen([sys.executable, "-c", BUSY]) for _ in range(count)]
+    others = []
     try:
+        for _ in range(count):
+            others.append(subprocess.Popen([sys.executable, "-c", BUSY, str(os.getpid())]))
         signals(8, (60, 0.05), (100, 0.02), (150, 0.01))
     finally:
         for other in others:
