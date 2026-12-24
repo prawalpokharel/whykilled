@@ -438,7 +438,7 @@ def test_a_job_that_outlived_whykilled_is_an_outcome_and_not_a_cause():
     b = RecordBuilder(platform="darwin").baseline(host=calm)
     for i in range(1, 11):
         b.sample(i * 0.5, mem=40 * MIB, host=calm)
-    later = [StackSample(START + t, {1: stack("train")}) for t in (1.0, 12.0, 20.0)]
+    later = [StackSample(START + t, {1: stack("train")}) for t in (1.0, 12.0, 95.0)]
     b.py[b.child_pid] = python(b.child_pid, later)
     text = text_of(b)
     assert "\nOutcome: whykilled was stopped, but the job ran on  [confidence: high]" in text
