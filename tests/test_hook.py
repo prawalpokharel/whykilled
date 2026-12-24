@@ -2582,6 +2582,9 @@ def local():
 
 if sys.argv[1] == "cycles":
     gc.set_threshold(5)  # so the few objects that the sampler makes for a sample are too many
+    seen = len(taken)
+    while len(taken) < seen + 2:  # it can be in the midst of one, and that goes on with the 5
+        time.sleep(0.001)
     each = cycle
 else:
     each, real = local, hook._json
