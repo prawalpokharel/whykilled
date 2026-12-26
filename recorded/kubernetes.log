@@ -5,44 +5,44 @@ pod/leak created
 
 $ kubectl get pod leak
 NAME   READY   STATUS    RESTARTS     AGE
-leak   1/1     Running   1 (6s ago)   19s
+leak   1/1     Running   1 (6s ago)   18s
 
 $ kubectl logs leak --previous --tail 3
+holding 230 MiB
 holding 232 MiB
 holding 234 MiB
-holding 236 MiB
 
 $ kubectl get pod leak -o jsonpath={.status.containerStatuses[0].lastState.terminated.reason}
 OOMKilled
 $ kubectl logs leak
 whykilled: waiting a moment to see whether this run still writes to its record
-whykilled: `python leak.py 2`: the record stops after 12.0 s with no exit entry
+whykilled: `python leak.py 2`: the record stops after 11.9 s with no exit entry
 
 Likely cause: cgroup out-of-memory kill  [confidence: medium]
   The cgroup was at its memory limit when the record stops. A group OOM kill that took every
   process, whykilled included, fits this.
 
 Evidence
-  - the record stops at 16:36:20.377 with no exit entry: whykilled was stopped, so the end itself
+  - the record stops at 08:21:48.954 with no exit entry: whykilled was stopped, so the end itself
     was not observed
   - whykilled has the kernel kill the command when whykilled dies (PR_SET_PDEATHSIG), so the command
     ended with it, even if only whykilled was killed. A command that runs as another user, as with
     `sudo`, is the exception: it may have run on
   - at the last sample the cgroup's memory outside the page cache was at 100% of its limit
   - /proc/vmstat oom_kill has risen from 0 to 5 since the last sample: the kernel's OOM killer has
-    acted on this machine in the 5.29 s up to now
+    acted on this machine in the 5.23 s up to now
   - memory.oom.group is 1: on an OOM the kernel kills every process of this cgroup together, which
     stops whykilled too
-  - memory.max is 256.0 MiB; memory.current was 255.5 MiB (100%) at the last sample, 0.05 s before
+  - memory.max is 256.0 MiB; memory.current was 255.7 MiB (100%) at the last sample, 0.00 s before
     the end
-  - in that sample the cgroup held 253.4 MiB anonymous memory (heap and stacks), 1.6 MiB kernel
+  - in that sample the cgroup held 253.5 MiB anonymous memory (heap and stacks), 1.6 MiB kernel
     memory
   - swap is not available to this cgroup (memory.swap.max is 0)
-  - process tree RSS was 245.8 MiB at the last sample, 0.05 s before the end; it grew from 38.9 MiB
+  - process tree RSS was 245.8 MiB at the last sample, 0.00 s before the end; it grew from 39.0 MiB
     in the 10.4 s before that (19.9 MiB/s)
 
 Last Python stack (most recent call last)
-  pid 17, thread MainThread, sampled 0.04 s before the end
+  pid 17, thread MainThread, sampled 0.08 s before the end
     File "/examples/leak.py", line 34, in <module>
       train(
     File "/examples/leak.py", line 26, in train
@@ -50,7 +50,8 @@ Last Python stack (most recent call last)
     File "/examples/leak.py", line 18, in load_batch
       time.sleep(seconds / mib)  # stands in for reading one record from disk
 
-Last stdout (last line 0.00 s before the end)
+Last stdout (last line 0.09 s before the end)
+  | holding 206 MiB
   | holding 208 MiB
   | holding 210 MiB
   | holding 212 MiB
@@ -65,7 +66,6 @@ Last stdout (last line 0.00 s before the end)
   | holding 230 MiB
   | holding 232 MiB
   | holding 234 MiB
-  | holding 236 MiB
 
 Not observable
   - the kernel log: /dev/kmsg could not be read (No such file or directory)
@@ -79,12 +79,9 @@ Check next
     '{{.State.OOMKilled}}' <container>` (Docker misses some of these kills and says `false`), or on
     the host `dmesg -T | grep -i 'killed process'`.
 
-Record: /records/whykilled-runs/20261224-163608-399-1
+Record: /records/whykilled-runs/20261226-082137-026-1
 holding 2 MiB
 holding 4 MiB
 holding 6 MiB
 holding 8 MiB
-holding 10 MiB
-holding 12 MiB
-holding 14 MiB
 

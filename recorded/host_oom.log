@@ -1,6 +1,6 @@
 Linux 7.0.0-1024-azure
                total        used        free      shared  buff/cache   available
-Mem:           15983        1371       13208          45        1747       14611
+Mem:           15983        1355       13243          42        1725       14627
 Swap:              0           0           0
 
 $ whykilled run -- python examples/leak.py 256 0.05 1000000
@@ -62,38 +62,38 @@ holding 14080 MiB
 holding 14336 MiB
 holding 14592 MiB
 
-whykilled: `python examples/leak.py 256 0.05 1000000` was killed by SIGKILL after 11.8 s (exit status 137)
+whykilled: `python examples/leak.py 256 0.05 1000000` was killed by SIGKILL after 12.2 s (exit status 137)
 
 Likely cause: host out-of-memory kill  [confidence: high]
   The kernel's OOM killer killed the command because the whole machine ran out of memory. No memory
   limit was reached, neither on this job's cgroup nor on one above it: all of them are visible here.
 
 Evidence
-  - memory.events oom_kill rose from 0 to 1; the rise showed 1.11 s before the end, and the command
+  - memory.events oom_kill rose from 0 to 1; the rise showed 1.06 s before the end, and the command
     had been sent SIGKILL by then
-  - this cgroup has no memory limit (memory.max is unlimited); memory.current was 14.5 GiB 1.36 s
+  - this cgroup has no memory limit (memory.max is unlimited); memory.current was 14.5 GiB 2.02 s
     before the end, in the last sample before the kill
-  - in that sample the cgroup held 14.5 GiB anonymous memory (heap and stacks), 2.5 MiB page cache,
-    29.6 MiB kernel memory
-  - /proc/vmstat oom_kill rose from 0 to 1 on this machine; the rise showed 1.11 s before the end
-  - host MemAvailable was 16.3 MiB of 15.6 GiB (0%) 1.36 s before the end, in the last sample before
+  - in that sample the cgroup held 14.5 GiB anonymous memory (heap and stacks), 29.7 MiB kernel
+    memory
+  - /proc/vmstat oom_kill rose from 0 to 1 on this machine; the rise showed 1.06 s before the end
+  - host MemAvailable was 35.2 MiB of 15.6 GiB (0%) 2.02 s before the end, in the last sample before
     the kill
-  - process tree RSS was 14.5 GiB at the last sample, 1.36 s before the end; it grew from 4.7 MiB in
-    the 10.4 s before that (1.4 GiB/s)
+  - process tree RSS was 14.5 GiB 2.02 s before the end, in the last sample before the kill; it grew
+    from 4.7 MiB in the 10.2 s before that (1.4 GiB/s)
   - whykilled recorded no signal before the kill
 
 Last Python stack (most recent call last)
-  pid 2864, thread MainThread, sampled 1.35 s before the end
+  pid 2375, thread MainThread, sampled 1.99 s before the end
     File "/home/runner/work/whykilled/whykilled/examples/leak.py", line 34, in <module>
       train(
     File "/home/runner/work/whykilled/whykilled/examples/leak.py", line 26, in train
       load_batch(cache, step_mib, seconds)
     File "/home/runner/work/whykilled/whykilled/examples/leak.py", line 18, in load_batch
       time.sleep(seconds / mib)  # stands in for reading one record from disk
-    note: no sample was taken in the last 1.35 s. For at least 1.11 s of that, the command had been
+    note: no sample was taken in the last 1.99 s. For at least 1.06 s of that, the command had been
           sent SIGKILL and was ending. The stack shows where the program was just before that.
 
-Last output (last line 1.65 s before the end)
+Last output (last line 2.12 s before the end)
   | holding 13568 MiB
   | holding 13824 MiB
   | holding 14080 MiB
@@ -111,10 +111,10 @@ Check next
     which processes held the memory.
   - Other jobs on the same machine may have used the memory: check what else was running.
 
-Record: /home/runner/.local/state/whykilled/whykilled-runs/20261224-163524-457-2862
+Record: /home/runner/.local/state/whykilled/whykilled-runs/20261226-082041-103-2373
 `whykilled why` prints this report again; add `--lines N` for more output.
 exit code: 137
 
 $ sudo dmesg | grep -E "oom-kill:|Killed process"
-[   46.790158] oom-kill:constraint=CONSTRAINT_NONE,nodemask=(null),cpuset=egress-dns-resolver.service,mems_allowed=0,global_oom,task_memcg=/system.slice/run-p2859-i4828.scope,task=python,pid=2864,uid=1001
-[   46.790190] Out of memory: Killed process 2864 (python) total-vm:15274620kB, anon-rss:15187212kB, file-rss:2428kB, shmem-rss:0kB, UID:1001 pgtables:29792kB oom_score_adj:500
+[   35.576056] oom-kill:constraint=CONSTRAINT_NONE,nodemask=(null),cpuset=init.scope,mems_allowed=0,global_oom,task_memcg=/system.slice/run-p2370-i8767.scope,task=python,pid=2375,uid=1001
+[   35.576089] Out of memory: Killed process 2375 (python) total-vm:15327052kB, anon-rss:15239648kB, file-rss:2492kB, shmem-rss:0kB, UID:1001 pgtables:29908kB oom_score_adj:500

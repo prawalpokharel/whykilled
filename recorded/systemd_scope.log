@@ -8,13 +8,13 @@ The scope is the command's own: 150 of 150 reports were right. Runs that killed 
 Ubuntu 24.04.5 LTS
 Linux 7.0.0-1018-aws, systemd 255 (255.4-1ubuntu8.19), Python 3.14.10
 150 runs of each job in a scope with MemoryMax=100M, and DefaultOOMPolicy=stop
-The command takes the memory: 150 of 150 reports were right. Runs that killed whykilled as well: 2
-A child of the command does: 150 of 150 reports were right. Runs that killed whykilled as well: 1
+The command takes the memory: 150 of 150 reports were right. Runs that killed whykilled as well: 1
+A child of the command does: 150 of 150 reports were right. Runs that killed whykilled as well: 0
 The scope is the command's own: 150 of 150 reports were right. Runs that killed whykilled as well: 0
 
 Ubuntu 26.04.1 LTS
 Linux 7.0.0-1024-azure, systemd 259 (259.9-0ubuntu0.1), Python 3.14.11
 150 runs of each job in a scope with MemoryMax=100M, and DefaultOOMPolicy=stop
-The command takes the memory: 150 of 150 reports were right. Runs that killed whykilled as well: 5
-A child of the command does: 150 of 150 reports were right. Runs that killed whykilled as well: 1
+The command takes the memory: 150 of 150 reports were right. Runs that killed whykilled as well: 2
+A child of the command does: 150 of 150 reports were right. Runs that killed whykilled as well: 0
 The scope is the command's own: 150 of 150 reports were right. Runs that killed whykilled as well: 0

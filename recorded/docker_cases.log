@@ -17,31 +17,30 @@ holding 192 MiB
 holding 208 MiB
 holding 224 MiB
 
-whykilled: `python leak.py` was killed by SIGKILL after 1.64 s (exit status 137)
+whykilled: `python leak.py` was killed by SIGKILL after 1.62 s (exit status 137)
 
 Likely cause: cgroup out-of-memory kill  [confidence: high]
   The kernel's OOM killer killed the command because the cgroup reached its memory limit of 256.0
   MiB.
 
 Evidence
-  - memory.events oom_kill rose from 0 to 1; the rise showed in the reading taken right after the
-    end
+  - memory.events oom_kill rose from 0 to 1; the rise showed 0.02 s before the end, and the command
+    had been sent SIGKILL by then
   - memory.events oom rose from 0 to 1: the cgroup reached its limit and reclaim could not free
     enough
-  - memory.events max rose from 0 to 40: allocations ran into the limit that many times
-  - memory.max is 256.0 MiB; memory.current was 254.6 MiB (99%) at the last sample, 0.03 s before
-    the end; the highest value seen during this run is 256.0 MiB
-  - in that sample the cgroup held 252.6 MiB anonymous memory (heap and stacks), 1.6 MiB kernel
+  - memory.events max rose from 0 to 37: allocations ran into the limit that many times
+  - memory.max is 256.0 MiB; memory.current was 242.9 MiB (95%) 0.12 s before the end, in the last
+    sample before the kill; the highest value seen during this run is 256.0 MiB
+  - in that sample the cgroup held 240.6 MiB anonymous memory (heap and stacks), 1.6 MiB kernel
     memory
   - swap is not available to this cgroup (memory.swap.max is 0)
-  - /proc/vmstat oom_kill rose from 6 to 7 on this machine; the rise showed in the reading taken
-    right after the end
-  - process tree RSS was 244.9 MiB at the last sample, 0.03 s before the end; it grew from 3.0 MiB
-    in the 1.60 s before that (151.0 MiB/s)
+  - /proc/vmstat oom_kill rose from 6 to 7 on this machine; the rise showed 0.02 s before the end
+  - process tree RSS was 232.8 MiB at the last sample, 0.12 s before the end; it grew from 2.9 MiB
+    in the 1.50 s before that (153.0 MiB/s)
   - whykilled recorded no signal before the kill
 
 Last Python stack (most recent call last)
-  pid 9, thread MainThread, sampled 0.02 s before the end
+  pid 9, thread MainThread, sampled 0.11 s before the end
     File "/examples/leak.py", line 34, in <module>
       train(
     File "/examples/leak.py", line 26, in train
@@ -49,7 +48,7 @@ Last Python stack (most recent call last)
     File "/examples/leak.py", line 18, in load_batch
       time.sleep(seconds / mib)  # stands in for reading one record from disk
 
-Last stdout (last line 0.10 s before the end)
+Last stdout (last line 0.11 s before the end)
   | holding 160 MiB
   | holding 176 MiB
   | holding 192 MiB
@@ -68,7 +67,7 @@ Check next
     '{{.State.OOMKilled}}' <container>` (Docker misses some of these kills and says `false`), or on
     the host `dmesg -T | grep -i 'killed process'`.
 
-Record: /root/.local/state/whykilled/whykilled-runs/20261224-163954-688-1
+Record: /root/.local/state/whykilled/whykilled-runs/20261226-082528-954-1
 `whykilled why` prints this report again; add `--lines N` for more output.
 exit code: 137
 
@@ -77,12 +76,13 @@ exit code: 137
 $ docker run -d --name job whykilled-dev whykilled run -- python busy.py /tmp/job.pid
 $ docker exec job sh -c 'kill -9 $(cat /tmp/job.pid)'
 $ docker logs job
-working (pid 16)
+working (pid 15)
 step 20
 step 40
 step 60
+step 80
 
-whykilled: `python busy.py /tmp/job.pid` was killed by SIGKILL after 1.09 s (exit status 137)
+whykilled: `python busy.py /tmp/job.pid` was killed by SIGKILL after 1.08 s (exit status 137)
 
 Likely cause: SIGKILL sent by a process, with no memory pressure  [confidence: high]
   A process sent SIGKILL to the command: any with the right to do that, the job itself included. The
@@ -93,15 +93,15 @@ Evidence
     process of this cgroup
   - /proc/vmstat oom_kill stayed at 7: the kernel OOM killer killed nothing on this host during the
     run
-  - this cgroup has no memory limit (memory.max is unlimited); memory.current was 19.8 MiB at the
-    last sample, 0.09 s before the end
-  - host MemAvailable was 14.5 GiB of 15.6 GiB (93%) at the last sample, 0.09 s before the end; swap
-    free 3.0 GiB of 3.0 GiB
-  - process tree RSS was 10.0 MiB at the last sample, 0.09 s before the end
+  - this cgroup has no memory limit (memory.max is unlimited); memory.current was 22.9 MiB at the
+    last sample, 0.08 s before the end
+  - host MemAvailable was 14.5 GiB of 15.6 GiB (93%) 0.58 s before the end, its lowest in the last
+    samples; swap free 3.0 GiB of 3.0 GiB
+  - process tree RSS was 9.8 MiB at the last sample, 0.08 s before the end
   - whykilled recorded no signal before the kill
 
 Last Python stack (most recent call last)
-  pid 16, thread MainThread, sampled 0.10 s before the end
+  pid 15, thread MainThread, sampled 0.08 s before the end
     File "/examples/busy.py", line 34, in <module>
       work()
     File "/examples/busy.py", line 23, in work
@@ -110,7 +110,11 @@ Last Python stack (most recent call last)
       total += i * i
 
 Last stdout (last line 0.16 s before the end)
+  | working (pid 15)
+  | step 20
+  | step 40
   | step 60
+  | step 80
 
 Not observable
   - who sent the SIGKILL: the kernel does not tell the target or its parent
@@ -124,7 +128,7 @@ Check next
     timeout, a platform limit on time or spend, or the job's own code. The platform's event log or
     the parent process's log is where the sender shows up.
 
-Record: /root/.local/state/whykilled/whykilled-runs/20261224-163956-746-1
+Record: /root/.local/state/whykilled/whykilled-runs/20261226-082530-885-1
 `whykilled why` prints this report again; add `--lines N` for more output.
 exit code: 137
 
@@ -144,34 +148,33 @@ step 40
 step 50
 step 60
 step 70
-step 80
 exit code: 137, OOMKilled: false
 $ docker run --rm -v records:/records -e WHYKILLED_DIR=/records whykilled-dev whykilled why
 whykilled: waiting a moment to see whether this run still writes to its record
-whykilled: `python ignores_sigterm.py`: the record stops after 4.05 s with no exit entry
+whykilled: `python ignores_sigterm.py`: the record stops after 3.92 s with no exit entry
 
 Likely cause: stop request, then SIGKILL after the grace period  [confidence: medium]
-  Something asked the job to stop with SIGTERM and, about 3.00 s later, killed whykilled, and the
+  Something asked the job to stop with SIGTERM and, about 2.94 s later, killed whykilled, and the
   command with it. This is how an orchestrator stop, a preemption or a time limit ends a job that
   does not exit in time.
 
 Evidence
-  - the record stops at 16:40:02.227 with no exit entry: whykilled was stopped, so the end itself
+  - the record stops at 08:25:36.260 with no exit entry: whykilled was stopped, so the end itself
     was not observed
   - whykilled has the kernel kill the command when whykilled dies (PR_SET_PDEATHSIG), so the command
     ended with it, even if only whykilled was killed. A command that runs as another user, as with
     `sudo`, is the exception: it may have run on
-  - whykilled received SIGTERM at 16:39:59.226 and forwarded it to the command
-  - the last entry of the record is 3.00 s after SIGTERM
+  - whykilled received SIGTERM at 08:25:33.318 and forwarded it to the command
+  - the last entry of the record is 2.94 s after SIGTERM
   - memory.events oom_kill stayed at 0 up to the last sample: the OOM killer had killed no process
     of this cgroup by then. The record has no reading from after the end
-  - /proc/vmstat oom_kill is still 7 now, 5.21 s after the last sample: the kernel's OOM killer has
+  - /proc/vmstat oom_kill is still 7 now, 5.03 s after the last sample: the kernel's OOM killer has
     killed nothing on this machine since, this job included
-  - this cgroup has no memory limit (memory.max is unlimited); memory.current was 19.3 MiB at the
-    last sample, 0.04 s before the end
-  - host MemAvailable was 14.5 GiB of 15.6 GiB (93%) 2.04 s before the end, its lowest in the last
+  - this cgroup has no memory limit (memory.max is unlimited); memory.current was 19.5 MiB at the
+    last sample, 0.41 s before the end
+  - host MemAvailable was 14.5 GiB of 15.6 GiB (93%) 2.92 s before the end, its lowest in the last
     samples; swap free 3.0 GiB of 3.0 GiB
-  - process tree RSS was 10.6 MiB at the last sample, 0.04 s before the end
+  - process tree RSS was 10.4 MiB at the last sample, 0.41 s before the end
 
 Last Python stack (most recent call last)
   pid 9, thread MainThread, sampled 0.00 s before the end
@@ -182,12 +185,13 @@ Last Python stack (most recent call last)
     File "/examples/ignores_sigterm.py", line 16, in save_checkpoint
       time.sleep(0.05)
 
-Last stdout (last line 0.03 s before the end)
+Last stdout (last line 0.40 s before the end)
+  | got SIGTERM, saving a checkpoint that takes too long...
+  | step 30
   | step 40
   | step 50
   | step 60
   | step 70
-  | step 80
 
 Not observable
   - who sent the SIGKILL: the kernel does not tell the target or its parent
@@ -201,7 +205,7 @@ Check next
     as `sacct -j <jobid>`, a job time limit, a spot or preemption notice.
   - To leave cleanly next time, handle the stop signal and exit within the grace period.
 
-Record: /records/whykilled-runs/20261224-163958-173-1
+Record: /records/whykilled-runs/20261226-082532-332-1
 
 ==== 4. docker kill: SIGKILL to every process of the container at once
 
@@ -212,7 +216,7 @@ $ docker kill job
 exit code: 137, OOMKilled: false
 $ docker run --rm -v records:/records -e WHYKILLED_DIR=/records whykilled-dev whykilled why
 whykilled: waiting a moment to see whether this run still writes to its record
-whykilled: `python busy.py`: the record stops after 0.94 s with no exit entry
+whykilled: `python busy.py`: the record stops after 0.89 s with no exit entry
 
 Likely cause: everything was stopped at once, with no warning and no memory pressure  [confidence: medium]
   Every process of the job, whykilled included, stopped at once. There was no stop request before it
@@ -222,24 +226,24 @@ Likely cause: everything was stopped at once, with no warning and no memory pres
   the command dies with it.
 
 Evidence
-  - the record stops at 16:40:08.657 with no exit entry: whykilled was stopped, so the end itself
+  - the record stops at 08:25:42.076 with no exit entry: whykilled was stopped, so the end itself
     was not observed
   - whykilled has the kernel kill the command when whykilled dies (PR_SET_PDEATHSIG), so the command
     ended with it, even if only whykilled was killed. A command that runs as another user, as with
     `sudo`, is the exception: it may have run on
   - memory.events oom_kill stayed at 0 up to the last sample: the OOM killer had killed no process
     of this cgroup by then. The record has no reading from after the end
-  - /proc/vmstat oom_kill is still 7 now, 5.45 s after the last sample: the kernel's OOM killer has
+  - /proc/vmstat oom_kill is still 7 now, 5.53 s after the last sample: the kernel's OOM killer has
     killed nothing on this machine since, this job included
-  - this cgroup has no memory limit (memory.max is unlimited); memory.current was 19.2 MiB at the
-    last sample, 0.44 s before the end
-  - host MemAvailable was 14.6 GiB of 15.6 GiB (94%) at the last sample, 0.44 s before the end; swap
-    free 3.0 GiB of 3.0 GiB
-  - process tree RSS was 10.0 MiB at the last sample, 0.44 s before the end
+  - this cgroup has no memory limit (memory.max is unlimited); memory.current was 19.4 MiB at the
+    last sample, 0.39 s before the end
+  - host MemAvailable was 14.6 GiB of 15.6 GiB (94%) 0.89 s before the end, its lowest in the last
+    samples; swap free 3.0 GiB of 3.0 GiB
+  - process tree RSS was 9.9 MiB at the last sample, 0.39 s before the end
   - whykilled recorded no signal before the end
 
 Last Python stack (most recent call last)
-  pid 9, thread MainThread, sampled 0.05 s before the end
+  pid 9, thread MainThread, sampled 0.00 s before the end
     File "/examples/busy.py", line 34, in <module>
       work()
     File "/examples/busy.py", line 23, in work
@@ -247,11 +251,12 @@ Last Python stack (most recent call last)
     File "/examples/busy.py", line 16, in crunch
       total += i * i
 
-Last stdout (last line 0.00 s before the end)
+Last stdout (last line 0.02 s before the end)
   | working (pid 9)
   | step 20
   | step 40
   | step 60
+  | step 80
 
 Not observable
   - who sent the SIGKILL: the kernel does not tell the target or its parent
@@ -264,11 +269,11 @@ Check next
   - Check the platform's events for this job: a forced kill, a time or spend limit, a node failure
     or a reboot.
 
-Record: /records/whykilled-runs/20261224-164007-709-1
+Record: /records/whykilled-runs/20261226-082541-179-1
 $ docker run --rm -v records:/records -e WHYKILLED_DIR=/records whykilled-dev whykilled list
 RUN                    STARTED              LENGTH  ENDED AS        COMMAND
-20261224-163958-173-1  2026-12-24 16:39:58  4.05 s  term-then-kill  python ignores_sigterm.py
-20261224-164007-709-1  2026-12-24 16:40:07  0.94 s  vanished        python busy.py
+20261226-082532-332-1  2026-12-26 08:25:32  3.92 s  term-then-kill  python ignores_sigterm.py
+20261226-082541-179-1  2026-12-26 08:25:41  0.89 s  vanished        python busy.py
 
 ==== 5. An OOM kill of the whole container, as the kubelet sets it up on cgroup v2
 
@@ -289,27 +294,27 @@ Likely cause: cgroup out-of-memory kill  [confidence: medium]
   process, whykilled included, fits this.
 
 Evidence
-  - the record stops at 16:40:26.518 with no exit entry: whykilled was stopped, so the end itself
+  - the record stops at 08:25:59.807 with no exit entry: whykilled was stopped, so the end itself
     was not observed
   - whykilled has the kernel kill the command when whykilled dies (PR_SET_PDEATHSIG), so the command
     ended with it, even if only whykilled was killed. A command that runs as another user, as with
     `sudo`, is the exception: it may have run on
   - at the last sample the cgroup's memory outside the page cache was at 100% of its limit
   - /proc/vmstat oom_kill has risen from 7 to 12 since the last sample: the kernel's OOM killer has
-    acted on this machine in the 5.22 s up to now
+    acted on this machine in the 5.16 s up to now
   - memory.oom.group is 1: on an OOM the kernel kills every process of this cgroup together, which
     stops whykilled too
-  - memory.events max rose from 0 to 4: allocations ran into the limit that many times
-  - memory.max is 256.0 MiB; memory.current was 255.7 MiB (100%) at the last sample, 0.01 s before
+  - memory.events max rose from 0 to 2: allocations ran into the limit that many times
+  - memory.max is 256.0 MiB; memory.current was 255.9 MiB (100%) at the last sample, 0.02 s before
     the end
-  - in that sample the cgroup held 253.6 MiB anonymous memory (heap and stacks), 1.6 MiB kernel
+  - in that sample the cgroup held 253.6 MiB anonymous memory (heap and stacks), 1.5 MiB kernel
     memory
   - swap is not available to this cgroup (memory.swap.max is 0)
-  - process tree RSS was 245.9 MiB at the last sample, 0.01 s before the end; it grew from 39.1 MiB
+  - process tree RSS was 245.8 MiB at the last sample, 0.02 s before the end; it grew from 39.0 MiB
     in the 10.4 s before that (19.8 MiB/s)
 
 Last Python stack (most recent call last)
-  pid 9, thread MainThread, sampled 0.00 s before the end
+  pid 8, thread MainThread, sampled 0.00 s before the end
     File "/examples/leak.py", line 34, in <module>
       train(
     File "/examples/leak.py", line 26, in train
@@ -347,4 +352,4 @@ Check next
     '{{.State.OOMKilled}}' <container>` (Docker misses some of these kills and says `false`), or on
     the host `dmesg -T | grep -i 'killed process'`.
 
-Record: /records/whykilled-runs/20261224-164014-572-1
+Record: /records/whykilled-runs/20261226-082547-851-1

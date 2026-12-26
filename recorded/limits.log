@@ -1,50 +1,50 @@
 Ubuntu 22.04.5 LTS
 Linux 6.8.0-1077-azure, 4 processors, AMD EPYC 7763 64-Core Processor, Python 3.14.11
 signals beside 40 busy processes
-  a signal every 53.1 ms: with whykilled 0 of 480 were lost, SIGTERM came 0.07 s late at most; without 0 of 480 were lost, SIGTERM came 0.00 s late at most
-  a signal every 22.5 ms: with whykilled 20 of 800 were lost, SIGTERM came 0.10 s late at most; without 0 of 800 were lost, SIGTERM came 0.00 s late at most
-  a signal every 12.2 ms: with whykilled 162 of 1200 were lost, SIGTERM came 0.15 s late at most; without 0 of 1200 were lost, SIGTERM came 0.00 s late at most
+  a signal every 53.0 ms: with whykilled 0 of 480 were lost, SIGTERM came 0.08 s late at most; without 0 of 480 were lost, SIGTERM came 0.00 s late at most
+  a signal every 22.5 ms: with whykilled 13 of 800 were lost, SIGTERM came 0.08 s late at most; without 0 of 800 were lost, SIGTERM came 0.00 s late at most
+  a signal every 12.3 ms: with whykilled 184 of 1200 were lost, SIGTERM came 0.10 s late at most; without 0 of 1200 were lost, SIGTERM came 0.00 s late at most
 signals with nothing else to do
   a signal every 2.1 ms: with whykilled 0 of 1000 were lost, SIGTERM came 0.05 s late at most; without 0 of 1000 were lost, SIGTERM came 0.00 s late at most
-  a signal every 1.1 ms: with whykilled 0 of 1000 were lost, SIGTERM came 0.05 s late at most; without 0 of 1000 were lost, SIGTERM came 0.00 s late at most
-SIGTERM without a pause from 1 C program: 40 runs, whykilled was there for more than 10 s in 0, else for 0.37 s at most
-SIGTERM without a pause from 2 C programs: 40 runs, whykilled was there for more than 10 s in 12, else for 6.03 s at most
+  a signal every 1.1 ms: with whykilled 1 of 1000 were lost, SIGTERM came 0.05 s late at most; without 0 of 1000 were lost, SIGTERM came 0.00 s late at most
+SIGTERM without a pause from 1 C program: 40 runs, whykilled was there for more than 10 s in 0, else for 0.51 s at most
+SIGTERM without a pause from 2 C programs: 40 runs, whykilled was there for more than 10 s in 10, else for 9.88 s at most
 200 MB of output through a pipe, the middle of 5 runs
-  lines of 23 bytes: without whykilled 0.09 s, with --no-capture 0.19 s, with whykilled 1.56 s
-  lines of 200 bytes: without whykilled 0.09 s, with --no-capture 0.21 s, with whykilled 1.56 s
-  without a line break: without whykilled 0.09 s, with --no-capture 0.21 s, with whykilled 3.45 s
-the start of a profile after a pause, the middle of 20: without whykilled 0.06 ms, 0.26 ms at most; with whykilled 0.49 ms, 0.55 ms at most
+  lines of 23 bytes: without whykilled 0.08 s, with --no-capture 0.19 s, with whykilled 1.60 s
+  lines of 200 bytes: without whykilled 0.08 s, with --no-capture 0.19 s, with whykilled 1.57 s
+  without a line break: without whykilled 0.09 s, with --no-capture 0.20 s, with whykilled 3.41 s
+the start of a profile after a pause, the middle of 20: without whykilled 0.06 ms, 0.10 ms at most; with whykilled 0.45 ms, 0.57 ms at most
 
 Ubuntu 24.04.5 LTS
 Linux 7.0.0-1020-azure, 4 processors, AMD EPYC 7763 64-Core Processor, Python 3.14.10
 signals beside 40 busy processes
-  a signal every 52.7 ms: with whykilled 0 of 480 were lost, SIGTERM came 0.08 s late at most; without 0 of 480 were lost, SIGTERM came 0.00 s late at most
-  a signal every 22.4 ms: with whykilled 11 of 800 were lost, SIGTERM came 0.08 s late at most; without 0 of 800 were lost, SIGTERM came 0.00 s late at most
-  a signal every 11.9 ms: with whykilled 168 of 1200 were lost, SIGTERM came 0.11 s late at most; without 0 of 1200 were lost, SIGTERM came 0.00 s late at most
+  a signal every 52.6 ms: with whykilled 0 of 480 were lost, SIGTERM came 0.07 s late at most; without 0 of 480 were lost, SIGTERM came 0.00 s late at most
+  a signal every 22.2 ms: with whykilled 5 of 800 were lost, SIGTERM came 0.08 s late at most; without 0 of 800 were lost, SIGTERM came 0.00 s late at most
+  a signal every 12.0 ms: with whykilled 132 of 1200 were lost, SIGTERM came 0.09 s late at most; without 0 of 1200 were lost, SIGTERM came 0.00 s late at most
 signals with nothing else to do
   a signal every 2.1 ms: with whykilled 0 of 1000 were lost, SIGTERM came 0.05 s late at most; without 0 of 1000 were lost, SIGTERM came 0.00 s late at most
   a signal every 1.1 ms: with whykilled 0 of 1000 were lost, SIGTERM came 0.05 s late at most; without 0 of 1000 were lost, SIGTERM came 0.00 s late at most
-SIGTERM without a pause from 1 C program: 40 runs, whykilled was there for more than 10 s in 0, else for 0.36 s at most
-SIGTERM without a pause from 2 C programs: 40 runs, whykilled was there for more than 10 s in 10, else for 6.48 s at most
+SIGTERM without a pause from 1 C program: 40 runs, whykilled was there for more than 10 s in 0, else for 0.41 s at most
+SIGTERM without a pause from 2 C programs: 40 runs, whykilled was there for more than 10 s in 12, else for 8.93 s at most
 200 MB of output through a pipe, the middle of 5 runs
-  lines of 23 bytes: without whykilled 0.11 s, with --no-capture 0.21 s, with whykilled 1.46 s
-  lines of 200 bytes: without whykilled 0.09 s, with --no-capture 0.19 s, with whykilled 1.47 s
-  without a line break: without whykilled 0.09 s, with --no-capture 0.20 s, with whykilled 2.68 s
-the start of a profile after a pause, the middle of 20: without whykilled 0.06 ms, 0.09 ms at most; with whykilled 0.51 ms, 0.56 ms at most
+  lines of 23 bytes: without whykilled 0.09 s, with --no-capture 0.20 s, with whykilled 1.46 s
+  lines of 200 bytes: without whykilled 0.08 s, with --no-capture 0.20 s, with whykilled 1.44 s
+  without a line break: without whykilled 0.08 s, with --no-capture 0.20 s, with whykilled 2.63 s
+the start of a profile after a pause, the middle of 20: without whykilled 0.04 ms, 0.07 ms at most; with whykilled 0.36 ms, 0.43 ms at most
 
 Ubuntu 26.04.1 LTS
 Linux 7.0.0-1024-azure, 4 processors, INTEL(R) XEON(R) PLATINUM 8573C, Python 3.14.11
 signals beside 40 busy processes
-  a signal every 52.8 ms: with whykilled 0 of 480 were lost, SIGTERM came 0.07 s late at most; without 0 of 480 were lost, SIGTERM came 0.00 s late at most
-  a signal every 22.3 ms: with whykilled 6 of 800 were lost, SIGTERM came 0.07 s late at most; without 0 of 800 were lost, SIGTERM came 0.00 s late at most
-  a signal every 11.8 ms: with whykilled 155 of 1200 were lost, SIGTERM came 0.10 s late at most; without 0 of 1200 were lost, SIGTERM came 0.00 s late at most
+  a signal every 52.7 ms: with whykilled 0 of 480 were lost, SIGTERM came 0.07 s late at most; without 0 of 480 were lost, SIGTERM came 0.00 s late at most
+  a signal every 22.2 ms: with whykilled 8 of 800 were lost, SIGTERM came 0.08 s late at most; without 0 of 800 were lost, SIGTERM came 0.00 s late at most
+  a signal every 11.8 ms: with whykilled 149 of 1200 were lost, SIGTERM came 0.09 s late at most; without 0 of 1200 were lost, SIGTERM came 0.00 s late at most
 signals with nothing else to do
-  a signal every 2.1 ms: with whykilled 2 of 1000 were lost, SIGTERM came 0.05 s late at most; without 0 of 1000 were lost, SIGTERM came 0.00 s late at most
-  a signal every 1.1 ms: with whykilled 0 of 1000 were lost, SIGTERM came 0.05 s late at most; without 0 of 1000 were lost, SIGTERM came 0.00 s late at most
-SIGTERM without a pause from 1 C program: 40 runs, whykilled was there for more than 10 s in 0, else for 0.37 s at most
-SIGTERM without a pause from 2 C programs: 40 runs, whykilled was there for more than 10 s in 0, else for 9.33 s at most
+  a signal every 2.1 ms: with whykilled 0 of 1000 were lost, SIGTERM came 0.05 s late at most; without 0 of 1000 were lost, SIGTERM came 0.00 s late at most
+  a signal every 1.1 ms: with whykilled 1 of 1000 were lost, SIGTERM came 0.05 s late at most; without 0 of 1000 were lost, SIGTERM came 0.00 s late at most
+SIGTERM without a pause from 1 C program: 40 runs, whykilled was there for more than 10 s in 0, else for 0.36 s at most
+SIGTERM without a pause from 2 C programs: 40 runs, whykilled was there for more than 10 s in 0, else for 9.28 s at most
 200 MB of output through a pipe, the middle of 5 runs
-  lines of 23 bytes: without whykilled 0.09 s, with --no-capture 0.19 s, with whykilled 1.09 s
-  lines of 200 bytes: without whykilled 0.10 s, with --no-capture 0.18 s, with whykilled 1.10 s
-  without a line break: without whykilled 0.09 s, with --no-capture 0.19 s, with whykilled 1.75 s
-the start of a profile after a pause, the middle of 20: without whykilled 0.06 ms, 0.10 ms at most; with whykilled 0.51 ms, 0.68 ms at most
+  lines of 23 bytes: without whykilled 0.09 s, with --no-capture 0.17 s, with whykilled 1.03 s
+  lines of 200 bytes: without whykilled 0.09 s, with --no-capture 0.18 s, with whykilled 1.06 s
+  without a line break: without whykilled 0.10 s, with --no-capture 0.17 s, with whykilled 1.71 s
+the start of a profile after a pause, the middle of 20: without whykilled 0.06 ms, 0.08 ms at most; with whykilled 0.51 ms, 0.77 ms at most

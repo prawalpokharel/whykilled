@@ -35,31 +35,30 @@ holding 192 MiB
 holding 208 MiB
 holding 224 MiB
 
-whykilled: `python leak.py` was killed by SIGKILL after 1.64 s (exit status 137)
+whykilled: `python leak.py` was killed by SIGKILL after 1.62 s (exit status 137)
 
 Likely cause: cgroup out-of-memory kill  [confidence: high]
   The kernel's OOM killer killed the command because the cgroup reached its memory limit of 256.0
   MiB.
 
 Evidence
-  - memory.events oom_kill rose from 0 to 1; the rise showed in the reading taken right after the
-    end
+  - memory.events oom_kill rose from 0 to 1; the rise showed 0.02 s before the end, and the command
+    had been sent SIGKILL by then
   - memory.events oom rose from 0 to 1: the cgroup reached its limit and reclaim could not free
     enough
-  - memory.events max rose from 0 to 40: allocations ran into the limit that many times
-  - memory.max is 256.0 MiB; memory.current was 254.6 MiB (99%) at the last sample, 0.03 s before
-    the end; the highest value seen during this run is 256.0 MiB
-  - in that sample the cgroup held 252.6 MiB anonymous memory (heap and stacks), 1.6 MiB kernel
+  - memory.events max rose from 0 to 37: allocations ran into the limit that many times
+  - memory.max is 256.0 MiB; memory.current was 242.9 MiB (95%) 0.12 s before the end, in the last
+    sample before the kill; the highest value seen during this run is 256.0 MiB
+  - in that sample the cgroup held 240.6 MiB anonymous memory (heap and stacks), 1.6 MiB kernel
     memory
   - swap is not available to this cgroup (memory.swap.max is 0)
-  - /proc/vmstat oom_kill rose from 6 to 7 on this machine; the rise showed in the reading taken
-    right after the end
-  - process tree RSS was 244.9 MiB at the last sample, 0.03 s before the end; it grew from 3.0 MiB
-    in the 1.60 s before that (151.0 MiB/s)
+  - /proc/vmstat oom_kill rose from 6 to 7 on this machine; the rise showed 0.02 s before the end
+  - process tree RSS was 232.8 MiB at the last sample, 0.12 s before the end; it grew from 2.9 MiB
+    in the 1.50 s before that (153.0 MiB/s)
   - whykilled recorded no signal before the kill
 
 Last Python stack (most recent call last)
-  pid 9, thread MainThread, sampled 0.02 s before the end
+  pid 9, thread MainThread, sampled 0.11 s before the end
     File "/examples/leak.py", line 34, in <module>
       train(
     File "/examples/leak.py", line 26, in train
@@ -67,7 +66,7 @@ Last Python stack (most recent call last)
     File "/examples/leak.py", line 18, in load_batch
       time.sleep(seconds / mib)  # stands in for reading one record from disk
 
-Last stdout (last line 0.10 s before the end)
+Last stdout (last line 0.11 s before the end)
   | holding 160 MiB
   | holding 176 MiB
   | holding 192 MiB
@@ -86,7 +85,7 @@ Check next
     '{{.State.OOMKilled}}' <container>` (Docker misses some of these kills and says `false`), or on
     the host `dmesg -T | grep -i 'killed process'`.
 
-Record: /root/.local/state/whykilled/whykilled-runs/20261224-163954-688-1
+Record: /root/.local/state/whykilled/whykilled-runs/20261226-082528-954-1
 `whykilled why` prints this report again; add `--lines N` for more output.
 ```
 
@@ -162,20 +161,20 @@ $ docker run -d --name job -v records:/records -e WHYKILLED_DIR=/records whykill
 $ docker stop -t 3 job
 $ docker run --rm -v records:/records -e WHYKILLED_DIR=/records whykilled-dev whykilled why
 whykilled: waiting a moment to see whether this run still writes to its record
-whykilled: `python ignores_sigterm.py`: the record stops after 4.05 s with no exit entry
+whykilled: `python ignores_sigterm.py`: the record stops after 3.92 s with no exit entry
 
 Likely cause: stop request, then SIGKILL after the grace period  [confidence: medium]
-  Something asked the job to stop with SIGTERM and, about 3.00 s later, killed whykilled, and the
+  Something asked the job to stop with SIGTERM and, about 2.94 s later, killed whykilled, and the
   command with it. This is how an orchestrator stop, a preemption or a time limit ends a job that
   does not exit in time.
 
 Evidence
-  - the record stops at 16:40:02.227 with no exit entry: whykilled was stopped, so the end itself
+  - the record stops at 08:25:36.260 with no exit entry: whykilled was stopped, so the end itself
     was not observed
   - whykilled has the kernel kill the command when whykilled dies (PR_SET_PDEATHSIG), so the command
     ended with it, even if only whykilled was killed. A command that runs as another user, as with
     `sudo`, is the exception: it may have run on
-  - whykilled received SIGTERM at 16:39:59.226 and forwarded it to the command
+  - whykilled received SIGTERM at 08:25:33.318 and forwarded it to the command
 ```
 
 That is the start of the report. A job ended with `docker kill` leaves no stop request in
@@ -188,7 +187,7 @@ $ docker run -d --name job -v records:/records -e WHYKILLED_DIR=/records whykill
 $ docker kill job
 $ docker run --rm -v records:/records -e WHYKILLED_DIR=/records whykilled-dev whykilled why
 whykilled: waiting a moment to see whether this run still writes to its record
-whykilled: `python busy.py`: the record stops after 0.94 s with no exit entry
+whykilled: `python busy.py`: the record stops after 0.89 s with no exit entry
 
 Likely cause: everything was stopped at once, with no warning and no memory pressure  [confidence: medium]
   Every process of the job, whykilled included, stopped at once. There was no stop request before it
@@ -198,8 +197,8 @@ Likely cause: everything was stopped at once, with no warning and no memory pres
   the command dies with it.
 $ docker run --rm -v records:/records -e WHYKILLED_DIR=/records whykilled-dev whykilled list
 RUN                    STARTED              LENGTH  ENDED AS        COMMAND
-20261224-163958-173-1  2026-12-24 16:39:58  4.05 s  term-then-kill  python ignores_sigterm.py
-20261224-164007-709-1  2026-12-24 16:40:07  0.94 s  vanished        python busy.py
+20261226-082532-332-1  2026-12-26 08:25:32  3.92 s  term-then-kill  python ignores_sigterm.py
+20261226-082541-179-1  2026-12-26 08:25:41  0.89 s  vanished        python busy.py
 ```
 
 For a few seconds after such an end, the run cannot be told from one that goes on in the
@@ -250,27 +249,30 @@ and what to check next. [docs/details.md] has the rules.
   so that the last lines are not lost in a buffer when the job is killed. Files that the job
   opens itself, and pipes between two programs of the job, stay as they are.
   `--keep-buffering` turns it off.
+- Other users who can write to the folder of the records can move them away, or put others in
+  their place. whykilled loads no code from such a folder. [docs/details.md] says how several
+  users can share one.
 - whykilled is a Python program too. A `PYTHONPATH` that is meant for another Python can stop
   it before the job starts. `python3 -E -m whykilled run -- ...`, with the Python that
   whykilled is installed in, does without that variable, and the job still gets it.
 - whykilled runs in the job's cgroup, and its memory counts against the limit: 19 MiB for
-  itself and 2.4 to 2.5 MiB for an idle copy of itself in the recorded Linux runs.
+  itself and 2.4 MiB for an idle copy of itself in the recorded Linux runs.
 
 [docs/details.md] has the rest: how signals, terminals and output are handled, what is
 recorded, and more limits.
 
 ## Overhead
 
-In three runs on GitHub's Linux runners, 10 stacks per second cost a CPU-bound job 0.17 to
-0.19% of one core, and 0.21 to 0.70% on its macOS runners. The 95% intervals on macOS reach
-from −0.1 to 1.4%. The CPU time of whole runs changed by −0.2 to +1.0% on Linux and by +0.8
-to +2.5% on macOS. Starting a job took 75 to 94 ms longer on Linux and 99 to 125 ms on
-macOS, and a printed line cost 3 to 7 µs more CPU time.
+In three runs on GitHub's Linux runners, 10 stacks per second cost a CPU-bound job 0.07 to
+0.22% of one core, and 0.04 to 0.38% on its macOS runners. The 95% intervals on macOS reach
+from −0.4 to 0.8%. The CPU time of whole runs changed by +0.2 to +0.5% on Linux and by −1.7
+to +0.3% on macOS. Starting a job took 64 to 88 ms longer on Linux and 88 to 110 ms on
+macOS, and a printed line cost 4 to 6 µs more CPU time.
 
-On Linux one kind of job pays more: a loop with a short system call every 93 to 108 µs. The
-sampler kept waiting for the interpreter lock there, and the loop got 6 to 7% less done. On
-macOS the work done changed by −5.8 to +2.0%, and the 95% intervals of all three runs
-include 0. [docs/details.md] has the tables and how this was measured.
+On Linux one kind of job pays more: a loop with a short system call every 55 to 107 µs. The
+sampler kept waiting for the interpreter lock there, and the loop got 3 to 10% less done. On
+macOS it got 1% less done in one run, and the other two were within the noise.
+[docs/details.md] has the tables and how this was measured.
 
 ## macOS
 
@@ -280,16 +282,16 @@ kill for memory cannot be ruled out there. The start of a report for a job that 
 process killed with `kill -9`:
 
 ```console
-whykilled: `python examples/killed_from_outside.py` was killed by SIGKILL after 2.05 s (exit status 137)
+whykilled: `python examples/killed_from_outside.py` was killed by SIGKILL after 2.06 s (exit status 137)
 
 Likely cause: SIGKILL sent by a process, with no memory pressure  [confidence: medium]
   A process sent SIGKILL to the command: any with the right to do that, the job itself included. The
   record shows no out-of-memory kill, no sign of memory running out and no stop request before it.
 
 Evidence
-  - macOS memory pressure level was normal at the last sample, 0.36 s before the end (82% of memory
+  - macOS memory pressure level was normal at the last sample, 0.31 s before the end (82% of memory
     free by the kernel's count)
-  - process tree memory footprint was 10.2 MiB at the last sample, 0.36 s before the end
+  - process tree memory footprint was 10.1 MiB at the last sample, 0.31 s before the end
   - whykilled recorded no signal before the kill
 ```
 
@@ -297,19 +299,20 @@ Evidence
 
 - [GitHub Actions][tests] runs the test suite for every push to `main`: on Linux x86-64 and
   on macOS 26 (Apple silicon) with Python 3.10 to 3.15, and on Linux arm64 with Python 3.12.
-  With the code of this version, 847 to 872 tests passed on each and 6 to 32
+  With the code of this version, 1027 to 1050 tests passed on each and 12 to 37
   were skipped. Most tests start real processes and send real signals. The classification
   tests use synthetic records and fake cgroup trees. Ctrl-C and Ctrl-Z are tested on a
   pseudo-terminal, with a small job-control shell written for the tests in place of bash or
   zsh. In those two they were only tried by hand, on macOS and for bash on Linux too. Ctrl-C in
   a loop of a script is tested with sh, bash and zsh, where they are installed, and an interactive
   bash as the job with `--no-capture`.
-- The same workflow runs the suite in the Python images for Alpine, with Python 3.10 and 3.14.
-- It runs the suite as root in a Debian container as well, and the container tests
-  (`pytest -m docker`): a cgroup OOM kill at 256 MiB, one that takes the whole container,
-  shared memory that runs out, a job that fills the disk of its record, a `kill -9` from
-  outside, `docker stop`, `docker kill`, the exit code after Ctrl-C when whykilled is the
-  first process, and a job on Python 3.7, which is too old for whykilled itself.
+- The same workflow runs the suite as root in the Python images for Alpine, with Python 3.10
+  and 3.14, and in a Debian container. In these, two other users also keep their records in one
+  folder, and one of them puts a folder of their own in the place of a run of the other.
+- It runs the container tests (`pytest -m docker`): a cgroup OOM kill at 256 MiB, one that takes
+  the whole container, shared memory that runs out, a job that fills the disk of its record, a
+  `kill -9` from outside, `docker stop`, `docker kill`, the exit code after Ctrl-C when whykilled
+  is the first process, and a job on Python 3.7, which is too old for whykilled itself.
 - It makes 60 OOM kills outside of containers, in systemd scopes with a memory limit: 20 of the
   command, 20 of a child of it, and 20 of a command that has a scope of its own. whykilled runs
   as root there, and each report names the process that the kernel log has.

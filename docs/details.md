@@ -8,18 +8,43 @@ what it costs.
 
 A record is a folder in `whykilled-runs`, under `~/.local/state/whykilled`, or under
 `$XDG_STATE_HOME/whykilled` where that is set. `--dir` or `WHYKILLED_DIR` moves them. The last
-20 runs are kept. whykilled lists and deletes only the folders it made: each has a run id for
-a name and a `meta.json` that whykilled wrote. When several machines share the folder, an
+20 runs of each user are kept, and more where a link leads to them (see below). whykilled lists
+only the folders it made: each has a run id for a name and a `meta.json` that whykilled wrote.
+In an old one it deletes the files that it made there, by their names, and the `.DS_Store` of the
+Finder, and then the folder when nothing else is in it. When several machines share the folder, an
 unfinished run of another machine is kept until nothing has been written to it for a day.
 
 When the folder cannot be written, as on a read-only root, the record goes to
 `whykilled-<uid>` under `$TMPDIR`, or `/tmp`, and whykilled says so. When that fails too, or
-when fewer than 24 files can be open at once (`ulimit -n`), the command runs without a
+when fewer than 25 files can be open at once (`ulimit -n`), the command runs without a
 record.
 
 Only root and the user who started a run can read its record. A container that runs as root
 leaves records in a shared folder that other users of the host cannot read, and
 `whykilled why` names them.
+
+Other users who can write to the folder of the records, or to one on the way there, can move a
+record away or put one of their own in its place. A volume that containers share can be such a
+folder. whykilled then loads no code from there, overwrites no files, and deletes none but those
+named above. It writes the record into no folder that has anything in it, or that others can get
+into. When the folder of the run was moved, replaced or deleted during the run, the report at the
+end says so.
+
+Another user can also have put a link there. So where a link leads to the records, whykilled
+counts and deletes only runs that were recorded under the same path. whykilled 0.1.0 did not
+record the path, so its runs behind a link stay until you delete them.
+
+whykilled makes `whykilled-runs` so that only its owner can write to it. Inside a folder that is
+shared in the Finder, those who can write to that one can write to it too. When another user names
+the same folder, the record goes to the temporary one, as above. When several users are to keep
+their runs in one place, make it for them beforehand with `mkdir -m 1777 whykilled-runs`, in a
+folder that only you can write to. Then only you and root can move or delete the runs of others.
+
+A record can name any file as the source of the job. So a report shows source lines only from a
+record that nobody but the user who asks, or root, can have written.
+
+What is said here about other users needs a disk that keeps owners and modes. One with exFAT
+does not.
 
 The report at the end of a run shows the last 5 lines of output, `whykilled why` shows 15,
 and `whykilled why --lines N` shows N.
@@ -31,9 +56,10 @@ Such a run counts as running as long as its record grows, and `whykilled list` m
 after 90 seconds on another machine, or later with a long `--interval`.
 
 A record stays small: at most 2400 memory samples (older ones are thinned out), the last
-few hundred signals, two 64 KiB segments of output, and two of stacks for each Python
-process, which each begin with its command line. Of the processes that have ended, the last
-32 that left a stack are kept, and all those that ended in the last 10 seconds.
+few hundred signals and stops of the command, two 64 KiB segments of output, and two of stacks
+for each Python process, which each begin with its command line. Of a very long command line,
+the first 262,144 characters are kept. Of the processes that have ended, the last 32 that left
+a stack are kept, and all those that ended in the last 10 seconds.
 
 A job can fill the disk that its record is on. whykilled then keeps the latest entries in
 memory, up to 16 KiB for each log, and writes them after the end of the command into 64 KiB
@@ -60,28 +86,28 @@ $ kubectl apply -f examples/pod.yaml
 pod/leak created
 $ kubectl get pod leak
 NAME   READY   STATUS    RESTARTS     AGE
-leak   1/1     Running   1 (6s ago)   19s
+leak   1/1     Running   1 (6s ago)   18s
 $ kubectl logs leak --previous --tail 3
+holding 230 MiB
 holding 232 MiB
 holding 234 MiB
-holding 236 MiB
 $ kubectl logs leak
 whykilled: waiting a moment to see whether this run still writes to its record
-whykilled: `python leak.py 2`: the record stops after 12.0 s with no exit entry
+whykilled: `python leak.py 2`: the record stops after 11.9 s with no exit entry
 
 Likely cause: cgroup out-of-memory kill  [confidence: medium]
   The cgroup was at its memory limit when the record stops. A group OOM kill that took every
   process, whykilled included, fits this.
 
 Evidence
-  - the record stops at 16:36:20.377 with no exit entry: whykilled was stopped, so the end itself
+  - the record stops at 08:21:48.954 with no exit entry: whykilled was stopped, so the end itself
     was not observed
   - whykilled has the kernel kill the command when whykilled dies (PR_SET_PDEATHSIG), so the command
     ended with it, even if only whykilled was killed. A command that runs as another user, as with
     `sudo`, is the exception: it may have run on
   - at the last sample the cgroup's memory outside the page cache was at 100% of its limit
   - /proc/vmstat oom_kill has risen from 0 to 5 since the last sample: the kernel's OOM killer has
-    acted on this machine in the 5.29 s up to now
+    acted on this machine in the 5.23 s up to now
   - memory.oom.group is 1: on an OOM the kernel kills every process of this cgroup together, which
     stops whykilled too
 ```
@@ -117,9 +143,9 @@ stop request followed.
 whykilled needs some memory to deal with the SIGTERM. The memory of the killed process may not be
 free yet, and then the kernel may kill whykilled as well. So whykilled keeps 1 MiB ready, and
 gives it back when a stop signal comes. [recorded/systemd_scope.log] has 1350 runs with a limit of
-100 MiB. The kernel killed whykilled as well in 9 of the 900 on Ubuntu 24.04 and 26.04, and in
+100 MiB. The kernel killed whykilled as well in 3 of the 900 on Ubuntu 24.04 and 26.04, and in
 none of the 450 on Ubuntu 22.04, whose systemd 249 sends no SIGTERM in a scope. That was most
-frequent where the kernel had killed the command itself, on 26.04: 5 of 150. The report named the
+frequent where the kernel had killed the command itself, on 26.04: 2 of 150. The report named the
 out-of-memory kill every time.
 
 With `whykilled run -- systemd-run --scope ...` the command moves to such a scope, and whykilled
@@ -145,17 +171,17 @@ The kernel makes one signal of those of one kind that wait for a process at the 
 machine with far more to run than processors, some of them can reach the command as one, and all
 of them come a little later. [scripts/limits.py] sent signals to jobs on three GitHub machines
 ([recorded/limits.log]). With 40 busy processes on 4 processors, the command missed none of 1440
-signals that came 53 ms apart, 37 of 2400 that came 22 ms apart, and 485 of 3600 that came 12 ms
-apart. Without whykilled it missed none of these 7440. A SIGTERM behind them came at most 0.15 s
+signals that came 53 ms apart, 26 of 2400 that came 22 ms apart, and 465 of 3600 that came 12 ms
+apart. Without whykilled it missed none of these 7440. A SIGTERM behind them came at most 0.10 s
 late.
 
-When these machines had nothing else to do, it missed 2 of 3000 signals that came 2.1 ms apart,
-and none of 3000 that came 1.1 ms apart. Without whykilled it missed none.
+When these machines had nothing else to do, it missed none of 3000 signals that came 2.1 ms apart,
+and 2 of 3000 that came 1.1 ms apart. Without whykilled it missed none.
 
 When they come faster than whykilled can take them, as from `while kill PID; do :; done`, the
 kernel drops the rest, and whykilled still ends when the command does. While a C program sent
-SIGTERM without any pause to a job of 0.3 s, whykilled ended after 0.37 s at most. With two such
-programs at once it took up to 9.3 s, and more than 10 s in 22 of 120 runs.
+SIGTERM without any pause to a job of 0.3 s, whykilled ended after 0.51 s at most. With two such
+programs at once it took up to 9.9 s, and more than 10 s in 22 of 120 runs.
 
 Other signals, such as SIGWINCH, are not passed on when they are sent to whykilled. (The
 command still gets a SIGWINCH when the window changes its size.) A container whose image has one
@@ -214,7 +240,10 @@ it, and on Linux Ctrl-Z stops that and nothing continues it. With `--no-capture`
 output lines in the report.
 
 Recording ends with the command. Python processes that it leaves in the background are sampled
-for about 5 seconds more at most, and those that start later do not load the sampler.
+for about 5 seconds more at most, and those that start later are not sampled. This is different
+when whykilled itself was killed. Python processes of the job that run on are then sampled until
+they end, and so are those that they start. By that `whykilled why` knows that the job ran on.
+They stop about 5 seconds after the record is deleted.
 
 ## What is recorded
 
@@ -345,9 +374,19 @@ the end:
 - An exit code such as 143, which stands for a signal (128 + 15), gets medium confidence,
   because a program can choose that code itself.
 
-Text that comes from the record, such as the command, thread names and output, is shown
-with terminal control sequences removed or escaped, and so are source lines. A record that
-cannot be read gives a one-line error.
+Text that comes from the record, such as the command, thread names and output, is shown with
+terminal control sequences removed or escaped, and so are source lines. The same goes for the
+marks that change the direction of text. A source line is cut after 200 characters, and there is
+none from a file of more than 2 MiB. Of a record, whykilled reads only regular files, up to a
+size that it never reaches itself. A record that cannot be read gives a one-line error.
+
+When hundreds of Python processes have left their stacks, not all are read, and the report says
+how many are left out. Those of the command come first, then those of processes that the kernel
+log names, then those of processes that the command started, or that no Python process did, and
+then the rest. Of these last two kinds, the latest come first. When the command is no Python
+process, the report leads with the first one that was sampled. So the first ones are read too,
+until there is one with a sample. To find the runs, whykilled reads the `meta.json` of each. Of
+those of other users that are larger than 64 KiB, it reads the latest 32 MiB.
 
 ## More limits
 
@@ -379,11 +418,12 @@ cannot be read gives a one-line error.
   would make its numbers wrong. So the sampler rests while a profile runs, and for up to a tenth
   of a second after it, and the report says that this is why there are no stacks. A profile that
   starts while the sampler does not rest has to wait for that. The median of 20 such starts was
-  0.49 to 0.51 ms on three GitHub machines ([recorded/limits.log]), and 0.06 ms without whykilled.
-  It takes longer on a machine that has more to run than processors. A program that always starts
-  its next profile within a tenth of a second gets no stacks at all. The profile of a program that
-  forks also lists the functions that whykilled puts around `os.fork()`. On Python 3.12 and 3.13,
-  what a signal handler raises just as a profile starts comes out as a `ValueError`.
+  0.36 to 0.51 ms on three GitHub machines ([recorded/limits.log]), and 0.04 to 0.06 ms without
+  whykilled. It takes longer on a machine that has more to run than processors. A program that
+  always starts its next profile within a tenth of a second gets no stacks at all. The profile of
+  a program that forks also lists the functions that whykilled puts around `os.fork()`. On Python
+  3.12 and 3.13, what a signal handler raises just as a profile starts comes out as a
+  `ValueError`.
 - Since Python 3.12 `threading.setprofile_all_threads()` and `threading.settrace_all_threads()`
   reach the sampler's thread too. Their function then also gets the calls of the sampler, which
   have the file name `<whykilled hook>`.
@@ -422,6 +462,17 @@ cannot be read gives a one-line error.
 - A Python started with `-I` or `-E` ignores `PYTHONPATH`, and one started with `-S` loads no
   `sitecustomize`. So they are not sampled, and the report says that no Python process loaded the
   hook.
+- The folder in `PYTHONPATH` is a copy of the hook in the record when nobody but you and root can
+  put something else in its place. Otherwise, and on macOS always, it is the one where whykilled is
+  installed. Others can do that when a folder or a link on the way there is theirs, and when the
+  group or others may write to a folder on the way. A folder with the sticky bit, as `/tmp` has it,
+  is safe when no link in it is on the way. With a umask of 002, folders such as `~/.local/state`
+  can be open to the group, and `chmod g-w` closes them. A file system that the path to the home
+  folder does not go through counts as open to others.
+- A Python of another version than the one that whykilled is installed for compiles the hook in
+  that folder when it first starts, or at each start where it may not write there. A job that
+  starts a container has stacks only when it finds this folder and that of the record there at the
+  same paths. When no Python process loaded the hook, the report names the folder.
 - Signals that go straight to the command and that it catches or ignores are not
   recorded.
 - A signal that was ignored when whykilled started, as under `nohup` or in a background
@@ -441,7 +492,7 @@ cannot be read gives a one-line error.
   bytes with one write on Linux and 512 on macOS, so that lines of several programs do not mix,
   and so that whykilled never waits for the reader. For a command that writes a dump or an archive
   into a pipe, `--no-capture` leaves the copy out. On three GitHub machines
-  ([recorded/limits.log]) 200 MB took 0.18 to 0.21 s with it, and 1.09 to 3.45 s without.
+  ([recorded/limits.log]) 200 MB took 0.17 to 0.20 s with it, and 1.03 to 3.41 s without.
 
 ## Overhead
 
@@ -457,32 +508,32 @@ first table gives the lowest and the highest result of these runs. The outputs a
 
 | | Linux | macOS |
 | --- | --- | --- |
-| machines | GitHub Actions runners, 4 CPUs, AMD EPYC 7763 or AMD EPYC 9V74, Python 3.12.16 | GitHub Actions runners, 3 CPUs, Apple M1 (Virtual), Python 3.12.10 |
-| load average at the start, at the end | 1.3, 0.9 to 1.0 | 1.4 to 1.5, 1.7 to 2.1 |
-| one stack sample, built and written, 22 frames deep | 29.1 to 42.0 µs | 20.6 to 23.7 µs |
-| the same, 100 frames deep | 59.6 to 81.6 µs | 43.7 to 51.0 µs |
-| one stack sample inside a CPU-bound job, everything included | 171 to 191 µs | 208 to 699 µs |
-| that at the default 10 samples per second | 0.17 to 0.19% of one core | 0.21 to 0.70% of one core |
-| CPU time of whole runs under `whykilled run`, against plain `python` | −0.2 to +1.0% | +0.8 to +2.5% |
-| the same comparison between two runs of plain `python` | −0.7 to +0.5% | −1.0 to +0.4% |
-| CPU per printed line, all processes: plain `python` | 1.6 to 2.1 µs | 1.2 to 1.3 µs |
-| the same under `whykilled run` | 7.5 to 9.4 µs | 4.6 to 4.9 µs |
-| the same under `whykilled run --keep-buffering` | 2.0 to 2.8 µs | 1.7 to 2.0 µs |
-| one `os.fork()`: plain, beside the sampler | 0.4 to 0.5 ms, 1.4 to 1.8 ms | 0.5 to 0.6 ms, 15.6 to 16.4 ms |
-| start-up of `python -c pass`: plain, under `whykilled run` | 9 to 11 ms, 84 to 105 ms | 22 to 24 ms, 120 to 148 ms |
-| one memory sample of the supervisor, CPU | 329 to 466 µs | 46 to 53 µs |
-| memory of the supervisor | 18.6 to 18.7 MiB resident | 13.0 to 13.6 MiB physical footprint |
-| memory of its witness processes, one or two | 2.4 to 2.5 MiB private | 4.2 to 4.6 MiB physical footprint |
+| machines | GitHub Actions runners, 4 CPUs, AMD EPYC 9V45 or INTEL XEON PLATINUM 8573C or Intel Xeon 6975P-C, Python 3.12.16 | GitHub Actions runners, 3 CPUs, Apple M1 (Virtual), Python 3.12.10 |
+| load average at the start, at the end | 0.2 to 0.5, 0.9 to 1.2 | 1.3 to 1.4, 2.0 to 2.1 |
+| one stack sample, built and written, 22 frames deep | 20.2 to 33.6 µs | 22.4 to 24.2 µs |
+| the same, 100 frames deep | 39.5 to 70.2 µs | 47.4 to 49.1 µs |
+| one stack sample inside a CPU-bound job, everything included | 72 to 219 µs | 39 to 377 µs |
+| that at the default 10 samples per second | 0.07 to 0.22% of one core | 0.04 to 0.38% of one core |
+| CPU time of whole runs under `whykilled run`, against plain `python` | +0.2 to +0.5% | −1.7 to +0.3% |
+| the same comparison between two runs of plain `python` | −0.2 to 0.0% | −2.4 to +0.5% |
+| CPU per printed line, all processes: plain `python` | 1.2 to 1.9 µs | 1.3 to 1.4 µs |
+| the same under `whykilled run` | 5.0 to 7.6 µs | 4.9 to 5.0 µs |
+| the same under `whykilled run --keep-buffering` | 1.6 to 2.5 µs | 2.0 to 2.1 µs |
+| one `os.fork()`: plain, beside the sampler | 0.4 ms, 1.2 to 1.7 ms | 0.5 to 0.6 ms, 15.4 to 16.3 ms |
+| start-up of `python -c pass`: plain, under `whykilled run` | 8 to 10 ms, 72 to 98 ms | 18 to 21 ms, 109 to 128 ms |
+| one memory sample of the supervisor, CPU | 184 to 263 µs | 43 to 45 µs |
+| memory of the supervisor | 18.6 to 18.8 MiB resident | 12.8 to 13.7 MiB physical footprint |
+| memory of its witness processes, one or two | 2.4 MiB private | 4.1 to 4.4 MiB physical footprint |
 | address space of an idle Python process: plain, beside the sampler | 17 MiB, 97 MiB | not measured |
 
-**Stack samples.** A sample takes 21 to 42 µs to build and write. Inside a CPU-bound job it
+**Stack samples.** A sample takes 20 to 34 µs to build and write. Inside a CPU-bound job it
 costs more, because the sampler has to take the interpreter lock from the job's main thread:
-171 to 191 µs on Linux and 208 to 699 µs on macOS. On macOS the interval includes 0 in two
-of the three runs. That was measured with the sampler switched on and off between 0.25 s
-slices of one job, at a stack every 0.001 s, and scaled to the default rate.
-`--stack-interval 0.5` takes a fifth as many samples.
+72 to 219 µs on Linux and 39 to 377 µs on macOS. On macOS the interval includes 0 in two of
+the three runs. That was measured with the sampler switched on and off between 0.25 s slices
+of one job, at a stack every 0.001 s, and scaled to the default rate. `--stack-interval 0.5`
+takes a fifth as many samples.
 
-The CPU time of whole runs of 0.4 s changed by −0.2 to +1.0% on Linux and by +0.8 to +2.5%
+The CPU time of whole runs of 0.4 s changed by +0.2 to +0.5% on Linux and by −1.7 to +0.3%
 on macOS under `whykilled run`. The interval includes 0 in five of the six runs.
 
 **Output.** A job that prints a line per step pays more: the job's stdout becomes
@@ -490,7 +541,7 @@ line-buffered, and whykilled copies every line. `--keep-buffering` removes most 
 and risks losing the last lines in a buffer when the job is killed.
 
 **Forks.** The sampler thread stops before each `os.fork()` and starts again after it. A
-fork took 1.0 to 1.3 ms longer on Linux for that, and 15 to 16 ms longer on macOS, so a
+fork took 0.8 to 1.4 ms longer on Linux for that, and 15 to 16 ms longer on macOS, so a
 program that forks many times a second is slowed down.
 
 **Waiting for the interpreter lock.** The sampler waits for the lock like any other thread.
@@ -500,33 +551,33 @@ of them:
 
 | the job in 5 s | stacks, of 50 due | longest time without one: usual, worst | work done, against runs without the sampler |
 | --- | --- | --- | --- |
-| Linux, 1 busy thread | 45 | 0.1 s, 0.1 s | −1.6 to +0.8% |
-| Linux, 2 busy threads | 10 to 14 | 0.9 to 1.0 s, 2.1 s | −1.4 to +0.7% |
-| Linux, 3 busy threads | 8 to 9 | 0.9 to 1.4 s, 2.6 s | −1.3 to +3.0% |
-| Linux, 1 busy thread, a system call every 93 to 108 µs | 2 to 4 | 2.0 to 2.9 s, 5.0 s | −7.4 to −6.2% |
-| Linux, 1 busy thread, a system call every 10 to 11 µs | 47 to 48 | 0.1 s, 0.4 s | −1.1 to +2.1% |
-| macOS, 1 busy thread | 20 | 0.3 to 0.4 s, 0.4 s | −0.6 to +2.4% |
-| macOS, 2 busy threads | 20 | 0.4 s, 0.5 s | −2.2 to 0.0% |
-| macOS, 3 busy threads | 16 to 18 | 0.5 s, 0.7 s | −3.3 to +2.4% |
-| macOS, 1 busy thread, a system call every 99 to 107 µs | 22 to 24 | 0.3 s, 0.4 s | −5.8 to +2.0% |
-| macOS, 1 busy thread, a system call every 9 to 12 µs | 25 to 26 | 0.3 s, 0.3 s | −1.2 to +2.5% |
+| Linux, 1 busy thread | 45 | 0.1 s, 0.1 s | −0.6 to −0.2% |
+| Linux, 2 busy threads | 7 to 37 | 0.4 to 1.2 s, 2.5 s | −0.8 to −0.1% |
+| Linux, 3 busy threads | 5 to 29 | 0.4 to 1.6 s, 2.6 s | −9.2 to −0.1% |
+| Linux, 1 busy thread, a system call every 55 to 107 µs | 2 to 6 | 1.6 to 3.1 s, 4.5 s | −9.7 to −2.5% |
+| Linux, 1 busy thread, a system call every 6 to 9 µs | 49 | 0.1 s, 0.3 s | −0.5 to +0.1% |
+| macOS, 1 busy thread | 19 to 20 | 0.3 to 0.4 s, 0.4 s | −6.2 to −1.4% |
+| macOS, 2 busy threads | 20 | 0.4 s, 0.4 s | −1.8 to +0.1% |
+| macOS, 3 busy threads | 16 to 17 | 0.4 to 0.5 s, 0.6 s | −2.0 to 0.0% |
+| macOS, 1 busy thread, a system call every 89 to 93 µs | 19 to 23 | 0.3 to 0.5 s, 0.7 s | −3.1 to −1.1% |
+| macOS, 1 busy thread, a system call every 9 to 10 µs | 25 to 26 | 0.3 s, 0.3 s | −4.6 to −1.1% |
 
 Two or three busy threads hand the lock to each other, and the sampler waits longer for its
-turn. On Linux a thread that makes a short system call every 93 to 108 µs gives the lock up
+turn. On Linux a thread that makes a short system call every 55 to 107 µs gives the lock up
 for so short a time that the sampler wakes up too late, again and again. The sampler then
-got 2 to 4 of 50 stacks, in the worst run none for 5.0 s, and the job got less done.
+got 2 to 6 of 50 stacks, in the worst run none for 4.5 s, and the job got less done.
 `--stack-interval 0` runs a job without the sampler.
 
-These are the runs one by one, with the system call every 93 to 108 µs:
+These are the runs one by one, with the system call every 55 to 107 µs:
 
 | the run | stacks, of 50 due | work done |
 | --- | --- | --- |
-| Linux, AMD EPYC 9V74: [recorded/overhead-linux-1.txt] | 2 | −7.41% [−8.31%, −4.47%] |
-| Linux, AMD EPYC 7763: [recorded/overhead-linux-2.txt] | 2 | −6.74% [−8.78%, −4.12%] |
-| Linux, AMD EPYC 7763: [recorded/overhead-linux-3.txt] | 4 | −6.22% [−7.06%, −5.00%] |
-| macOS, Apple M1 (Virtual): [recorded/overhead-macos-1.txt] | 24 | −3.44% [−10.30%, +8.55%] |
-| macOS, Apple M1 (Virtual): [recorded/overhead-macos-2.txt] | 22 | −5.84% [−11.76%, +6.25%] |
-| macOS, Apple M1 (Virtual): [recorded/overhead-macos-3.txt] | 22 | +2.01% [−5.57%, +7.49%] |
+| Linux, AMD EPYC 9V45: [recorded/overhead-linux-1.txt] | 6 | −9.65% [−11.96%, −5.96%] |
+| Linux, Intel Xeon 6975P-C: [recorded/overhead-linux-2.txt] | 2 | −2.51% [−2.84%, −2.25%] |
+| Linux, INTEL XEON PLATINUM 8573C: [recorded/overhead-linux-3.txt] | 2 | −8.76% [−9.96%, −7.06%] |
+| macOS, Apple M1 (Virtual): [recorded/overhead-macos-1.txt] | 22 | −1.06% [−4.32%, −0.09%] |
+| macOS, Apple M1 (Virtual): [recorded/overhead-macos-2.txt] | 23 | −1.08% [−2.64%, +3.63%] |
+| macOS, Apple M1 (Virtual): [recorded/overhead-macos-3.txt] | 19 | −3.09% [−5.28%, +1.25%] |
 
 [README]: https://github.com/prawalpokharel/whykilled/blob/main/README.md
 [examples/pod.yaml]: https://github.com/prawalpokharel/whykilled/blob/main/examples/pod.yaml
