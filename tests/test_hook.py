@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import ast
+import itertools
+import operator
 import os
 import select
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -15,7 +18,7 @@ import pytest
 
 from conftest import USES_UP_ITS_STACK, crashes, wait_for
 from whykilled.record import load_record
-from whykilled.supervisor import HOOK_DIR, pipe_ids
+from whykilled.supervisor import HOOK_DIR, HOOK_NAME, file_ids
 
 SPIN = """
 import time
@@ -53,6 +56,7 @@ def compute_until(enough):  # two more than there are: the first can be of what 
 
 
 def hook_env(run_dir, **extra):
+    Path(run_dir, HOOK_NAME).mkdir(parents=True, exist_ok=True)  # it is there until the run ends
     env = dict(os.environ)
     env["PYTHONPATH"] = HOOK_DIR
     env["WHYKILLED_RUN_DIR"] = str(run_dir)
@@ -742,11 +746,11 @@ else:
     def make(real, getpid, parent, raise_signal, signum):
         fired = []
 
-        def call(*args):
+        def call(*args, **more):
             if getpid() != parent and not fired:
                 fired.append(True)
                 raise_signal(signum)
-            return real(*args)
+            return real(*args, **more)
 
         return call
 
@@ -1095,6 +1099,31 @@ while time.monotonic() < end:
         if path.stat().st_size
     ]
     assert starts == [1], starts
+
+
+def test_no_name_and_no_command_line_makes_the_record_too_long_to_read(tmp_path):
+    source = """
+import sys, threading, time
+
+long = "\U0001f600" * 2_000_000  # each takes 12 bytes in the record
+sys.orig_argv = sys.argv = ["job.py", "first", *["\\x01" * 10_000] * 500]
+names = {}
+exec(compile("def work():\\n    time.sleep(0.5)", "/srv/" + long, "exec"), {"time": time}, names)
+work = names["work"]
+work.__code__ = work.__code__.replace(co_name="work" + long)
+thread = threading.Thread(target=work, name="busy" + long)
+thread.start()
+thread.join()
+"""
+    done, run_dir = run_script(tmp_path, source, WHYKILLED_STACK_BYTES="2000")
+    assert (done.returncode, done.stderr) == (0, "")
+    (rec,) = load_record(run_dir).py.values()
+    assert rec.argv[:2] == ["job.py", "first"] and rec.argv[-1] == "..." and 20 < len(rec.argv) < 30
+    ((tid, name),) = [item for item in rec.names.items() if item[1] != "MainThread"]
+    ((file, func),) = {(f.file, f.func) for s in rec.samples for f in s.threads.get(tid, ())[:1]}
+    for text, start in ((name, "busy"), (file, "/srv/"), (func, "work")):
+        assert text.startswith(start + "\U0001f600") and len(text) == 4096
+    assert max(path.stat().st_size for path in run_dir.iterdir()) < 4 << 20
 
 
 def test_a_start_that_finds_no_room_is_not_made_anew_at_each_try(tmp_path):
@@ -1768,7 +1797,7 @@ def test_stdout_is_line_buffered_only_when_asked(tmp_path):
         reader, writer = os.pipe()
         proc = subprocess.Popen(
             [sys.executable, str(script)],
-            env=hook_env(run_dir, WHYKILLED_LINEBUF=pipe_ids([writer]) if asked else ""),
+            env=hook_env(run_dir, WHYKILLED_LINEBUF=file_ids([writer]) if asked else ""),
             stdout=writer,
         )
         os.close(writer)
@@ -1795,7 +1824,7 @@ def test_stdout_is_line_buffered_only_in_the_pipes_that_whykilled_reads(tmp_path
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     out, err = os.pipe(), os.pipe()
-    env = hook_env(run_dir, WHYKILLED_LINEBUF=pipe_ids([out[1], err[1]]))
+    env = hook_env(run_dir, WHYKILLED_LINEBUF=file_ids([out[1], err[1]]))
 
     def line_buffering(stdout):
         done = subprocess.run(
@@ -1889,7 +1918,7 @@ hook._STATE["sampler"].pause()
 hook._STATE["sampler"].holds.clear()
 hook._STATE["sampler"].resume()
 spin(0.5)
-shutil.rmtree(hook._STATE["home"])  # as whykilled does when the command has ended
+shutil.rmtree(hook._STATE["sign"])  # as whykilled does when the command has ended
 before = time.time()
 spin(1.0)
 pid = os.fork()
@@ -1902,15 +1931,8 @@ print(before, hook._STATE["sampler"].finished)
 
 
 def test_a_process_that_outlives_the_run_stops_writing_to_its_record(tmp_path):
-    home = tmp_path / "whykilled-hook"
-    home.mkdir()
-    (home / "sitecustomize.py").write_bytes(Path(HOOK_DIR, "sitecustomize.py").read_bytes())
     done, run_dir = run_script(
-        tmp_path,
-        OUTLIVES_THE_RUN,
-        flags=("-W", "ignore"),
-        PYTHONPATH=str(home),
-        WHYKILLED_FAULTHANDLER="1",
+        tmp_path, OUTLIVES_THE_RUN, flags=("-W", "ignore"), WHYKILLED_FAULTHANDLER="1"
     )
     assert done.returncode == 0 and done.stderr == "", done.stderr
     ended, finished = done.stdout.split()
@@ -1932,6 +1954,7 @@ def served(seconds):
         sum(range(1000))
 
 hook.RUN_CHECK = 0.1
+os.chmod(os.environ["WHYKILLED_RUN_DIR"], 0o700)  # as whykilled makes it
 os.setuid(65534)
 pid = os.fork()  # the thread starts anew, and knows the shorter time
 if pid == 0:
@@ -1939,14 +1962,71 @@ if pid == 0:
 os.waitpid(pid, 0)
 served(1.0)
 """
-    home = tmp_path / "closed" / "whykilled-hook"
-    home.mkdir(parents=True)
-    (home / "sitecustomize.py").write_bytes(Path(HOOK_DIR, "sitecustomize.py").read_bytes())
-    home.parent.chmod(0o700)
-    done, run_dir = run_script(tmp_path, source, flags=("-W", "ignore"), PYTHONPATH=str(home))
+    done, run_dir = run_script(tmp_path, source, flags=("-W", "ignore"))
     assert done.returncode == 0, done.stderr
     parent = min(load_record(run_dir).py.values(), key=lambda rec: rec.started)
     assert parent.exit_t - parent.samples[-1].t < 0.5 and "served" in funcs(parent.last)
+
+
+def test_a_process_that_starts_after_the_end_of_the_run_writes_nothing(tmp_path):
+    source = "import sys; print(sorted(sys.modules['_whykilled_hook']._STATE))"
+    run_dir = tmp_path / "run"
+    env = hook_env(run_dir, WHYKILLED_FAULTHANDLER="1")
+    (run_dir / HOOK_NAME).rmdir()
+    command = [sys.executable, "-c", source]
+    done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+    assert (done.returncode, done.stderr) == (0, "")
+    assert "sampler" not in done.stdout and list(run_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("change", "written"),
+    [
+        ((0, 0, 0), True),
+        ((1, 0, 0), True),  # as another machine sees it that shares the folder
+        ((0, 0, 1), True),  # as from another user namespace
+        ((0, 1, 0), False),  # another folder of this user
+        ((1, 0, 1), False),  # one of another user, with the same number by chance or design
+    ],
+    ids=["the same", "another device", "another owner", "another folder", "nearly the same"],
+)
+def test_the_hook_writes_only_to_the_folder_that_whykilled_made(tmp_path, change, written):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    st = run_dir.stat()
+    made = map(operator.add, (st.st_dev, st.st_ino, st.st_uid), change)
+    done, _ = run_script(
+        tmp_path,
+        "print('ran')",
+        WHYKILLED_FAULTHANDLER="1",
+        WHYKILLED_RUN_FOLDER=":".join(map(str, made)),
+    )
+    assert (done.returncode, done.stdout, done.stderr) == (0, "ran\n", "")
+    names = {path.name.rstrip("0123456789.tx") for path in run_dir.iterdir()} - {HOOK_NAME}
+    assert names == ({"py-", "fault-"} if written else set())
+
+
+def test_the_hook_follows_no_link(tmp_path):
+    # Its files have names that can be known before they are there.
+    mine = tmp_path / "mine"
+    run_dir = tmp_path / "run"
+    env = hook_env(run_dir, WHYKILLED_FAULTHANDLER="1")
+    plant = (
+        'for name in py-$$.0 py-$$.1 fault-$$.txt; do ln -s "$1" "$2/$name"; done; exec "$3" -c 0'
+    )
+    mine.write_text("mine")
+    command = ["sh", "-c", plant, "sh", str(mine), str(run_dir), sys.executable]
+    done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+    assert (done.returncode, done.stderr) == (0, "") and mine.read_text() == "mine"
+    # Nor a link in the place of the folder itself, whoever it belongs to.
+    away, instead = tmp_path / "away", tmp_path / "instead"
+    env = hook_env(instead)
+    instead.rename(away)
+    instead.symlink_to(away)
+    command = [sys.executable, "-c", "0"]
+    done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+    assert (done.returncode, done.stderr) == (0, "")
+    assert [path.name for path in away.iterdir()] == [HOOK_NAME]
 
 
 def test_a_program_that_restarts_itself_leaves_the_stacks_of_the_last_start(tmp_path):
@@ -2039,14 +2119,8 @@ def close_everything_after(name):
 
 if when == "it writes":
     close_everything_after("fstat")  # it has seen that the file is still its own
-elif when == "it writes in its thread":
-    close_everything_after("lseek")  # the same, by the position in it
 else:
-    os.closerange(3, 1024)
-    sampler.write(b"S 1.000 1=0:1\\n")
-    sampler.lost -= 1.0
-    close_everything_after("open")  # it has opened a file again, which has a low number yet
-    sampler.recover()
+    close_everything_after("lseek")  # the same, by the position in it
 try:
     if when == "it writes in its thread":
         sampler.write_and_wait(b"S 1.000 1=0:1\\n", None, 0)
@@ -2065,9 +2139,7 @@ for fd in range(3, 1024):
 """
 
 
-@pytest.mark.parametrize(
-    "when", ["it writes", "it writes in its thread", "it opens its files again"]
-)
+@pytest.mark.parametrize("when", ["it writes", "it writes in its thread"])
 def test_nothing_goes_into_a_file_that_takes_the_place_of_the_samplers(tmp_path, when):
     files = tmp_path / "files"
     files.mkdir()
@@ -2081,6 +2153,129 @@ def test_nothing_goes_into_a_file_that_takes_the_place_of_the_samplers(tmp_path,
     assert done.returncode == 0, done.stderr
     # Nothing has been written to the program's files, and they are open as it opened them.
     assert done.stdout.split() == ["bytes", "0", *map(str, range(3, 23))]
+
+
+CLOSES_EVERYTHING_AFTER_EACH_CALL = """
+import os, sys
+import _whykilled_hook as hook
+
+folder, again = sys.argv[1], sys.argv[2] == "True"
+names = {name for name in vars(hook._real) if name[0] != "_"}
+
+def recover(at):
+    # After so many calls of the hook, the program closes everything and opens files of its own.
+    calls, theirs = 0, []
+
+    def open_as(numbers):
+        found = []
+        for fd in numbers:
+            try:
+                there = os.fstat(fd)
+            except OSError:
+                continue
+            found += [(fd, n) for n, st in enumerate(theirs) if os.path.samestat(there, st)]
+        return found
+
+    def after(frame, event, function):
+        nonlocal calls
+        if event not in ("c_return", "c_exception") or function.__name__ not in names:
+            return
+        if frame.f_code.co_filename == hook._NAME:
+            calls += 1
+            if calls == at:
+                os.closerange(3, 1024)
+                for n in range(20):
+                    fd = os.open(f"{folder}/{at}-{n}", os.O_WRONLY | os.O_CREAT)
+                    theirs.append(os.fstat(fd))
+            elif calls > at and open_as(range(23, 300)):
+                # To close a second descriptor of a file drops the locks that the program has on it.
+                print(f"after call {at}: {function.__name__} has made a copy")
+
+    sampler = hook._STATE["sampler"]
+    os.closerange(3, 1024)
+    sampler.write(b"S 1.000 1=0:1\\n")
+    sampler.lost -= 1.0
+    sampler.reopened = again
+    sys.setprofile(after)
+    try:
+        sampler.recover()
+    except OSError:
+        pass  # the sampler's thread goes on after that
+    sys.setprofile(None)
+    if calls < at:
+        os._exit(1)
+    if open_as(range(3, 1024)) != [(n + 3, n) for n in range(20)]:
+        print(f"after call {at}: the program has {open_as(range(3, 1024))}")
+    for fd in range(23, 200):
+        try:
+            os.fstat(fd)
+        except OSError:
+            continue
+        print(f"after call {at}: the sampler has a file with the low number {fd}")
+    if any(os.stat(f"{folder}/{at}-{n}").st_size for n in range(20)):
+        print(f"after call {at}: something was written to a file of the program")
+    sys.stdout.flush()
+    os._exit(0)
+
+at = 1
+while True:
+    pid = os.fork()  # so each of them has a sampler and files of its own
+    if pid == 0:
+        recover(at)
+    if os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]):
+        break
+    at += 1
+print(at - 1)
+"""
+
+
+@pytest.mark.parametrize("again", [False, True], ids=["the first time", "the second time"])
+def test_a_program_may_close_everything_at_any_moment(tmp_path, again):
+    # Its own files get the numbers then that those of the sampler had a moment ago.
+    files = tmp_path / "files"
+    files.mkdir()
+    done, _ = run_script(
+        tmp_path,
+        CLOSES_EVERYTHING_AFTER_EACH_CALL,
+        str(files),
+        str(again),
+        WHYKILLED_STACK_INTERVAL="1000",
+        WHYKILLED_FAULTHANDLER="1",
+    )
+    assert (done.returncode, done.stderr) == (0, ""), done.stderr
+    *wrong, calls = done.stdout.splitlines()
+    assert wrong == [] and int(calls) > 25
+
+
+@pytest.mark.skipif(
+    not getattr(sys, "_is_gil_enabled", lambda: True)(), reason="there is no interpreter lock"
+)
+def test_the_look_at_the_mark_of_a_file_lets_no_other_thread_run():
+    # The sampler closes a file right after that look, and it must still be its own then.
+    ticks, going = 0, True
+
+    def run():
+        nonlocal ticks
+        while going:
+            ticks += 1
+            time.sleep(0)
+
+    fd = os.open(__file__, os.O_RDONLY | os.O_NONBLOCK)
+    interval = sys.getswitchinterval()
+    thread = threading.Thread(target=run)
+    try:
+        sys.setswitchinterval(1000.0)  # so it runs only when this thread gives up the lock
+        thread.start()
+        time.sleep(0.05)
+        before = ticks
+        blocking = any(map(os.get_blocking, itertools.repeat(fd, 100_000)))
+        after = ticks
+    finally:
+        going = False
+        sys.setswitchinterval(interval)
+        thread.join()
+        os.close(fd)
+    assert not blocking and 0 < before == after
 
 
 def test_samples_get_in_where_the_position_in_a_file_does_not_tell_its_end(tmp_path):
@@ -2223,8 +2418,8 @@ def work_until(done):
     while time.monotonic() < latest and not done():
         sum(range(1000))
 
-def opened(more):
-    open_files(more=more)
+def opened(again):
+    open_files(again=again)
     if not sampler.finished:
         os.closerange(3, 1024)  # before there is any sample in the new segment
 
@@ -2311,6 +2506,29 @@ deep(40)
     assert rec.names[main_tid] == "MainThread"  # the main thread is always listed first
     assert funcs(sample, main_tid) == ["deep"] * 5 and main_tid in sample.cut
     assert funcs(sample, loader_tid)[0] == "load" and loader_tid not in sample.cut
+
+
+def test_a_thread_can_have_a_name_that_is_no_text(tmp_path):
+    source = """
+import threading, time
+
+class Odd:
+    def __ne__(self, other):
+        raise SystemExit("the hook compared it")
+    __eq__ = __ne__
+
+for name in (7, Odd(), None, b"bytes", type("Text", (str,), {"__ne__": Odd.__ne__})("mine")):
+    thread = threading.Thread(target=time.sleep, args=(0.8,))
+    thread.start()  # from Python 3.14 on, this needs a name that is text
+    thread._name = name
+threading.current_thread()._name = 1.5
+time.sleep(0.8)
+"""
+    done, run_dir = run_script(tmp_path, source)
+    assert (done.returncode, done.stderr) == (0, "")
+    (rec,) = load_record(run_dir).py.values()
+    assert sorted(rec.names.values()) == ["?"] * 5 + ["MainThread"]
+    assert len([s for s in rec.samples if len(s.threads) == 6]) >= 3
 
 
 def test_faulthandler_set_by_the_program_is_left_alone(tmp_path):
@@ -2479,7 +2697,7 @@ def noted(name):
 noted("enable")
 noted("disable")
 if what == "enable, and the run ends":
-    shutil.rmtree(hook._STATE["home"])  # as whykilled does when the command has ended
+    shutil.rmtree(hook._STATE["sign"])  # as whykilled does when the command has ended
 end = time.monotonic() + 1.5
 while time.monotonic() < end:
     sum(range(1000))

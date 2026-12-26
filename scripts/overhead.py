@@ -45,8 +45,8 @@ import time
 from pathlib import Path
 
 from whykilled.probes import Probe
-from whykilled.record import RunWriter, list_runs, load_record
-from whykilled.supervisor import HOOK_DIR, pipe_ids
+from whykilled.record import HOOK_NAME, RunWriter, list_runs, load_record
+from whykilled.supervisor import HOOK_DIR, file_ids
 
 CPU_LOOP = """
 import sys, time
@@ -227,6 +227,7 @@ def plain_env() -> dict[str, str]:
 
 def hook_env(run_dir: str, interval: str, line_buffer: bool = False) -> dict[str, str]:
     env = plain_env()
+    os.makedirs(os.path.join(run_dir, HOOK_NAME), exist_ok=True)  # it shows that the run goes on
     env.update(PYTHONPATH=HOOK_DIR, WHYKILLED_RUN_DIR=run_dir, WHYKILLED_STACK_INTERVAL=interval)
     if line_buffer:
         env["WHYKILLED_LINEBUF"] = LINE_BUFFER
@@ -238,7 +239,7 @@ def run_captured(command: list[str], env: dict[str, str]) -> subprocess.Complete
     if env.get("WHYKILLED_LINEBUF") != LINE_BUFFER:
         return subprocess.run(command, env=env, capture_output=True, text=True, check=True)
     reader, writer = os.pipe()
-    env = {**env, "WHYKILLED_LINEBUF": pipe_ids([writer])}
+    env = {**env, "WHYKILLED_LINEBUF": file_ids([writer])}
     with (
         tempfile.TemporaryFile("w+") as errors,
         subprocess.Popen(command, env=env, stdout=writer, stderr=errors) as proc,
@@ -536,7 +537,7 @@ def supervisor(bench: Bench) -> None:
     time.sleep(2.5)
     probe = Probe()
     size = probe.sample(proc.pid).get("child")
-    writer = RunWriter(Path(bench.hook_dir))
+    writer = RunWriter(Path(tempfile.mkdtemp(dir=Path(bench.hook_dir).parent)))
     costs = []
     for _ in range(5):
         start = time.process_time()

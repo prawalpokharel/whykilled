@@ -3,7 +3,8 @@
 `whykilled run` copies this file into the run's record directory and puts that copy
 first on PYTHONPATH, so every Python interpreter started under it imports this module
 as `sitecustomize`, and any bytecode cache it writes goes into the record, not into
-the installed package. The module then
+the installed package. On macOS, and where another user could put something else in the
+place of the copy, it is the installed file that goes there. The module then
 
   1. takes its own directory off sys.path and imports the `sitecustomize` that
      would have loaded without it, so an existing one keeps working;
@@ -38,9 +39,10 @@ Every Python process of the job pays for what this module imports, so it uses on
 that are built into the interpreter. It keeps to syntax that Python 3.7 accepts, runs in
 the main interpreter only and does nothing when WHYKILLED_RUN_DIR is unset.
 
-A process that the job leaves running in the background can outlive the run. whykilled
-deletes this copy of the module at the end of the run, so the processes started after that
-do without it, and the thread in an older one ends when it finds the copy gone.
+A process that the job leaves running in the background can outlive the run. At the end of
+the run whykilled deletes the folder in the record that the copy of this module is in, or
+would be in. A process started after that does without the module, or the module does nothing
+in it, and the thread in an older one ends when it finds the folder gone.
 
 Record format, one record per line:
 
@@ -73,12 +75,15 @@ from _functools import partial
 from _operator import attrgetter, itemgetter, methodcaller, not_
 from itertools import accumulate, chain, compress, count, filterfalse, repeat, starmap, takewhile
 
+SIGN = "whykilled-hook"  # the folder in the record that is there until the run ends
 RUN_CHECK = 5.0  # seconds between looks whether the run has ended
 PROFILE_CHECK = 0.1  # and whether a profile has
 HIGH_FD = 250  # bash uses 255, and macOS allows no number above that by default
 NO_FD = 2147483646  # no file ever has this number, and faulthandler takes it for one
 UNKNOWN = float("-inf")  # it stays that, whatever is added
 REOPEN = 1.0  # seconds after which a program that closed our files is done with that
+ARGV_MOST = 256 << 10  # characters of a command line in the record,
+NAME_MOST = 4096  # and of the name of a thread, a file or a function
 PROFILER = "profiler"
 _STATE = {}
 
@@ -106,11 +111,13 @@ class _real(object):
     dup2 = os.dup2
     fstat = os.fstat
     ftruncate = os.ftruncate
+    get_blocking = os.get_blocking
     getpid = os.getpid
     getppid = os.getppid
     lseek = os.lseek
     open = os.open
     read = os.read
+    set_blocking = os.set_blocking
     stat = os.stat
     sysconf = os.sysconf
     write = os.write
@@ -170,7 +177,10 @@ def _chain(hook_dir):
 
 
 def _open(path, more=0):
-    """Open a file of the record for appending. Returns (descriptor, device, inode).
+    """Make a file of the record, open for appending. Returns (descriptor, device, inode).
+
+    It is opened in the folder that whykilled made. Another user who can write around that one
+    may have moved it away, and put a link to any folder of this user in its place.
 
     The descriptor gets a high number, which no file of the program gets. A program can
     close all descriptors, as daemonising code does, and open files of its own. Those take
@@ -178,34 +188,34 @@ def _open(path, more=0):
     its own file a moment ago. A program can also run without stdout, for example (`>&-`),
     and what it prints all the same, to the number 1, must not end up in the record.
     """
-    low = fd = _real.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | more, 0o644)
-    st = None
+    path, name = os.path.split(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | more
+    # What the files are is asked by name. By the time that a descriptor could tell, it can be
+    # one of the program, if that runs.
+    there = _real.stat(path, follow_symlinks=False)
+    if not _made_by_whykilled(there):
+        raise OSError("%s is not the folder that whykilled made" % (path,))
+    folder = _real.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    low = fd = st = None
     try:
-        # Not of the descriptor: by now `low` can be a file of the program, if that runs.
-        st = _real.stat(path)
-        for number in range(_highest(), low, -1):
-            try:
-                there = _real.fstat(number)
-            except OSError as exc:
-                if _from_program(exc):  # a handler's, which says nothing about the number
-                    raise
-            else:
-                if (there.st_dev, there.st_ino) != (st.st_dev, st.st_ino):
-                    continue
-                # A program that embeds Python has ended an interpreter, which left this open.
-            fd = number
-            _real.dup2(low, fd, False)
-            break
+        if not _owned(folder, there.st_dev, there.st_ino):
+            raise OSError("%s was closed, or replaced" % (path,))
+        low = fd = _real.open(name, flags, 0o644, dir_fd=folder)
+        st = _real.stat(name, dir_fd=folder, follow_symlinks=False)
+        _close([(folder, there.st_dev, there.st_ino)])
+        fd = _high(low, st.st_dev, st.st_ino)
         if fd != low:
+            _real.dup2(low, fd, False)
             _close([(low, st.st_dev, st.st_ino)])
             if not _owned(fd, st.st_dev, st.st_ino):
                 _real.close(fd)
     except BaseException as exc:
         # A signal handler of the program raised, say. What was opened here is not left open.
         try:
+            _close([(folder, there.st_dev, there.st_ino)])
             if st is not None:
                 _close([(fd, st.st_dev, st.st_ino), (low, st.st_dev, st.st_ino)])
-            elif _from_program(exc) or not isinstance(exc, Exception):
+            elif low is not None and (_from_program(exc) or not isinstance(exc, Exception)):
                 # Handlers run in the main thread, where this module opens files only as the
                 # program starts and in a child just after fork(): `low` is still ours.
                 _real.close(low)
@@ -213,6 +223,71 @@ def _open(path, more=0):
             pass  # what the program gets is what was raised first
         raise
     return fd, st.st_dev, st.st_ino
+
+
+def _open_again(path, dev, ino):
+    """The same in the sampler's thread, for a file that the program has closed.
+
+    The program runs on meanwhile. When it closes every descriptor once more, a file of its own
+    can get the number that the one from here has for a moment. No look by fstat() is good for
+    long enough then: it lets the program run before it returns. So the file is opened with a mark
+    that hardly any other has. O_NONBLOCK means nothing for a regular file.
+    """
+    there = _real.stat(path, follow_symlinks=False)
+    if (there.st_dev, there.st_ino) != (dev, ino):
+        raise OSError("%s is not the file that it was" % (path,))
+    low = _real.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+    fd = _high(low, dev, ino)
+    if fd != low:
+        copied = _if_marked(low, _real.dup2, low, fd, False)
+        if _owned(low, dev, ino):
+            _if_marked(low, _real.close, low)
+        if copied:
+            if _owned(fd, dev, ino):
+                _real.set_blocking(fd, True)
+            else:
+                _real.close(fd)
+    return fd, dev, ino
+
+
+def _if_marked(fd, function, *args):
+    """Call the function if this descriptor has the mark of _open_again(). Returns a list with the
+    answer, or an empty one.
+
+    get_blocking() keeps the interpreter lock, and all of this is one go of C code. So the program
+    does not run between the look and the call.
+    """
+    marked = map(not_, map(_real.get_blocking, (fd,)))
+    try:
+        return list(starmap(function, compress((args,), marked)))
+    except OSError:  # the program has closed it
+        return []
+
+
+def _high(low, dev, ino):
+    """The number that a file which has just been opened as `low` is to get. When there is none
+    that is free, it is `low`."""
+    for number in range(_highest(), low, -1):
+        try:
+            used = _real.fstat(number)
+        except OSError as exc:
+            if _from_program(exc):  # a handler's, which says nothing about the number
+                raise
+            return number
+        if (used.st_dev, used.st_ino) == (dev, ino):
+            return number  # a program that embeds Python has ended an interpreter, which left it
+    return low
+
+
+def _made_by_whykilled(there):
+    """Is this the folder that whykilled made for the run? On another machine that shares it the
+    device can have another number, and in another user namespace its owner. No other user can
+    make a folder that belongs to this one."""
+    made = _STATE.get("made")
+    if made is None:
+        return True
+    device, inode, owner = made
+    return inode == there.st_ino and (device == there.st_dev or owner == there.st_uid)
 
 
 def _highest():
@@ -288,6 +363,17 @@ def _json(value):
             code -= 0x10000
             out.append("\\u%04x\\u%04x" % (0xD800 + (code >> 10), 0xDC00 + (code & 0x3FF)))
     return '"' + "".join(out) + '"'
+
+
+def _shortened(argv):
+    """A command line as it goes into the record: "..." stands for the end of a very long one. A
+    file of the record that is too long is not read."""
+    left = ARGV_MOST
+    for number, text in enumerate(argv):
+        left -= len(text) + 1
+        if left < 0:
+            return argv[:number] + ["..."]
+    return argv
 
 
 def _every_signal():
@@ -552,6 +638,7 @@ class _Sampler(object):
         self.born = round(_real.time(), 3)  # tells it from one before an os.execv()
         self.start_ticks = _start_ticks()
         self.files = ()  # both files of the ring, as _open() returns them
+        self.known = ()  # the device and the inode of each
         self.file = None  # the one that is written to now
         self.lost = None  # when it turned out that the program has closed them
         self.reopened = False  # after that
@@ -580,8 +667,8 @@ class _Sampler(object):
         gil = getattr(sys, "_is_gil_enabled", None)
         self.blind = gil is not None and not gil()
 
-    def open_files(self, more=os.O_TRUNC):
-        """Open both files of the ring, and begin a segment.
+    def open_files(self, again=False):
+        """Open both files of the ring, and begin a segment. `again`: see recover().
 
         They stay open, so nothing is opened in the midst of the program's work: a new file
         has a low number for a moment (see _open). Here the program has not begun, or it has
@@ -590,7 +677,11 @@ class _Sampler(object):
         self.files = ()
         for which in (0, 1):
             path = os.path.join(self.run_dir, "py-%d.%d" % (self.pid, which))
-            self.files += (_open(path, more),)
+            if again:
+                self.files += (_open_again(path, *self.known[which]),)
+            else:
+                self.files += (_open(path, os.O_TRUNC),)
+        self.known = tuple(file[1:] for file in self.files)
         try:
             self.next_segment()
         except OSError as exc:  # no room on the disk, so far
@@ -640,7 +731,7 @@ class _Sampler(object):
             # Made again only when the program has changed them. A long command line takes
             # milliseconds, and a start that found no room is tried again at each sample.
             rest = {
-                "argv": argv,
+                "argv": _shortened(argv),
                 "exe": sys.executable,
                 "py": "%d.%d.%d" % tuple(sys.version_info[:3]),
             }
@@ -738,7 +829,7 @@ class _Sampler(object):
             # latest stacks are in the other one.
             self.seq -= 1
         try:
-            self.open_files(more=0)  # the last segment stays: it has the latest stacks so far
+            self.open_files(again=True)  # the last segment stays: it has the latest stacks
             if again:
                 self.note("closed")
         finally:
@@ -747,7 +838,7 @@ class _Sampler(object):
                 _fault_end()
         if again:
             return False
-        _fault_setup(self.run_dir)
+        _fault_setup(self.run_dir, again=True)
         return self.lost is None
 
     def note(self, reason):
@@ -819,11 +910,11 @@ class _Sampler(object):
                 start += 1  # it waits in this module, for a fork or at the exit
             if start == len(stack):
                 continue
-            if name is None:
+            if type(name) is not str:  # none, or what a program has put there
                 name = "MainThread" if tid == main else "?"
             if names.get(tid) != name:
                 names[tid] = name
-                out.append("T " + _json([tid, name]) + "\n")
+                out.append("T " + _json([tid, name[:NAME_MOST]]) + "\n")
             segs = []
             for code, line in stack[start : start + max_depth]:
                 ent = codes.get(id(code))
@@ -832,8 +923,8 @@ class _Sampler(object):
                     self.next_id = cid + 1
                     # Holding the code object keeps its id() from being reused.
                     ent = codes[id(code)] = (code, str(cid))
-                    where = [cid, code.co_filename, code.co_name, code.co_firstlineno]
-                    out.append("C " + _json(where) + "\n")
+                    file, func = code.co_filename[:NAME_MOST], code.co_name[:NAME_MOST]
+                    out.append("C " + _json([cid, file, func, code.co_firstlineno]) + "\n")
                 segs.append(ent[1] + ":" + str(line or 0))
             if len(stack) > start + max_depth:
                 segs.append("+")
@@ -874,7 +965,7 @@ class _Sampler(object):
                 if now >= look:
                     look = now + RUN_CHECK
                     # access() makes no object, as stat() does, but it does not say why it failed.
-                    there = _meanwhile(starmap(_real.access, ((_STATE["home"], os.F_OK),)))
+                    there = _meanwhile(starmap(_real.access, ((_STATE["sign"], os.F_OK),)))
                     if there == [[False]] and _run_over():
                         self.finished = True
                         return
@@ -1014,10 +1105,9 @@ def _wait_gone(tid, patience=10.0):
 
 
 def _run_over():
-    """Has the run ended that this process was started in? whykilled then deletes the folder
-    of this module's copy."""
+    """Has the run ended that this process was started in?"""
     try:
-        _real.stat(_STATE["home"])
+        _real.stat(_STATE["sign"])
     except OSError as exc:
         if _from_program(exc):
             raise
@@ -1348,8 +1438,9 @@ def _fault_enable(stream):
     _STATE["fault_stack"] = faulthandler.is_enabled()
 
 
-def _fault_setup(run_dir, forked=False):
-    """Send faulthandler's crash tracebacks to fault-<pid>.txt, unless the program set it up."""
+def _fault_setup(run_dir, forked=False, again=False):
+    """Send faulthandler's crash tracebacks to fault-<pid>.txt, unless the program set it up.
+    `forked`: in a child of the program. `again`: in the sampler's thread, see recover()."""
     if not _STATE.get("fault_wanted"):
         return
     try:
@@ -1357,6 +1448,8 @@ def _fault_setup(run_dir, forked=False):
 
         stream, file = _STATE.get("fault") or (None, None)
         if stream is None:
+            if again:
+                return  # there was none
             taken = faulthandler.is_enabled()
         else:
             taken = stream() is None
@@ -1370,7 +1463,8 @@ def _fault_setup(run_dir, forked=False):
         # it is enabled already, enable() only changes the file. A disable() before that would
         # put back what SIGABRT and the like did at the start of the program, which may have
         # set a handler of its own since.
-        old, file = file, _open(os.path.join(run_dir, "fault-%d.txt" % _real.getpid()))
+        old, path = file, os.path.join(run_dir, "fault-%d.txt" % _real.getpid())
+        file = _open_again(path, *old[1:]) if again else _open(path)
         stream = _FaultFile(file[0])
         _STATE["fault"] = (_weakref.ref(stream), file)
         _fault_enable(stream)
@@ -1436,17 +1530,21 @@ def _main_interpreter():
     return True
 
 
-def _start(run_dir, home):
+def _start(run_dir):
     if _STATE.get("started"):
         return
     _STATE["started"] = True
+    _STATE["sign"] = os.path.join(run_dir, SIGN)
+    if _run_over():
+        return
     env = os.environ
+    made = env.get("WHYKILLED_RUN_FOLDER")  # its device, inode and owner
+    _STATE["made"] = [int(number) for number in made.split(":")] if made else None
     pipes = env.get("WHYKILLED_LINEBUF", "").split()
     if pipes:
         _line_buffer(pipes)
     if not _main_interpreter():
         return
-    _STATE["home"] = home
     _STATE["fault_wanted"] = env.get("WHYKILLED_FAULTHANDLER") == "1"
     _fault_setup(run_dir)
     interval = _number("WHYKILLED_STACK_INTERVAL", "0.1", 0.0)
@@ -1490,7 +1588,7 @@ def _boot(hook_dir):
         run_dir = os.environ.get("WHYKILLED_RUN_DIR")
         if run_dir:
             try:
-                _start(run_dir, hook_dir)
+                _start(run_dir)
             except Exception as exc:
                 _debug("not started: %r" % (exc,))
 

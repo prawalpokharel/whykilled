@@ -72,20 +72,25 @@ from .process import (
 )
 from .record import (
     FORMAT_VERSION,
+    HOOK_NAME,
+    READ_MOST,
     RunWriter,
     base_dir,
     clean_text,
+    closed_to_others,
     fallback_dir,
     new_run_dir,
+    open_regular,
     pid_alive,
     private_dir,
     prune_runs,
+    remove_hook,
+    shortened,
 )
 from .sink import Sink, is_pipe, wait_ready
 from .witness import Witnesses
 
 HOOK_DIR = str(Path(__file__).resolve().parent / "_hook")
-HOOK_NAME = "whykilled-hook"  # the hook's copy in each run directory, and on PYTHONPATH
 # What whykilled passes on: the signals that people, timers, batch systems and container
 # runtimes send to a job.
 FORWARDED = (
@@ -107,7 +112,7 @@ STALL = 2.0  # seconds a reader may take nothing before a stopped job stops wait
 PIPE_MAX = 1 << 20  # bytes: the most that a pipe holds
 OUTPUT_LOST = 125  # exit code when all went well but for output that could not be written
 # More than whykilled ever has open beside stdin, stdout, stderr and the files of a Probe.
-FILES = 21
+FILES = 22
 # Bytes of memory that are given back when a stop signal comes, before anything else. systemd
 # sends one to all processes of a unit when the kernel has killed one of them for memory. The
 # memory of that process is not free yet, and when whykilled asks for some at that moment, the
@@ -176,6 +181,11 @@ class _Gpu:
     reported: bool = False  # a "gpu" event already says why there are no readings
 
 
+NOT_IN_PLACE = (
+    "\nwhykilled: the folder of the record was moved, replaced or deleted during the run\n"
+)
+
+
 def _warn(text: str) -> None:
     """Print a message to stderr, if whykilled has one."""
     if sys.stderr is not None:
@@ -198,20 +208,29 @@ def _set_winsize(fd: int, size: bytes | None) -> None:
         pass
 
 
-def install_hook(run_dir: Path) -> str | None:
-    """Copy the hook into the run directory. Return the directory for PYTHONPATH, or None if
-    there is none that it could hold.
+def install_hook(run_dir: Path, folder: int) -> str | None:
+    """Copy the hook into the run directory, which is open as `folder`. Return the directory for
+    PYTHONPATH, or None if there is none that it could hold.
 
     The copy keeps the time stamp of the source, so the bytecode compiled when whykilled
     was installed stays valid for it, and is copied along: the job does not compile the
     hook again on every run. Bytecode that an interpreter of another version writes next
     to the copy belongs to the record and goes when the run is pruned.
+
+    Every Python process of the job runs what is in that directory. Where another user could
+    put something else in the place of the copy, the job gets the hook from where whykilled is
+    installed: who can write there runs code with whykilled already. On macOS it always does.
+    Access control lists, and disks without owners, let others write there where owner and mode
+    do not show it.
     """
     source = os.path.join(HOOK_DIR, "sitecustomize.py")
     if not os.path.isfile(source) or os.pathsep in str(run_dir):
         return None
+    os.mkdir(HOOK_NAME, 0o700, dir_fd=folder)
     target = run_dir / HOOK_NAME
-    target.mkdir(mode=0o700)
+    safe = sys.platform != "darwin" and closed_to_others(target)
+    if not safe or not os.path.samestat(os.stat(target.parent), os.fstat(folder)):
+        return None if os.pathsep in HOOK_DIR else HOOK_DIR
     shutil.copy2(source, target / "sitecustomize.py")
     try:
         compiled = sorted(Path(HOOK_DIR, "__pycache__").glob("sitecustomize.*.pyc"))
@@ -225,22 +244,27 @@ def install_hook(run_dir: Path) -> str | None:
 
 
 def _is_hook_entry(entry: str) -> bool:
-    return entry == HOOK_DIR or os.path.basename(os.path.normpath(entry)) == HOOK_NAME
+    """Is this folder of PYTHONPATH from a whykilled, perhaps from one installed elsewhere?"""
+    return os.path.normpath(entry).endswith((f"/{HOOK_NAME}", "/whykilled/_hook"))
 
 
 # What Python makes of LC_CTYPE in its own environment when the locale is C (PEP 538).
 COERCED = ("C.UTF-8", "C.utf8", "UTF-8")
 
 
-def pipe_ids(fds: list[int]) -> str:
-    """What tells these pipes from the others that a process of the job can have as its stdout."""
+def file_ids(fds: list[int]) -> str:
+    """What tells these open files from all others, as for a process of the job that has a pipe as
+    its stdout."""
     found = [os.fstat(fd) for fd in fds]
-    return " ".join(f"{pipe.st_dev}:{pipe.st_ino}" for pipe in found)
+    return " ".join(f"{file.st_dev}:{file.st_ino}" for file in found)
 
 
-def child_env(opts: Options, run_dir: Path, pipes: str, hook_dir: str | None) -> dict[str, str]:
+def child_env(
+    opts: Options, run_dir: Path, folder: int, pipes: str, hook_dir: str | None
+) -> dict[str, str]:
     """The command's environment: the one that whykilled was started with, plus what makes
-    Python processes load the hook. `pipes`: those in which Python is to write line by line."""
+    Python processes load the hook. `folder`: the descriptor of run_dir. `pipes`: those in which
+    Python is to write line by line."""
     env = dict(os.environ)
     if env.get("LC_CTYPE") in COERCED:
         with contextlib.suppress(OSError):
@@ -257,6 +281,8 @@ def child_env(opts: Options, run_dir: Path, pipes: str, hook_dir: str | None) ->
     parts = [p for p in existing.split(os.pathsep) if not _is_hook_entry(p)] if existing else []
     env["PYTHONPATH"] = os.pathsep.join([hook_dir, *parts])
     env["WHYKILLED_RUN_DIR"] = str(run_dir)
+    made = os.fstat(folder)
+    env["WHYKILLED_RUN_FOLDER"] = f"{made.st_dev}:{made.st_ino}:{made.st_uid}"
     env["WHYKILLED_STACK_INTERVAL"] = repr(max(0.0, float(opts.stack_interval)))
     env["WHYKILLED_FAULTHANDLER"] = "1" if opts.faulthandler else "0"
     env["WHYKILLED_LINEBUF"] = pipes
@@ -1199,11 +1225,11 @@ class Supervisor:
 
     def _holds_stacks(self, files: list[str]) -> bool:
         """Do the files of a Python process tell more than that it was started?"""
-        assert self.run_dir is not None
+        assert self.writer is not None
         for name in files:
-            with open(self.run_dir / name, "rb") as fh:
+            with open(open_regular(name, folder=self.writer.folder), "rb") as fh:
                 if name.startswith("py-"):
-                    fh.readline()  # who the process was
+                    fh.readline(READ_MOST)  # who the process was
                 if fh.read(1) not in (b"", b"X"):  # X: when it exited
                     return True
         return False
@@ -1214,10 +1240,11 @@ class Supervisor:
         A job can start Python processes by the thousand. Those that ended before their
         first sample go sooner, and do not count among the ones to keep.
         """
-        assert self.run_dir is not None
+        assert self.writer is not None
+        folder = self.writer.folder
         groups: dict[int, list[str]] = {}
         try:
-            names = os.listdir(self.run_dir)
+            names = os.listdir(folder)
         except OSError:
             return
         for name in names:
@@ -1231,7 +1258,7 @@ class Supervisor:
             if pid == self.child_pid or pid_alive(pid):
                 continue
             try:
-                newest = max(os.path.getmtime(self.run_dir / f) for f in files)
+                newest = max(os.stat(name, dir_fd=folder).st_mtime for name in files)
                 group, age = (useful, 10.0) if self._holds_stacks(files) else (empty, 2.0)
             except OSError:
                 continue
@@ -1242,7 +1269,7 @@ class Supervisor:
             for _mtime, files in group[KEEP_DEAD_PROCESSES:]:
                 for name in files:
                     with contextlib.suppress(OSError):
-                        os.unlink(self.run_dir / name)
+                        os.unlink(name, dir_fd=folder)
 
     def _loop(self) -> None:
         next_sample = time.monotonic()
@@ -1306,8 +1333,9 @@ class Supervisor:
         if self.exit_t is not None and self.started is not None:
             self._gpu_at_end(self.exit_t - self.started)
         self._gc()
-        if self.hook_dir is not None:  # a process that runs on is no longer part of the run
-            shutil.rmtree(self.hook_dir, ignore_errors=True)
+        # A process that runs on is no longer part of the run. The hook in it looks for this.
+        with contextlib.suppress(OSError):
+            remove_hook(self.writer.folder)
         self.writer.event("end", crashed=self._crashed())
         if code == 0 and self.lost:
             return OUTPUT_LOST  # the command might have noticed, and failed for it
@@ -1315,41 +1343,51 @@ class Supervisor:
 
     def _crashed(self) -> list[int]:
         """The Python processes of the job that left a crash traceback."""
-        assert self.run_dir is not None
+        assert self.writer is not None
+        folder = self.writer.folder
         found = []
-        for path in self.run_dir.glob("fault-*.txt"):
-            with contextlib.suppress(OSError, ValueError):
-                if path.stat().st_size:
-                    found.append(int(path.stem.partition("-")[2]))
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            return []
+        for name in names:
+            match = re.fullmatch(r"fault-(\d+)\.txt", name)
+            with contextlib.suppress(OSError):
+                if match and os.stat(name, dir_fd=folder).st_size:
+                    found.append(int(match.group(1)))
         return sorted(found)
 
     # --------------------------------------------------------------------------- run
 
     def _make_run(self, base: Path) -> None:
-        prune_runs(base, max(1, self.opts.keep) - 1)
+        keep = max(1, self.opts.keep)
+        with contextlib.suppress(Exception):  # no old record keeps the command from starting
+            prune_runs(base, keep - 1)
         run_dir = new_run_dir(base)
-        writer = None
+        writer = RunWriter(run_dir)
         try:
-            writer = RunWriter(run_dir)
             # A first meta.json at once: it marks the directory as whykilled's own, and as
             # one that is in use.
             self.identity = {
                 "format": FORMAT_VERSION,
                 "whykilled": __version__,
                 "id": run_dir.name,
-                "argv": list(self.opts.argv),
+                "dir": str(base),
+                "argv": shortened(self.opts.argv),
                 "supervisor_pid": os.getpid(),
                 "supervisor_start": process_start(os.getpid()),
                 **pid_space(),
             }
             writer.write_meta(self.identity, strict=True)
-            hook_dir = install_hook(run_dir)
+            hook_dir = install_hook(run_dir, writer.folder)
         except OSError:
-            if writer is not None:
-                writer.close()
-            shutil.rmtree(run_dir, ignore_errors=True)
+            writer.discard()
             raise
         self.run_dir, self.writer, self.hook_dir = run_dir, writer, hook_dir
+        owner = os.fstat(writer.folder).st_uid
+        if owner != os.geteuid():  # as that of root's files on a network share can be
+            with contextlib.suppress(Exception):
+                prune_runs(base, keep, owner)
 
     def _open_record(self) -> bool:
         """Create the run directory: in the usual place, else in the temporary directory."""
@@ -1433,8 +1471,8 @@ class Supervisor:
         for note in self.probe.notes:
             self._note(note)
         out_fd, err_fd, close_after, modes = self._setup_capture()
-        pipes = pipe_ids(close_after) if opts.line_buffer else ""
-        env = child_env(opts, self.run_dir, pipes, self.hook_dir)
+        pipes = file_ids(close_after) if opts.line_buffer else ""
+        env = child_env(opts, self.run_dir, self.writer.folder, pipes, self.hook_dir)
         stacks = "WHYKILLED_RUN_DIR" in env and opts.stack_interval > 0
         gpu_tool = self.gpu_tool = self._start_gpu()
         log = self.probe.kernel_log
@@ -1459,6 +1497,7 @@ class Supervisor:
             "line_buffer": bool(pipes),
             "faulthandler": bool(opts.faulthandler and "WHYKILLED_RUN_DIR" in env),
             "no_hook": "colon" if colon else None,
+            "hook": self.hook_dir,
             "mem_kind": self.probe.mem_kind,
             "cgroup": self.probe.cgroup.describe() if self.probe.cgroup else None,
             "kernel_log": None if log is None else ("readable" if log.readable else log.error),
@@ -1500,8 +1539,7 @@ class Supervisor:
                 )
             except OSError as exc:
                 _warn(f"cannot run {opts.argv[0]!r}: {exc.strerror or exc}")
-                self.writer.close()
-                shutil.rmtree(self.run_dir, ignore_errors=True)
+                self.writer.discard()
                 return 127 if exc.errno == errno.ENOENT else 126
             finally:
                 for fd in close_after:
@@ -1561,7 +1599,7 @@ class Supervisor:
 
         assert self.run_dir is not None
         try:
-            record = load_record(self.run_dir)
+            record = load_record(self.run_dir, self.writer.folder, every=False)
             diagnosis = classify(record)
             if self.opts.quiet or diagnosis.cause in ("ok", "stopped", "exit-code"):
                 text = "" if self.opts.quiet else one_line(record, diagnosis)
@@ -1573,6 +1611,8 @@ class Supervisor:
                     )
             else:
                 text = render(record, diagnosis, footer=True, lines=REPORT_LINES)
+            if text and not self._in_place():
+                text = text.rstrip("\n") + NOT_IN_PLACE
             if text:
                 self._tell("\n" + text.rstrip("\n") + "\n")
         except Exception as exc:  # the job's exit code matters more than our report
@@ -1580,6 +1620,15 @@ class Supervisor:
                 _warn(f"could not write the report: {exc!r}")
             except Exception:
                 pass  # stderr is gone too, as after a hangup
+
+    def _in_place(self) -> bool:
+        """Does the path of the record still lead to the folder that whykilled made?"""
+        assert self.run_dir is not None
+        try:
+            there = os.stat(self.run_dir, follow_symlinks=False)
+        except OSError:
+            return False
+        return os.path.samestat(there, os.fstat(self.writer.folder))
 
     def _tell(self, text: str) -> None:
         """Write the report to stderr. When the job was killed or asked to stop, a reader

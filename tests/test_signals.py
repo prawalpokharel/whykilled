@@ -300,6 +300,68 @@ def test_where_the_job_outlives_whykilled_why_says_so(base, tmp_path):
         os.kill(job, signal.SIGKILL)
 
 
+# A command with a worker, which goes on when the command is gone. It looks ten times a second
+# whether the run has ended, and not every 5 seconds.
+WITH_A_WORKER = """
+import os, subprocess, sys, time
+import _whykilled_hook as hook
+
+if sys.argv[2:] != ["worker"]:
+    worker = subprocess.Popen([sys.executable, *sys.argv, "worker"], start_new_session=True)
+    print("worker", worker.pid, flush=True)
+    worker.wait()
+    sys.exit()
+hook.RUN_CHECK = 0.1
+sampler = hook._STATE["sampler"]
+sampler.holds[0] = True  # start its thread anew, so that it knows that
+sampler.pause()
+sampler.holds.clear()
+sampler.resume()
+command = os.getppid()
+with open(sys.argv[1], "w", buffering=1) as out:
+    while os.getppid() == command:
+        time.sleep(0.02)
+    later = "import os, time; time.sleep(0.5); print(os.getpid())"
+    later = subprocess.run([sys.executable, "-c", later], stdout=subprocess.PIPE, text=True)
+    print("later", later.stdout, file=out)
+    while not sampler.finished:
+        time.sleep(0.02)
+    print("finished", file=out)
+"""
+
+
+def test_what_outlives_a_killed_whykilled_is_sampled_until_its_record_is_deleted(base, tmp_path):
+    said = tmp_path / "said"
+    job = [PY, script(tmp_path, WITH_A_WORKER), str(said)]
+    proc = start_cli("run", "--", *job, base=base, start_new_session=True)
+    worker = int(read_line(proc, "worker "))
+    try:
+        wait_for(said.exists)
+        os.kill(proc.pid, signal.SIGKILL)
+        killed = time.time()
+        proc.wait(timeout=60)
+        [run] = list_runs(base)
+
+        def sampled_on(pid: int, until: float) -> bool:
+            record = load_record(run).py.get(pid)
+            return bool(record and record.samples and record.samples[-1].t > until)
+
+        wait_for(lambda: sampled_on(worker, killed + 1.5))
+        # So is what starts later.
+        later = int(wait_for(lambda: said.read_text().partition("later ")[2]))
+        assert sampled_on(later, killed)
+        report = why_json(base)
+        assert report["cause"] == "supervisor-gone", report["summary"]
+        assert f"a Python process of the job is still running as pid {worker}" in report["summary"]
+        assert "finished" not in said.read_text()
+        shutil.rmtree(run, ignore_errors=True)
+        wait_for(lambda: "finished" in said.read_text())
+        assert not list_runs(base)
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(worker, signal.SIGKILL)
+
+
 # ------------------------------------------------- who in the job gets a signal, and how often
 
 # A command with a child process of its own. Each counts the SIGUSR1 it gets.

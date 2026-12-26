@@ -329,6 +329,35 @@ def test_exit_code_137_long_after_a_worker_was_oom_killed_is_another_kill():
     assert ended(b, 29.2, code=137).cause == "term-then-kill"
 
 
+def test_processes_whose_stacks_were_not_read_are_of_the_job_too():
+    # The kernel log names one that no sample shows, because it held little memory.
+    b = RecordBuilder(kernel_log="readable", cgroup=None, argv=("sh", "train.sh"))
+    b.baseline(host=ROOMY)
+    steady(b, cgroup=False)
+    b.kmsg(10.25, "Out of memory: Killed process 777 (python) total-vm:9kB, anon-rss:8kB")
+    b.exit(10.3, code=137).final(host=ROOMY)
+    b.py[200] = stack_samples(200, [1.0, 10.0], ppid=100)
+    rec = b.build()
+    assert classify(rec).cause == "sigkill"
+    rec.unread = {777}
+    d = classify(rec)
+    assert d.cause == "oom-host"
+    assert "the kernel log names pid 777 (python), a process of this job" in text_of(d)
+
+
+def test_a_process_whose_parent_s_stacks_were_not_read_is_not_what_the_command_waited_for():
+    b = with_a_worker(end=29.0, argv=("sh", "train.sh"))
+    b.py[300] = stack_samples(300, [1.0, 20.0, 29.1], ppid=200)
+    causes = []
+    for unread in (set(), {200}):
+        b.events = b.events[: -3 if causes else None]
+        ended(b, 29.2, code=137)
+        rec = b.build()
+        rec.unread = unread
+        causes.append(classify(rec).cause)
+    assert causes == ["sigkill", "oom-cgroup"]
+
+
 def test_the_id_of_a_process_that_had_left_can_be_another_one_s():
     b = with_a_worker(end=20.0, argv=("sh", "train.sh"))
     b.py[555] = stack_samples(555, [1.0, 3.0], exit_t=4.0)  # and the OOM kill came at 20 s

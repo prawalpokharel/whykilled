@@ -24,6 +24,7 @@ from conftest import (
     cli,
     crashes,
     external_kill,
+    hook_of,
     read_line,
     run_cli,
     start_cli,
@@ -609,6 +610,7 @@ def test_the_job_gets_the_environment_that_whykilled_was_started_with(base, loca
 
 HOOK_VARIABLES = (
     "WHYKILLED_RUN_DIR",
+    "WHYKILLED_RUN_FOLDER",
     "WHYKILLED_STACK_INTERVAL",
     "WHYKILLED_FAULTHANDLER",
     "WHYKILLED_LINEBUF",
@@ -622,11 +624,11 @@ def test_the_job_environment_carries_the_hook_and_keeps_pythonpath(base, tmp_pat
         "hook = path.split(os.pathsep)[0] + '/sitecustomize.py'; "
         "print(hashlib.sha256(open(hook, 'rb').read()).hexdigest())"
     )
-    done = run_cli("run", "--", PY, "-c", code, base=base, env={"PYTHONPATH": str(tmp_path)})
+    env = {"PYTHONPATH": str(tmp_path), "HOME": str(tmp_path)}
+    done = run_cli("run", "--", PY, "-c", code, base=base, env=env)
     path, run_dir, digest = done.stdout.splitlines()
-    # The hook is a copy inside the record, so nothing is written next to the installed one.
-    assert path == os.pathsep.join([os.path.join(run_dir, "whykilled-hook"), str(tmp_path)])
     assert Path(run_dir) == list_runs(base)[-1]
+    assert path == os.pathsep.join([hook_of(Path(run_dir)), str(tmp_path)])
     installed = (Path(HOOK_DIR) / "sitecustomize.py").read_bytes()
     assert digest == hashlib.sha256(installed).hexdigest()
 
@@ -642,11 +644,14 @@ subprocess.Popen(["sh", "-c", service, sys.executable, sys.argv[1]])
 SAYS_WHETHER_IT_IS_SAMPLED = """
 import sys, time
 time.sleep(0.5)  # time for five samples
-print("sampled", hasattr(sys.modules.get("sitecustomize"), "_STATE"), flush=True)
+hook = sys.modules.get("_whykilled_hook")
+print("sampled", hook is not None and "sampler" in hook._STATE, flush=True)
 """
 
 
-def test_processes_that_start_after_the_end_leave_nothing_in_the_record(base, tmp_path):
+@pytest.mark.parametrize("mode", [0o700, 0o777], ids=["own folder", "shared folder"])
+def test_processes_that_start_after_the_end_leave_nothing_in_the_record(base, tmp_path, mode):
+    os.chmod(base, mode)  # which decides where the hook is loaded from
     later = script(tmp_path, SAYS_WHETHER_IT_IS_SAMPLED, "later.py")
     proc = subprocess.Popen(
         cli("run", "--", PY, script(tmp_path, STARTS_A_SERVICE), later),
@@ -772,6 +777,9 @@ def test_a_command_that_is_not_python_gets_everything_but_a_stack(base):
     done = run_cli("run", "--", "sh", "-c", "echo from sh; kill -9 $$", base=base)
     assert done.returncode == 137 and done.stdout == "from sh\n"
     assert "no Python process loaded the hook" in done.stderr
+    place = load_record(list_runs(base)[-1]).meta["hook"]
+    assert Path(place).name in ("_hook", "whykilled-hook")
+    assert f"PYTHONPATH from {place}." in " ".join(done.stderr.split())
     report = why_json(base)
     external_kill(report)
     assert report["stack"] is None

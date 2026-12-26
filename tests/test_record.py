@@ -5,6 +5,8 @@ from __future__ import annotations
 import errno
 import json
 import os
+import random
+import stat
 import subprocess
 import sys
 import time
@@ -14,6 +16,7 @@ import pytest
 
 from conftest import wait_for
 from whykilled import record
+from whykilled.classify import classify
 from whykilled.probes import pid_space
 from whykilled.record import (
     AWAY,
@@ -38,6 +41,7 @@ from whykilled.record import (
     place_of,
     prune_runs,
 )
+from whykilled.report import pick_python, render, to_json
 
 
 def test_base_dir_order_of_precedence(tmp_path, monkeypatch):
@@ -100,29 +104,29 @@ def test_new_run_dirs_are_unique_private_and_sorted_by_time(tmp_path):
     assert find_run(tmp_path / "empty", None) is None
 
 
-def test_events_and_meta_round_trip(tmp_path):
-    writer = RunWriter(tmp_path)
+def test_events_and_meta_round_trip(run_dir):
+    writer = RunWriter(run_dir)
     writer.write_meta({"argv": ["python", "x.py"], "started": 10.0})
     writer.event("spawn", t=10.5, pid=77)
     writer.event("exit", t=12.25, pid=77, signal=9, code=None)
     writer.close()
-    rec = load_record(tmp_path)
+    rec = load_record(run_dir)
     assert rec.meta["argv"] == ["python", "x.py"]
     assert rec.child_pid == 77 and rec.started == 10.0
     assert rec.exit == {"t": 12.25, "k": "exit", "pid": 77, "signal": 9, "code": None}
     assert rec.final is None and rec.last_activity() == 12.25
 
 
-def test_a_line_cut_short_by_a_kill_is_skipped(tmp_path):
-    writer = RunWriter(tmp_path)
+def test_a_line_cut_short_by_a_kill_is_skipped(run_dir):
+    writer = RunWriter(run_dir)
     writer.event("spawn", t=1.0, pid=5)
     writer.sample({"t": 2.0, "mem": 123})
     writer.close()
-    with open(tmp_path / "events.jsonl", "ab") as fh:
+    with open(run_dir / "events.jsonl", "ab") as fh:
         fh.write(b'{"t":3.0,"k":"exi')  # the writer died in the middle of this line
-    with open(tmp_path / "samples.jsonl", "ab") as fh:
+    with open(run_dir / "samples.jsonl", "ab") as fh:
         fh.write(b'{"t":4.0,"me')
-    rec = load_record(tmp_path)
+    rec = load_record(run_dir)
     assert [ev["k"] for ev in rec.events] == ["spawn"]
     assert [s["t"] for s in rec.samples] == [2.0]
 
@@ -141,9 +145,9 @@ class FullDisk:
         return self.write(fd, fits)
 
 
-def test_what_a_full_disk_has_no_room_for_is_written_later(tmp_path, monkeypatch):
-    writer = RunWriter(tmp_path)
-    assert (tmp_path / "reserve").stat().st_size == RunWriter.RESERVE
+def test_what_a_full_disk_has_no_room_for_is_written_later(run_dir, monkeypatch):
+    writer = RunWriter(run_dir)
+    assert (run_dir / "reserve").stat().st_size == RunWriter.RESERVE
     writer.event("spawn", t=1.0, pid=5)
     disk = FullDisk(20)  # 20 bytes are too few for any row
     monkeypatch.setattr(os, "write", disk)
@@ -152,14 +156,14 @@ def test_what_a_full_disk_has_no_room_for_is_written_later(tmp_path, monkeypatch
     writer.sample({"t": 2.5, "mem": 7})
     writer.out("e", b"Traceback (most recent call last):\n", 2.6)
     writer.out("e", b"OSError: [Errno 28] No space left on device\n" + b"-" * 9000 + b"\n", 2.7)
-    rec = load_record(tmp_path)
+    rec = load_record(run_dir)
     assert [ev["k"] for ev in rec.events] == ["spawn"] and not rec.samples and not rec.output
     disk.room = 100_000
     writer.use_reserve()
     writer.event("final", t=3.1)
     writer.close()
-    assert not (tmp_path / "reserve").exists()
-    rec = load_record(tmp_path)
+    assert not (run_dir / "reserve").exists()
+    rec = load_record(run_dir)
     assert [ev["k"] for ev in rec.events] == ["spawn", "signal", "exit", "final"]
     assert [sample["t"] for sample in rec.samples] == [2.5]
     assert [line.text[:34] for line in rec.output["e"]] == [
@@ -169,8 +173,8 @@ def test_what_a_full_disk_has_no_room_for_is_written_later(tmp_path, monkeypatch
     ]
 
 
-def test_a_disk_that_stays_full_keeps_the_newest_rows_within_bounds(tmp_path, monkeypatch):
-    writer = RunWriter(tmp_path, max_samples=100)
+def test_a_disk_that_stays_full_keeps_the_newest_rows_within_bounds(run_dir, monkeypatch):
+    writer = RunWriter(run_dir, max_samples=100)
     disk = FullDisk(0)
     monkeypatch.setattr(os, "write", disk)
     for i in range(5000):
@@ -184,54 +188,93 @@ def test_a_disk_that_stays_full_keeps_the_newest_rows_within_bounds(tmp_path, mo
     disk.room = RunWriter.RESERVE  # what use_reserve() gives back
     writer.use_reserve()
     writer.close()
-    rec = load_record(tmp_path)
+    rec = load_record(run_dir)
     assert rec.samples[-1]["t"] == 4999.0 and rec.events[-1]["n"] == 4999
-    numbers = [int(line.text.split()[1]) for line in rec.output["o"][1:]]
+    numbers = [int(line.text.split()[1]) for line in rec.output["o"]]
     assert numbers == list(range(numbers[0], 5000)) and len(numbers) > 200
-    assert not list(tmp_path.glob("*.tmp"))
+    assert not list(run_dir.glob("*.tmp"))
 
 
-def test_a_disk_that_is_full_when_the_output_goes_on_in_the_other_file(tmp_path, monkeypatch):
-    writer = RunWriter(tmp_path, output_bytes=40_000)
+def test_a_disk_that_is_full_when_the_output_goes_on_in_the_other_file(run_dir, monkeypatch):
+    writer = RunWriter(run_dir, output_bytes=40_000)
     disk = FullDisk(40_000)  # enough for one file, and for half of a row in the other
     monkeypatch.setattr(os, "write", disk)
     for i in range(3000):
         writer.out("o", f"line {i:04d}\n".encode(), float(i))
         if i == 2990:
             assert disk.room == 0
-            assert b"\n" not in (tmp_path / "output.1.jsonl").read_bytes()
+            assert b"\n" not in (run_dir / "output.1.jsonl").read_bytes()
             disk.room = 50_000
     writer.close()
-    numbers = [int(line.text.split()[1]) for line in load_record(tmp_path).output["o"]]
+    numbers = [int(line.text.split()[1]) for line in load_record(run_dir).output["o"]]
     assert numbers[0] == 0 and numbers[-200:] == list(range(2800, 3000))
 
 
-def test_a_row_that_lacks_only_the_end_of_its_line_is_not_written_twice(tmp_path, monkeypatch):
-    writer = RunWriter(tmp_path)
+def test_a_row_that_a_full_disk_cut_short_is_whole_in_the_other_file(run_dir, monkeypatch):
+    writer = RunWriter(run_dir, output_bytes=1000)
+    disk = FullDisk(1005 - writer.output.out.size)
+    monkeypatch.setattr(os, "write", disk)
+    for i in range(40):
+        writer.out("o", f"line {i:04d}\n".encode(), float(i))
+        if writer.failed == 1:
+            disk.room = 1 << 20
+    writer.close()
+    assert writer.failed == 1 and not (run_dir / "output.0.jsonl").read_bytes().endswith(b"\n")
+    numbers = [int(line.text.split()[1]) for line in load_record(run_dir).output["o"]]
+    assert numbers == list(range(40))
+
+
+@pytest.mark.parametrize("room", [5, 100, 4 << 10, 16 << 10, 40 << 10, 100 << 10])
+@pytest.mark.parametrize(
+    "text", ["a line of text\n" * 500, "\r" * 8191 + "\n", "\U0001f600" * 8192]
+)
+def test_a_disk_that_is_full_again_and_again_makes_no_file_too_long(
+    run_dir, monkeypatch, text, room
+):
+    # Each time there is room for so much, which can be too little for a whole line.
+    writer = RunWriter(run_dir)
+    files = [run_dir / f"output.{idx}.jsonl" for idx in (0, 1)]
+    disk = FullDisk(0)
+    monkeypatch.setattr(os, "write", disk)
+    most = 0
+    for n in range(300):
+        disk.room = room
+        writer.out("o", f"{n:03d} {text}".encode(), float(n))
+        most = max(most, *(path.stat().st_size for path in files))
+    disk.room = 1 << 20
+    writer.out("o", b"\nthe end\n", 300.0)
+    writer.close()
+    assert most <= record.OUTPUT_MOST
+    lines = load_record(run_dir).output["o"]
+    assert (lines[-1].text, lines[-1].t) == ("the end", 300.0)
+
+
+def test_a_row_that_lacks_only_the_end_of_its_line_is_not_written_twice(run_dir, monkeypatch):
+    writer = RunWriter(run_dir)
     for text, room in (("first line\n", 1000), ("second line\n", -1), ("third line\n", 1000)):
         row = len(json.dumps({"t": 1.0, "s": "o", "d": text}, separators=(",", ":")) + "\n")
         with monkeypatch.context() as patch:
             patch.setattr(os, "write", FullDisk(row + room if room < 0 else room))
             writer.out("o", text.encode(), 1.0)
     writer.close()
-    lines = [line.text for line in load_record(tmp_path).output["o"]]
+    lines = [line.text for line in load_record(run_dir).output["o"]]
     assert lines == ["first line", "second line", "third line"]
 
 
-def test_the_record_says_when_the_disk_had_no_room_for_samples(tmp_path, monkeypatch):
-    writer = RunWriter(tmp_path)
+def test_the_record_says_when_the_disk_had_no_room_for_samples(run_dir, monkeypatch):
+    writer = RunWriter(run_dir)
     disk = FullDisk(1000)
     monkeypatch.setattr(os, "write", disk)
     for t, room in ((1.0, 0), (2.0, 0), (3.0, 1000), (4.0, 1000), (5.0, 0), (6.0, 0), (7.0, 0)):
         disk.room = room
         writer.sample({"t": t, "mem": 7})
     assert writer.full == [5.0, 7.0]  # the last time, and not the one before that
-    assert load_record(tmp_path).full is None
+    assert load_record(run_dir).full is None
     disk.room = 1000
     writer.use_reserve()
     writer.event("final", t=7.1, full=writer.full)
     writer.close()
-    rec = load_record(tmp_path)
+    rec = load_record(run_dir)
     assert rec.full == (5.0, 7.0) and not rec.cut
     assert [sample["t"] for sample in rec.samples] == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
 
@@ -242,50 +285,50 @@ def test_a_full_disk_with_times_that_make_no_sense_is_dropped(tmp_path, value):
     assert load_record(tmp_path).full is None
 
 
-def test_a_stop_request_gets_into_the_record_of_a_full_disk(tmp_path, monkeypatch):
-    writer = RunWriter(tmp_path)
+def test_a_stop_request_gets_into_the_record_of_a_full_disk(run_dir, monkeypatch):
+    writer = RunWriter(run_dir)
     writer.event("spawn", t=1.0, pid=5)
     disk = FullDisk(0)
     monkeypatch.setattr(os, "write", disk)
     writer.sample({"t": 2.0})
     writer.insist()  # everything that happened is in the record: the reserve stays for the end
-    reserve = (tmp_path / "reserve").stat
+    reserve = (run_dir / "reserve").stat
     assert reserve().st_size == RunWriter.RESERVE
-    truncate = os.truncate
+    ftruncate = os.ftruncate
 
-    def room_again(path, size):
+    def room_again(fd, size):
         disk.room += reserve().st_size - size
-        truncate(path, size)
+        ftruncate(fd, size)
 
-    monkeypatch.setattr(os, "truncate", room_again)
+    monkeypatch.setattr(os, "ftruncate", room_again)
     for n in range(1, 7):
         writer.event("signal", t=2.0 + n, n=n, name="SIGTERM")
         writer.insist()
         disk.room = 0  # the job has written what room was left
-        rec = load_record(tmp_path)  # a kill can come now
+        rec = load_record(run_dir)  # a kill can come now
         if n <= 4:
             assert [ev["k"] for ev in rec.events] == ["spawn"] + ["signal"] * n
             assert reserve().st_size == RunWriter.RESERVE - n * RunWriter.URGENT
     assert len(rec.events) == 5 and reserve().st_size == RunWriter.RESERVE // 2  # for the end
     disk.room = RunWriter.RESERVE // 2  # what is left of it
     writer.use_reserve()
-    assert len(load_record(tmp_path).events) == 7
+    assert len(load_record(run_dir).events) == 7
     writer.close()
 
 
-def test_a_log_that_ends_in_the_midst_of_a_line_is_noticed(tmp_path):
-    writer = RunWriter(tmp_path)
+def test_a_log_that_ends_in_the_midst_of_a_line_is_noticed(run_dir):
+    writer = RunWriter(run_dir)
     writer.event("spawn", t=1.0, pid=5)
     writer.sample({"t": 2.0, "mem": 123})
     writer.close()
-    assert not load_record(tmp_path).cut
-    with open(tmp_path / "samples.jsonl", "ab") as fh:
+    assert not load_record(run_dir).cut
+    with open(run_dir / "samples.jsonl", "ab") as fh:
         fh.write(b'{"t":2.5,"me')
-    assert load_record(tmp_path).cut
+    assert load_record(run_dir).cut
 
 
-def test_a_failed_write_is_counted_and_not_raised(tmp_path):
-    writer = RunWriter(tmp_path)
+def test_a_failed_write_is_counted_and_not_raised(run_dir):
+    writer = RunWriter(run_dir)
     os.close(writer.events.out.fd)  # as if the disk went away
     writer.event("spawn", pid=1)
     assert writer.failed == 1
@@ -334,6 +377,177 @@ def test_the_event_log_keeps_the_last_of_very_many_lines_of_the_kernel_log(tmp_p
     assert 50 <= len(lines) <= 100 and lines == list(range(lines[0], 1000))
 
 
+def test_the_event_log_keeps_the_last_of_very_many_stops(tmp_path):
+    # `cpulimit` stops and continues a command many times a second, for as long as it runs.
+    log = EventLog(tmp_path / "events.jsonl", max_rows=100)
+    log.append({"t": 0.0, "k": "spawn", "pid": 7})
+    for n in range(1000):
+        log.append({"t": float(n), "k": "stop", "name": "SIGSTOP"})
+        log.append({"t": n + 0.5, "k": "cont"})
+    log.close()
+    rows = [json.loads(line) for line in log.path.read_text().splitlines()]
+    assert rows[0]["k"] == "spawn" and rows[-1] == {"t": 999.5, "k": "cont"}
+    assert 50 <= len(rows) <= 101
+
+
+def test_a_file_that_whykilled_cannot_have_written_is_an_error(tmp_path):
+    path = tmp_path / "events.jsonl"
+    path.write_text("{}\n" * record.LINES_MOST)
+    assert load_record(tmp_path).events == []
+    with open(path, "a") as file:
+        file.write("{}\n")
+    with pytest.raises(OSError, match="Too many lines"):
+        load_record(tmp_path)
+    path.write_text(
+        json.dumps({"t": 1.0, "k": "note", "text": ""}).ljust(record.READ_MOST - 1) + "\n"
+    )
+    assert len(load_record(tmp_path).events) == 1
+    with open(path, "a") as file:
+        file.write("\n")
+    with pytest.raises(OSError, match="File too large"):
+        load_record(tmp_path)
+
+
+def test_stacks_that_whykilled_cannot_have_written_do_not_hide_the_rest(tmp_path, monkeypatch):
+    _pool(tmp_path, {"k": "spawn", "pid": 3})
+    with open(tmp_path / "py-7.1", "w") as file:
+        file.write("\n" * (record.LINES_MOST + 1))
+    os.truncate(tmp_path / "py-8.0", record.READ_MOST + 1)
+    rec = load_record(tmp_path)
+    assert rec.unread == {7, 8} and len(rec.py) == 38
+    # To find this out takes time as well.
+    monkeypatch.setattr(record, "STACKS_MOST", record.READ_MOST)
+    assert list(load_record(tmp_path).py) == [3]
+    monkeypatch.undo()
+    # The command itself can be the one.
+    os.replace(tmp_path / "py-7.1", tmp_path / "py-3.0")
+    rec = load_record(tmp_path)
+    assert rec.unread == {3, 8} and len(rec.py) == 38
+
+
+def _of_others(monkeypatch, of_files: bool = True) -> None:
+    """Folders appear to belong to another user from now on, and files too if `of_files` is true."""
+    real = {name: getattr(os, name) for name in ("lstat", "fstat")}
+
+    def shown(name):
+        def look(what, **more):
+            st = real[name](what, **more)
+            other = of_files or stat.S_ISDIR(st.st_mode)
+            return os.stat_result((*st[:4], st.st_uid + other, *st[5:]))
+
+        return look
+
+    for name in real:
+        monkeypatch.setattr(os, name, shown(name))
+
+
+def test_a_meta_json_that_whykilled_cannot_have_written_makes_no_run(tmp_path, monkeypatch):
+    name = "20240101-000000-000-1"
+    run = tmp_path / RUNS / name
+    run.mkdir(parents=True)
+    text = json.dumps({"format": 1, "whykilled": "0", "id": name})
+    # In 0.1.0, a long command line that is no UTF-8 made one of more than 4 MiB.
+    for theirs, most in ((False, record.READ_MOST), (True, record.THEIRS_MOST)):
+        with monkeypatch.context() as patch:
+            if theirs:
+                _of_others(patch)
+            for size, found in ((most, [run]), (most + 1, [])):
+                (run / "meta.json").write_text(text.ljust(size))
+                assert list_runs(tmp_path) == found, (theirs, size)
+                assert prune_runs(tmp_path, keep=1) == 0
+
+
+@pytest.mark.parametrize(
+    ("of_files", "read"), [(True, (7, 11)), (False, (11,))], ids=["theirs", "of this user"]
+)
+def test_not_all_large_ones_of_other_users_are_read_to_find_the_runs(
+    tmp_path, monkeypatch, of_files, read
+):
+    # They can have any number of folders lead to one such file, which can be one of this user.
+    runs = [tmp_path / RUNS / f"20240101-0000{n:02d}-000-1" for n in range(12)]
+    for n, run in enumerate(runs):
+        run.mkdir(parents=True)
+        text = json.dumps({"format": 1, "whykilled": "0", "id": run.name})
+        (run / "meta.json").write_text(text.ljust(1000 if n % 2 else 100))
+    monkeypatch.setattr(record, "META_USUAL", 999)
+    monkeypatch.setattr(record, "METAS_MOST", 3000)
+    monkeypatch.setattr(record, "THEIRS_MOST", 1000)
+    monkeypatch.setattr(record, "READ_MOST", 2000)
+    assert list_runs(tmp_path) == runs
+    # Of one without an end, no more is read than of the longest that is read.
+    os.truncate(runs[9] / "meta.json", 1 << 40)
+    _of_others(monkeypatch, of_files)
+    assert list_runs(tmp_path) == [run for n, run in enumerate(runs) if n % 2 == 0 or n in read]
+
+
+def test_of_a_very_long_file_of_output_the_end_is_read(tmp_path):
+    # whykilled 0.1.0 could make one on a disk that was full again and again. The first line
+    # says which of the two files is the later one.
+    rows = [json.dumps({"t": float(n), "s": "o", "d": f"line {n:06d}\n"}) for n in range(20_000)]
+    (tmp_path / "output.0.jsonl").write_text("\n".join(['{"seq":2}', *rows, ""]))
+    (tmp_path / "output.1.jsonl").write_text('{"seq":1}\n{"t":0.0,"s":"o","d":"\\nbefore\\n"}\n')
+    lines = [line.text for line in load_record(tmp_path).output["o"]]
+    assert lines[0] == "before"
+    kept = [int(line.split()[1]) for line in lines[1:]]
+    assert kept == list(range(kept[0], 20_000))
+    assert record.OUTPUT_MOST - 100 < len(kept) * (len(rows[-1]) + 1) <= record.OUTPUT_MOST
+
+
+def test_of_a_very_long_text_of_a_crash_the_beginning_and_the_end_are_read(tmp_path):
+    # It can have 100 threads with 100 frames each. The main thread is the last one.
+    head, frame = "Fatal Python error: Segmentation fault", '  File "/app/a.py", line 7 in f'
+    others = [[f"Thread 0x{n:016x} (most recent call first):", *[frame] * 100] for n in range(100)]
+    crashed = ["Current thread 0x1 (most recent call first):", '  File "/app/a.py", line 9 in g']
+
+    def read(*blocks: list[str]) -> list[str]:
+        text = "\n\n".join([head, *map("\n".join, blocks)])
+        (tmp_path / "fault-7.txt").write_text(text + "\n")
+        return load_record(tmp_path).faults[7].splitlines()
+
+    assert read(crashed) == [head, "", *crashed]
+    assert read(*others, crashed) == [head, "...", *crashed]
+    # That one may not be the last, and not be in the end that is read.
+    two = ["", *others[98], "", *others[99]]
+    assert read(*others[:98], crashed, *others[98:]) == [head, "...", *crashed, *two]
+    count = record.FAULT_MOST // len("\n".join([*others[0], "", ""]))
+    whole = [line for block in others[-count:] for line in (*block, "")][:-1]
+    assert count > 10 and read(crashed, *others) == [head, "...", *whole]
+    (tmp_path / "fault-7.txt").write_text(f"{head}\n" + f"{frame}\n" * 10_000)
+    lines = load_record(tmp_path).faults[7].splitlines()
+    assert lines[:2] == [head, "..."] and set(lines[2:]) == {frame}
+
+
+def test_a_null_in_the_reading_of_the_host_is_a_value_that_is_not_there(tmp_path):
+    (tmp_path / "samples.jsonl").write_text('{"t":1.0,"host":{"total":5,"avail":null}}\n')
+    assert load_record(tmp_path).samples[0]["host"] == {"total": 5}
+
+
+def test_the_longest_record_that_whykilled_writes_can_be_read(run_dir):
+    writer = RunWriter(run_dir)
+    for n in range(6000):
+        writer.event("signal", t=float(n), n=n, name="SIGUSR1")
+        writer.event("passed", t=float(n), n=n, to="command")
+        writer.event("stop", t=float(n), name="SIGSTOP")
+        writer.event("kmsg", t=float(n), line="Killed process " * 20)
+        writer.sample({"t": float(n), "mem": n, "top": [[1 << 22, 1 << 40, "x" * 15]] * 3})
+        writer.out("o", b"\n" * 200, float(n))
+    writer.close()
+    rec = load_record(run_dir)
+    assert (rec.events[-1]["t"], rec.samples[-1]["t"], rec.output["o"][-1].t) == (5999.0,) * 3
+
+
+def test_the_end_of_a_long_run_is_found_at_the_end_of_its_events(tmp_path):
+    run = mark(
+        new_run_dir(tmp_path, now=1_700_000_000.0), supervisor_pid=os.getpid(), **pid_space()
+    )
+    row = json.dumps({"t": 1.0, "k": "kmsg", "line": "\u00e9" * 1000}) + "\n"
+    (run / "events.jsonl").write_text(row * 1000)
+    assert prune_runs(tmp_path, keep=0) == 0  # its whykilled is alive: that is this process
+    with open(run / "events.jsonl", "a") as file:
+        file.write('{"t":2.0,"k":"end"}\n{"t":2.0,"k":"lost"}\n')
+    assert prune_runs(tmp_path, keep=0) == 1
+
+
 def test_sample_log_thins_old_samples_and_stays_bounded(tmp_path):
     path = tmp_path / "samples.jsonl"
     log = SampleLog(path, max_rows=100)
@@ -362,14 +576,14 @@ def test_sample_log_file_matches_memory_after_compaction(tmp_path):
     assert json.loads(path.read_text().splitlines()[-1])["t"] == 9.0
 
 
-def test_output_ring_keeps_the_recent_output_within_two_segments(tmp_path):
-    writer = RunWriter(tmp_path, output_bytes=2000)
+def test_output_ring_keeps_the_recent_output_within_two_segments(run_dir):
+    writer = RunWriter(run_dir, output_bytes=2000)
     for i in range(1000):
         writer.out("o", f"line {i:04d}\n".encode(), 100.0 + i)
     writer.close()
-    sizes = [os.path.getsize(tmp_path / f"output.{i}.jsonl") for i in (0, 1)]
+    sizes = [os.path.getsize(run_dir / f"output.{i}.jsonl") for i in (0, 1)]
     assert max(sizes) < 2200 and sum(sizes) < 4400
-    lines = load_record(tmp_path).output["o"]
+    lines = load_record(run_dir).output["o"]
     texts = [line.text for line in lines]
     assert texts[-1] == "line 0999"
     numbers = [int(text.split()[1]) for text in texts]
@@ -378,8 +592,8 @@ def test_output_ring_keeps_the_recent_output_within_two_segments(tmp_path):
     assert lines[-1].t == 1099.0
 
 
-def test_a_lot_of_output_opens_no_file_again(tmp_path, monkeypatch):
-    writer = RunWriter(tmp_path, output_bytes=2000)
+def test_a_lot_of_output_opens_no_file_again(run_dir, monkeypatch):
+    writer = RunWriter(run_dir, output_bytes=2000)
     opened = []
     monkeypatch.setattr(os, "open", lambda *args, **more: opened.append(args))
     for i in range(1000):
@@ -387,40 +601,40 @@ def test_a_lot_of_output_opens_no_file_again(tmp_path, monkeypatch):
     monkeypatch.undo()
     assert opened == []
     writer.close()
-    assert load_record(tmp_path).output["o"][-1].text == "line 0999"
+    assert load_record(run_dir).output["o"][-1].text == "line 0999"
 
 
-def test_one_very_large_read_still_ends_each_segment_near_its_size(tmp_path):
-    writer = RunWriter(tmp_path, output_bytes=65536)
+def test_one_very_large_read_still_ends_each_segment_near_its_size(run_dir):
+    writer = RunWriter(run_dir, output_bytes=65536)
     block = "".join(f"line {i:06d} " + "x" * 40 + "\n" for i in range(6000))
     writer.out("o", block.encode(), 5.0)  # 318 KB in one call
     writer.close()
-    sizes = [os.path.getsize(tmp_path / f"output.{i}.jsonl") for i in (0, 1)]
+    sizes = [os.path.getsize(run_dir / f"output.{i}.jsonl") for i in (0, 1)]
     assert max(sizes) < 65536 + 2 * OutputRing.PIECE
-    numbers = [int(line.text.split()[1]) for line in load_record(tmp_path).output["o"]]
+    numbers = [int(line.text.split()[1]) for line in load_record(run_dir).output["o"]]
     assert numbers == list(range(numbers[0], 6000)) and len(numbers) > 500
 
 
-def test_output_lines_split_across_writes_and_streams(tmp_path):
-    writer = RunWriter(tmp_path)
+def test_output_lines_split_across_writes_and_streams(run_dir):
+    writer = RunWriter(run_dir)
     writer.out("o", b"first li", 1.0)
     writer.out("e", b"warning: x\n", 1.5)
     writer.out("o", b"ne\nsecond line\nunfinished", 2.0)
     writer.close()
-    out = load_record(tmp_path).output
+    out = load_record(run_dir).output
     assert [line.text for line in out["o"]] == ["first line", "second line", "unfinished"]
     assert [line.text for line in out["e"]] == ["warning: x"]
     assert out["o"][0].t == 2.0  # a line is stamped when it was completed
 
 
-def test_output_decoding_survives_split_and_invalid_bytes(tmp_path):
-    writer = RunWriter(tmp_path)
+def test_output_decoding_survives_split_and_invalid_bytes(run_dir):
+    writer = RunWriter(run_dir)
     data = "naïve café\n".encode()
     writer.out("o", data[:3], 1.0)  # cuts the two-byte character in half
     writer.out("o", data[3:], 1.0)
     writer.out("o", b"bad \xff byte\n", 2.0)
     writer.close()
-    texts = [line.text for line in load_record(tmp_path).output["o"]]
+    texts = [line.text for line in load_record(run_dir).output["o"]]
     assert texts == ["naïve café", "bad � byte"]
 
 
@@ -466,6 +680,42 @@ def test_prune_keeps_the_newest_and_spares_live_runs(tmp_path):
     assert list_runs(tmp_path) == [live, runs[3], runs[4]]
 
 
+def test_what_a_killed_prune_has_left_is_still_a_run_that_can_be_pruned(tmp_path, monkeypatch):
+    names = ["events.jsonl", "samples.jsonl", "output.0.jsonl", "reserve", "py-7.0", "fault-7.txt"]
+    names += ["whykilled-hook/sitecustomize.py", "whykilled-hook/__pycache__/sitecustomize.x.pyc"]
+    unlink, pid = os.unlink, dead_pid()
+    for done in range(len(names) + 1):
+        run = mark(new_run_dir(tmp_path), supervisor_pid=pid, **pid_space())
+        for name in names:
+            (run / name).parent.mkdir(exist_ok=True, parents=True)
+            (run / name).write_text(name)
+        more = iter(range(done))
+
+        def killed(*args, more=more, **named):
+            if next(more, None) is None:
+                raise KeyboardInterrupt
+            unlink(*args, **named)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "unlink", killed)
+            with pytest.raises(KeyboardInterrupt):
+                prune_runs(tmp_path, keep=0)
+        assert list_runs(tmp_path) == [run], done
+        assert prune_runs(tmp_path, keep=0) == 1 and not run.exists()
+
+
+def test_prune_leaves_the_runs_of_other_users_alone(tmp_path, monkeypatch):
+    runs = [ended(mark(new_run_dir(tmp_path, now=1_700_000_000.0 + i))) for i in range(3)]
+    mine = os.geteuid()
+    monkeypatch.setattr(os, "geteuid", lambda: mine + 1)  # so these are of somebody else
+    with monkeypatch.context() as patch:
+        patch.setattr(record, "open_regular", lambda *_args, **_more: pytest.fail("it was read"))
+        assert prune_runs(tmp_path, keep=0) == 0
+    assert list_runs(tmp_path) == runs
+    assert prune_runs(tmp_path, keep=1, owner=mine) == 2
+    assert list_runs(tmp_path) == runs[2:]
+
+
 OTHER_PLACES = {
     "another machine": {"host": "node-17", "boot_id": "0f1e", "pid_ns": "pid:[4026531836]"},
     "another machine, with no boot id": {"host": "node-17", "boot_id": None, "pid_ns": None},
@@ -487,7 +737,7 @@ def test_prune_spares_a_run_that_another_machine_is_still_writing(tmp_path, plac
         supervisor_pid=os.getpid() if pid == "alive here" else dead_pid(),
         **OTHER_PLACES[place],
     )
-    (run / "samples.0.jsonl").write_text("{}\n")
+    (run / "samples.jsonl").write_text("{}\n")
     assert prune_runs(tmp_path, keep=0) == 0 and run.exists()
     # Nothing was written to it for more than a day: whykilled was killed there.
     for path in run.iterdir():
@@ -562,8 +812,8 @@ def test_only_directories_that_whykilled_made_are_runs(tmp_path):
     ]
 
 
-def test_the_meta_flags_of_this_version_survive_loading(tmp_path):
-    writer = RunWriter(tmp_path)
+def test_the_meta_flags_of_this_version_survive_loading(run_dir):
+    writer = RunWriter(run_dir)
     writer.write_meta(
         {"format": 1, "whykilled": "0", "pdeathsig": True, "no_gpu": True, "job_group": "own"}
     )
@@ -578,33 +828,95 @@ def test_the_meta_flags_of_this_version_survive_loading(tmp_path):
         }
     )
     writer.close()
-    meta = load_record(tmp_path).meta
+    meta = load_record(run_dir).meta
     assert meta["pdeathsig"] is True and meta["no_gpu"] is False and meta["job_group"] == "own"
     assert "pid1" not in meta
 
 
-def test_a_null_stays_and_a_value_of_the_wrong_type_goes(tmp_path):
-    writer = RunWriter(tmp_path)
+def test_a_null_stays_and_a_value_of_the_wrong_type_goes(run_dir):
+    writer = RunWriter(run_dir)
     writer.event("exit", t=5.0, pid=7, signal=None, code=3)
     writer.event("exit", t=6.0, pid="7", signal="9x", code=None)
     writer.close()
-    first, second = load_record(tmp_path).events
+    first, second = load_record(run_dir).events
     assert first == {"t": 5.0, "k": "exit", "pid": 7, "signal": None, "code": 3}
     assert second == {"t": 6.0, "k": "exit", "code": None}
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads files whatever their mode")
-def test_a_record_file_that_cannot_be_read_is_an_error_and_not_an_empty_file(tmp_path):
-    writer = RunWriter(tmp_path)
+def test_a_record_file_that_cannot_be_read_is_an_error_and_not_an_empty_file(run_dir):
+    writer = RunWriter(run_dir)
     writer.event("spawn", t=1.0, pid=7)
     writer.close()
-    os.chmod(tmp_path / "events.jsonl", 0)
+    os.chmod(run_dir / "events.jsonl", 0)
     try:
         with pytest.raises(PermissionError):
-            load_record(tmp_path)
+            load_record(run_dir)
     finally:
-        os.chmod(tmp_path / "events.jsonl", 0o600)
-    assert load_record(tmp_path / "missing").events == []  # missing files are no error
+        os.chmod(run_dir / "events.jsonl", 0o600)
+    (run_dir / "empty").mkdir()
+    assert load_record(run_dir / "empty").events == []  # missing files are no error
+
+
+def rights(everyone: str):
+    return lambda run: subprocess.run(["chmod", "+a", f"everyone {everyone}", str(run)], check=True)
+
+
+def opened_with(mode: int):
+    def change(run: Path) -> None:
+        os.chmod(run, 0o755)
+        os.chmod(run / "py-7.0", mode)
+
+    return change
+
+
+MODES = {
+    "as whykilled makes it": (lambda run: None, True),
+    "others can read it": (lambda run: os.chmod(run, 0o755), True),
+    "its group can write to it": (lambda run: os.chmod(run, 0o770), False),
+    "everybody can write to it": (lambda run: os.chmod(run, 0o707), False),
+    # 0.1.0 made its files with the usual mode, which is this one with some umasks.
+    "others could write to a file": (lambda run: os.chmod(run / "py-7.0", 0o666), True),
+    "others can write to a file": (opened_with(0o606), False),
+    "its group can write to a file": (opened_with(0o660), False),
+}
+if sys.platform == "darwin":
+    MODES["a list lets others write to it"] = (rights("allow add_file"), False)
+
+
+@pytest.mark.parametrize("which", MODES)
+def test_whether_only_this_user_can_have_written_a_record(run_dir, monkeypatch, which):
+    change, mine = MODES[which]
+    RunWriter(run_dir).close()
+    _segment(run_dir / "py-7.0", 0, [])
+    os.chmod(run_dir / "py-7.0", 0o600)
+    change(run_dir)
+    assert load_record(run_dir).mine == mine
+    folder = os.open(run_dir, os.O_RDONLY)  # as for the report at the end of a run
+    assert load_record(run_dir, folder).mine == mine
+    os.close(folder)
+    user = os.geteuid()
+    monkeypatch.setattr(os, "geteuid", lambda: user + 1)
+    assert load_record(run_dir).mine == (mine and user == 0)  # what root can do, it can anyway
+
+
+@pytest.mark.parametrize("what", ["file", "folder"])
+@pytest.mark.parametrize(("owner", "mine"), [(0, True), (12345, False)], ids=["root", "another"])
+def test_what_belongs_to_another_user_makes_a_record_a_strange_one(
+    run_dir, monkeypatch, owner, mine, what
+):
+    # A file of root is there when the command was `sudo -E python ...`.
+    RunWriter(run_dir).close()
+    _segment(run_dir / "py-7.0", 0, [])
+    real = os.stat if what == "file" else os.fstat
+
+    def shown(of, **more):
+        st = real(of, **more)
+        theirs = of == "py-7.0" if what == "file" else stat.S_ISDIR(st.st_mode)
+        return os.stat_result((*st[:4], owner if theirs else st.st_uid, *st[5:]))
+
+    monkeypatch.setattr(os, real.__name__, shown)
+    assert load_record(run_dir).mine == mine
 
 
 # ------------------------------------------------------------------------ stack records
@@ -612,8 +924,8 @@ def test_a_record_file_that_cannot_be_read_is_an_error_and_not_an_empty_file(tmp
 
 def _segment(path, seq, lines, before="", **more):
     header = {"v": 1, "pid": 4242, "ppid": 1, "seq": seq, "t": 50.0 + seq, "interval": 0.1}
-    header["argv"] = ["python", "train.py"]
-    header.update(more)
+    header.update({"argv": ["python", "train.py"], **more})
+    header["argv"] = header.pop("argv")  # last, as the hook writes it
     text = "H " + json.dumps(header) + "\n" + "".join(line + "\n" for line in lines)
     path.write_text(before + text)
 
@@ -652,6 +964,152 @@ def test_stack_segments_are_joined_in_order(tmp_path):
     # Code ids are per segment: id 0 means "<module>" in the older one.
     assert rec.samples[0].threads[7][0].func == "<module>"
     assert rec.exit_t is None
+
+
+def test_a_report_gets_all_that_it_needs_when_not_every_sample_is_kept(tmp_path):
+    rng = random.Random(1)
+    lengths = set()
+    for _ in range(600):
+        now, lines = 1060.0, ['C [0, "/app/a.py", "f", 1]', 'T [7, "MainThread"]']
+        shown = rng.choice([0.0, 0.5, 0.9])
+        for _ in range(rng.choice([0, 1, 2, 3, 10])):
+            now += rng.choice([0.1, 0.1, 0.1, 5.0, 5.0, -20.0])  # the clock can be set back
+            stack = f" 7=0:{rng.randrange(1, 100)}" if rng.random() < shown else ""
+            late = [f"L {rng.choice([0.3, 4.0])}"] if rng.random() < 0.2 else []
+            lines += [*late, rng.choice([f"S {now:.3f}{stack}", f"= {now:.3f}"])]
+        lines += rng.choice(
+            [[], [f"X {now + rng.choice([0.0, 30.0]):.3f}"], [f"N {now:.3f} closed"]]
+        )
+        _segment(tmp_path / "py-4242.0", 0, lines, start=5)
+        end = {"k": "exit", "t": now + 0.1, "signal": 9}
+        ends = [{"k": "spawn", "t": 1050.0, "pid": 4242}, end]
+        (tmp_path / "events.jsonl").write_text("".join(json.dumps(row) + "\n" for row in ends))
+        reports = []
+        for every in (True, False):
+            rec = load_record(tmp_path, every=every)
+            diagnosis = classify(rec)
+            text = render(rec, diagnosis, all_stacks=True)
+            reports.append((text, json.dumps(to_json(rec, diagnosis)), rec.last_activity()))
+        assert reports[0] == reports[1], lines
+        lengths.add(len(rec.py[4242].samples))
+    assert lengths == {0, 1, 2, 3}
+
+
+def test_of_too_many_stacks_those_of_the_command_and_the_latest_are_read(tmp_path, monkeypatch):
+    # A record that was made up can lead to the same large file under many names.
+    size = _pool(tmp_path, {"k": "spawn", "pid": 3})
+    for pid in range(1, 41):
+        (tmp_path / f"fault-{pid}.txt").write_text("Fatal Python error\n" * 50)
+        os.utime(tmp_path / f"fault-{pid}.txt", (1000 + pid, 1000 + pid))
+    rec = load_record(tmp_path)
+    assert (len(rec.py), rec.unread, len(rec.faults)) == (40, set(), 40)
+    monkeypatch.setattr(record, "STACKS_MOST", 10 * size)
+    monkeypatch.setattr(record, "FAULTS_MOST", 9 * 950 + 1)
+    rec = load_record(tmp_path)
+    assert list(rec.py) == [3, *range(32, 41)] and rec.unread == {1, 2, *range(4, 32)}
+    assert sorted(rec.faults) == [3, *range(32, 41)] and len(rec.watched) == 40
+
+
+def _pool(tmp_path, *events, **headers) -> int:
+    """The stacks of processes 1 to 40, of which the last was sampled last. The size of each. What
+    is given for `of_7` is in the header of number 7, and that for `without` have no sample."""
+    without = headers.pop("without", ())
+    for pid in range(1, 41):
+        lines = [] if pid in without else ['C [0, "/app/a.py", "f", 1]', "S 200.000 7=0:1"]
+        more = {"pid": pid, "ppid": 99, "born": 100.0 + pid, "argv": ["python", "x" * 2000]}
+        more.update(headers.get(f"of_{pid}", {}))
+        _segment(tmp_path / f"py-{pid}.0", 0, lines, **more)
+        os.utime(tmp_path / f"py-{pid}.0", (1000 + pid, 1000 + pid))
+    rows = [{"t": 50.0, **event} for event in events]
+    (tmp_path / "events.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return (tmp_path / "py-40.0").stat().st_size
+
+
+def test_the_stacks_of_what_the_kernel_killed_are_read_however_many_there_are(
+    tmp_path, monkeypatch
+):
+    kill = "Out of memory: Killed process {} (python) total-vm:9kB"
+    lines = [kill.format(pid) for pid in (5, 31337, 9)]
+    named = ({"k": "kmsg", "line": line} for line in lines)
+    size = _pool(tmp_path, {"k": "spawn", "pid": 3}, *named, of_9={"ppid": 5})
+    for whole, pids in ((1, [3]), (2, [3, 5]), (3, [3, 5, 9]), (4, [3, 5, 9, 40])):
+        monkeypatch.setattr(record, "STACKS_MOST", whole * size)
+        rec = load_record(tmp_path)
+        assert list(rec.py) == pids and rec.unread == set(range(1, 41)) - set(pids)
+
+
+@pytest.mark.parametrize("command", [3, 99], ids=["python", "a script"])
+def test_workers_are_read_after_the_processes_that_started_them(tmp_path, monkeypatch, command):
+    # A diagnosis is about the process that the command waits for. When hundreds of workers end
+    # after that one, their files are the latest.
+    pool = {f"of_{pid}": {"ppid": 3} for pid in range(4, 41)}
+    pool["of_3"] = {"ppid": 99 if command == 99 else 1}
+    size = _pool(tmp_path, {"k": "spawn", "pid": command}, **pool)
+    monkeypatch.setattr(record, "STACKS_MOST", 5 * size)
+    latest = [36, 37, 38, 39, 40]
+    # The workers of the command itself are not behind the other processes that it started.
+    assert list(load_record(tmp_path).py) == (
+        [3, *latest[1:]] if command == 3 else [1, 2, 3, 39, 40]
+    )
+    # The later of its two files tells who the parent is by now: here the first one has ended.
+    _segment(tmp_path / "py-30.1", 1, ["S 300.000 7=0:1"], pid=30, ppid=1000, born=130.0)
+    os.utime(tmp_path / "py-30.1", (1030, 1030))
+    monkeypatch.setattr(record, "STACKS_MOST", 6 * size)
+    assert (30 in load_record(tmp_path).py) == (command == 99)
+
+
+def test_the_first_process_with_a_sample_is_read_when_the_command_is_none_of_python(
+    tmp_path, monkeypatch
+):
+    # A report leads with that one, as when the command is a shell script.
+    monkeypatch.setattr(record, "STACKS_MOST", 1)
+    first = {"of_30": {"born": 90.5}, "of_20": {"born": 80.5}, "of_10": {"born": 70.5}}
+    size = _pool(tmp_path, {"k": "spawn", "pid": 99}, **first, without=(10, 20))
+    rec = load_record(tmp_path)
+    assert list(rec.py) == [10, 20, 30] and len(rec.unread) == 37
+    assert pick_python(rec).pid == 30
+    # This takes no more than its share either.
+    monkeypatch.setattr(record, "FIRST_MOST", 2 * size)
+    assert list(load_record(tmp_path).py) == [10, 20]
+    monkeypatch.setattr(record, "STACKS_MOST", size)
+    # It can be one that has been read already.
+    _pool(tmp_path, {"k": "spawn", "pid": 99}, of_40={"born": 90.5})
+    assert list(load_record(tmp_path).py) == [40]
+    # A report leads with the command when it is one of Python.
+    _pool(tmp_path, {"k": "spawn", "pid": 3}, **first)
+    assert list(load_record(tmp_path).py) == [3]
+
+
+DENSE = {
+    "samples": {"lines": ["= 200.000"] * 100},
+    "threads": {"lines": ["S 200.000 " + " ".join(f"{n}=" for n in range(10, 210))]},
+    "threads and nothing else": {"lines": ["S 200.000 " + " ".join(map(str, range(10, 210)))]},
+    "frames": {"lines": ["S 200.000 7=" + ",".join(["0:1"] * 200)]},
+    "frames before the header": {"before": "S 200.000 7=" + ",".join(["0:1"] * 400) + "\n"},
+    "names": {"lines": [f'T [{10**12 + n},"name"]' for n in range(100)]},
+    "arguments": {"argv": ["a"] * 1000},
+}
+
+
+@pytest.mark.parametrize("which", DENSE)
+def test_short_items_count_for_more_than_their_length(tmp_path, monkeypatch, which):
+    # They take more memory than that, and more time.
+    size = _pool(tmp_path, {"k": "spawn", "pid": 3})
+    path = tmp_path / "py-40.0"
+    more = {"lines": ["S 200.000 7=0:1"], "argv": ["python"], "pid": 40, "ppid": 99, **DENSE[which]}
+    _segment(path, 0, more.pop("lines"), **more)
+    monkeypatch.setattr(record, "STACKS_MOST", size + 2 * path.stat().st_size)
+    assert list(load_record(tmp_path).py) == [3]
+    monkeypatch.setattr(record, "STACKS_MOST", size + 30 * path.stat().st_size)
+    assert 40 in load_record(tmp_path).py
+
+
+def test_a_long_command_line_counts_for_its_length(tmp_path, monkeypatch):
+    size = _pool(tmp_path, {"k": "spawn", "pid": 3})
+    path = tmp_path / "py-40.0"
+    _segment(path, 0, [], pid=40, ppid=99, argv=["python", "a=b: " * 1000])
+    monkeypatch.setattr(record, "STACKS_MOST", size + path.stat().st_size)
+    assert list(load_record(tmp_path).py) == [3, 40]
 
 
 def test_a_stack_that_a_full_disk_cut_short_is_not_taken_for_a_whole_one(tmp_path):

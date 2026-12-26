@@ -33,17 +33,42 @@ def fill(fd: int, data: bytes) -> bytes:
     return data[:sent]
 
 
-def supervisor_with_pipe(tmp_path):
+def test_no_old_record_keeps_a_run_from_starting(tmp_path, monkeypatch):
+    def fails(*_args):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(supervisor, "prune_runs", fails)
+    sup = Supervisor(Options(argv=["true"], dir=str(tmp_path / "records")))
+    assert sup._open_record() and sup.run_dir.parent.parent == tmp_path / "records"
+    sup.writer.close()
+
+
+def test_old_runs_go_too_where_new_files_belong_to_another_user(tmp_path, monkeypatch):
+    # As on a network share where the files of root belong to nobody.
+    calls = []
+    monkeypatch.setattr(supervisor, "prune_runs", lambda *args: calls.append(args))
+    owner = os.geteuid()
+    options = Options(argv=["true"], dir=str(tmp_path), keep=5)
+    for user, expected in ((owner, []), (owner + 1, [(tmp_path, 5, owner)])):
+        monkeypatch.setattr(os, "geteuid", lambda user=user: user)
+        sup = Supervisor(options)
+        assert sup._open_record()
+        sup.writer.close()
+        assert calls == [(tmp_path, 4), *expected]
+        calls.clear()
+
+
+def supervisor_with_pipe(run_dir):
     sup = Supervisor(Options(argv=["true"]))
-    sup.writer = RunWriter(tmp_path)
+    sup.writer = RunWriter(run_dir)
     read_end, write_end = os.pipe()
-    dest = os.open(tmp_path / "copied", os.O_WRONLY | os.O_CREAT, 0o600)
+    dest = os.open(run_dir / "copied", os.O_WRONLY | os.O_CREAT, 0o600)
     sup.sources[read_end] = _Source(read_end, Sink(dest), "o")
     return sup, write_end, dest
 
 
-def test_output_left_in_the_pipe_is_copied_even_when_the_clock_has_run_out(tmp_path, monkeypatch):
-    sup, write_end, dest = supervisor_with_pipe(tmp_path)
+def test_output_left_in_the_pipe_is_copied_even_when_the_clock_has_run_out(run_dir, monkeypatch):
+    sup, write_end, dest = supervisor_with_pipe(run_dir)
     lines = b"".join(b"line %05d\n" % i for i in range(20000))
     written = fill(write_end, lines)
     os.close(write_end)  # the command has died
@@ -54,19 +79,19 @@ def test_output_left_in_the_pipe_is_copied_even_when_the_clock_has_run_out(tmp_p
     sup._drain_output()
     sup.writer.close()
     os.close(dest)
-    assert (tmp_path / "copied").read_bytes() == written
+    assert (run_dir / "copied").read_bytes() == written
     assert sup.sources == {}  # read to the end and closed
     last = written.decode().splitlines()[-2]  # the last complete line
-    assert last in [line.text for line in load_record(tmp_path).output["o"][-2:]]
+    assert last in [line.text for line in load_record(run_dir).output["o"][-2:]]
 
 
-def test_a_process_that_keeps_the_pipe_open_does_not_hold_the_supervisor(tmp_path):
-    sup, write_end, dest = supervisor_with_pipe(tmp_path)
+def test_a_process_that_keeps_the_pipe_open_does_not_hold_the_supervisor(run_dir):
+    sup, write_end, dest = supervisor_with_pipe(run_dir)
     os.write(write_end, b"last words\n")
     # write_end stays open, as it does in a background process that the command left behind.
     sup._drain_output(grace=0.01, limit=0.5)
     sup.writer.close()
-    assert (tmp_path / "copied").read_bytes() == b"last words\n"
+    assert (run_dir / "copied").read_bytes() == b"last words\n"
     assert len(sup.sources) == 1  # still open, and the supervisor moved on
     for fd in (write_end, dest, *sup.sources):
         os.close(fd)
@@ -145,8 +170,8 @@ def test_a_group_that_cannot_be_made_still_stops_the_command(monkeypatch):
         run_in_new_group("pass")
 
 
-def test_a_write_that_fails_once_loses_that_piece_and_no_more(tmp_path, monkeypatch):
-    sup, write_end, dest = supervisor_with_pipe(tmp_path)
+def test_a_write_that_fails_once_loses_that_piece_and_no_more(run_dir, monkeypatch):
+    sup, write_end, dest = supervisor_with_pipe(run_dir)
     (src,) = sup.sources.values()
     real = src.sink.write
     errors = [OSError(errno.ENOSPC, "No space left on device")]
@@ -165,8 +190,8 @@ def test_a_write_that_fails_once_loses_that_piece_and_no_more(tmp_path, monkeypa
     sup._record_losses()
     sup.writer.close()
     os.close(dest)
-    assert (tmp_path / "copied").read_bytes() == b"second\n"
-    rec = load_record(tmp_path)
+    assert (run_dir / "copied").read_bytes() == b"second\n"
+    rec = load_record(run_dir)
     assert [line.text for line in rec.output["o"]] == ["first", "second"]
     assert lost_output(rec) == [
         "6 B of the command's stdout could not be written: No space left on device"
@@ -199,7 +224,7 @@ class Answers:
         return self.answer
 
 
-def passing_on(tmp_path, monkeypatch, witnesses, own_group, early=False, tty=False):
+def passing_on(run_dir, monkeypatch, witnesses, own_group, early=False, tty=False):
     """Let a supervisor receive SIGTERM. Return what it sent, and its two entries about it."""
     sent: list[tuple[str, int, int]] = []
     monkeypatch.setattr(os, "kill", lambda pid, sig: sent.append(("pid", pid, sig)))
@@ -207,7 +232,7 @@ def passing_on(tmp_path, monkeypatch, witnesses, own_group, early=False, tty=Fal
     now = [100.0]
     monkeypatch.setattr(supervisor.time, "monotonic", lambda: now[0])
     sup = Supervisor(Options(argv=["true"]))
-    sup.writer = RunWriter(tmp_path)
+    sup.writer = RunWriter(run_dir)
     sup.witnesses, sup.own_group = witnesses, own_group
     monkeypatch.setattr(sup, "_from_terminal", lambda sig: tty)
     sup.child_pid = None if early else COMMAND
@@ -219,14 +244,14 @@ def passing_on(tmp_path, monkeypatch, witnesses, own_group, early=False, tty=Fal
     sup._handle_signals()
     assert sup.arrived == []
     sup.writer.close()
-    rec = load_record(tmp_path)
+    rec = load_record(run_dir)
     (arrived,), (passed,) = rec.all("signal"), rec.all("passed")
     assert arrived["n"] == passed["n"] and arrived["name"] == "SIGTERM"
     return [(how, pid) for how, pid, _sig in sent], passed
 
 
 @pytest.fixture
-def receiver(tmp_path, monkeypatch):
+def receiver(run_dir, monkeypatch):
     """A supervisor that takes the signals of this process, and what it has passed on."""
     ours: list[int] = []
     usual = {
@@ -234,7 +259,7 @@ def receiver(tmp_path, monkeypatch):
         for sig in (signal.SIGTERM, signal.SIGUSR1)
     }
     sup = Supervisor(Options(argv=["true"]))
-    sup.writer, sup.child_pid = RunWriter(tmp_path), COMMAND
+    sup.writer, sup.child_pid = RunWriter(run_dir), COMMAND
     sent: list[int] = []
     monkeypatch.setattr(sup, "_send", lambda sig, group: sent.append(sig) or True)
     sup._install_signals()
@@ -373,7 +398,7 @@ def test_a_stop_request_behind_many_signals_is_not_late_on_a_busy_machine(receiv
     assert clock[0] < 102.6
 
 
-def test_two_signals_never_have_the_same_number(receiver, clock, monkeypatch, tmp_path):
+def test_two_signals_never_have_the_same_number(receiver, clock, monkeypatch, run_dir):
     # The report ties what is known about a signal together by its number.
     sup, _ = receiver
     also = iter([signal.SIGTERM])
@@ -387,7 +412,7 @@ def test_two_signals_never_have_the_same_number(receiver, clock, monkeypatch, tm
     signal.raise_signal(signal.SIGUSR1)
     clock[0] += supervisor.SETTLE
     sup._handle_signals()
-    rec = load_record(tmp_path)
+    rec = load_record(run_dir)
     assert [(ev["n"], ev["name"]) for ev in rec.all("signal")] == [(1, "SIGTERM"), (2, "SIGUSR1")]
     assert [ev["n"] for ev in rec.all("passed")] == [1, 2]
 
@@ -419,10 +444,10 @@ def test_only_some_signals_of_one_kind_wait_to_be_passed_on(receiver, clock, mon
     assert sent == 2 * some
 
 
-def test_signals_that_come_while_others_are_passed_on_wait_for_the_next_turn(tmp_path, monkeypatch):
+def test_signals_that_come_while_others_are_passed_on_wait_for_the_next_turn(run_dir, monkeypatch):
     # whykilled went on for as long as they came, and did not see that the command had ended.
     sup = Supervisor(Options(argv=["true"]))
-    sup.writer, sup.child_pid = RunWriter(tmp_path), COMMAND
+    sup.writer, sup.child_pid = RunWriter(run_dir), COMMAND
     sent: list[int] = []
 
     def kill(pid: int, sig: int) -> None:
@@ -456,8 +481,8 @@ TO_COMMAND, TO_GROUP = ("pid", COMMAND), ("group", COMMAND)
         ("all", True, [TO_GROUP], "group"),
     ],
 )
-def test_a_command_in_a_group_of_its_own(tmp_path, monkeypatch, scope, early, sent, to):
-    result, passed = passing_on(tmp_path, monkeypatch, Answers(scope), True, early)
+def test_a_command_in_a_group_of_its_own(run_dir, monkeypatch, scope, early, sent, to):
+    result, passed = passing_on(run_dir, monkeypatch, Answers(scope), True, early)
     assert (result, passed["to"], passed["scope"]) == (sent, to, scope)
 
 
@@ -474,15 +499,15 @@ def test_a_command_in_a_group_of_its_own(tmp_path, monkeypatch, scope, early, se
         (None, False, True, [], "nobody"),
     ],
 )
-def test_a_command_in_the_group_of_whykilled(tmp_path, monkeypatch, scope, early, tty, sent, to):
-    result, passed = passing_on(tmp_path, monkeypatch, Answers(scope), False, early, tty)
+def test_a_command_in_the_group_of_whykilled(run_dir, monkeypatch, scope, early, tty, sent, to):
+    result, passed = passing_on(run_dir, monkeypatch, Answers(scope), False, early, tty)
     assert (result, passed["to"], passed["tty"]) == (sent, to, tty and to == "nobody")
 
 
-def test_a_witness_that_still_has_the_name_whykilled_proves_nothing(tmp_path, monkeypatch):
+def test_a_witness_that_still_has_the_name_whykilled_proves_nothing(run_dir, monkeypatch):
     # `pkill whykilled` may have reached the witness by its name. The command gets the signal
     # then, perhaps a second time, and never not at all.
-    result, _ = passing_on(tmp_path, monkeypatch, Answers("all", renamed=False), True)
+    result, _ = passing_on(run_dir, monkeypatch, Answers("all", renamed=False), True)
     assert result == [TO_GROUP]
 
 
@@ -500,13 +525,13 @@ class Pending:
         return "group" if waiting else "process"
 
 
-def test_a_burst_of_signals_to_the_group_is_answered_as_one(tmp_path, monkeypatch):
+def test_a_burst_of_signals_to_the_group_is_answered_as_one(run_dir, monkeypatch):
     sent: list[tuple[int, int]] = []
     monkeypatch.setattr(os, "kill", lambda pid, sig: sent.append((pid, sig)))
     now = [100.0]
     monkeypatch.setattr(supervisor.time, "monotonic", lambda: now[0])
     sup = Supervisor(Options(argv=["true"]))
-    sup.writer = RunWriter(tmp_path)
+    sup.writer = RunWriter(run_dir)
     sup.witnesses, sup.own_group, sup.child_pid = Pending(), False, COMMAND
     monkeypatch.setattr(sup, "_from_terminal", lambda sig: True)
 
@@ -525,7 +550,7 @@ def test_a_burst_of_signals_to_the_group_is_answered_as_one(tmp_path, monkeypatc
     sup._handle_signals()
     assert sent == [(COMMAND, signal.SIGINT)]
     sup.writer.close()
-    passed = [(ev["n"], ev["scope"], ev["to"]) for ev in load_record(tmp_path).all("passed")]
+    passed = [(ev["n"], ev["scope"], ev["to"]) for ev in load_record(run_dir).all("passed")]
     assert passed == [*((n, "group", "nobody") for n in range(1, 6)), (6, "process", "command")]
 
 
@@ -597,8 +622,8 @@ def test_an_answer_holds_for_all_that_came_while_the_witness_was_asked(
     assert groups == [True] * 3
 
 
-def test_without_witnesses_the_command_gets_the_signal(tmp_path, monkeypatch):
-    result, passed = passing_on(tmp_path, monkeypatch, None, True)
+def test_without_witnesses_the_command_gets_the_signal(run_dir, monkeypatch):
+    result, passed = passing_on(run_dir, monkeypatch, None, True)
     assert (result, passed["scope"]) == ([TO_COMMAND], None)
 
 

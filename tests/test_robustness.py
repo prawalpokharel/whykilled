@@ -5,19 +5,23 @@ from __future__ import annotations
 
 import json
 import os
+import pty
 import resource
 import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
-from conftest import cli, run_cli, why_json
+from conftest import GIB, MIB, cg, cli, hook_of, host, run_cli, why_json
+from whykilled.classify import classify
 from whykilled.record import RUNS, is_record_dir, is_run_dir, list_runs, load_record
-from whykilled.supervisor import HOOK_DIR
+from whykilled.report import render, to_json
+from whykilled.supervisor import FILES, HOOK_DIR
 
 PY = sys.executable
 ROOT = os.geteuid() == 0  # permission bits do not stop root
@@ -155,6 +159,35 @@ def _py_names(run: Path) -> None:
     _lines(_stack_file(run), lambda ls: [change(x) for x in ls])
 
 
+def _py_line(line: str):
+    return lambda run: _lines(_stack_file(run), lambda ls: [*ls, line])
+
+
+BIDI = "".join(map(chr, (0x61C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A))))
+
+
+def _turn_around(value):
+    """Each text in a JSON value, with marks at which a terminal writes from right to left."""
+    if isinstance(value, dict):
+        return {key: _turn_around(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_turn_around(item) for item in value]
+    return f"{value[:1]}{BIDI}{value[1:]}" if isinstance(value, str) and len(value) > 1 else value
+
+
+def _bidi(run: Path) -> None:
+    def change(line: str) -> str:
+        tag, value = ("", line) if line.startswith("{") else (line[:2], line[2:])
+        if tag not in ("", "H ", "C ", "T "):
+            return line
+        return tag + json.dumps(_turn_around(json.loads(value)))
+
+    _meta(**_turn_around(json.loads((run / "meta.json").read_text())))(run)
+    for path in (*run.glob("*.jsonl"), *run.glob("py-*")):
+        _lines(path, lambda ls: [change(x) for x in ls])
+    (run / "fault-1.txt").write_text(f"Fatal {BIDI}Python error\n")
+
+
 def _output_seq(run: Path) -> None:
     _lines(run / "output.0.jsonl", lambda ls: [json.dumps({"seq": "a"}), *ls[1:]])
     (run / "output.1.jsonl").write_text(json.dumps({"seq": 1}) + "\n")
@@ -184,6 +217,11 @@ DAMAGE = {
     "stack header sequence of the wrong type": _py_header(seq="x"),
     "stack header command not a list": _py_header(argv=5),
     "escapes in code names": _py_names,
+    "a thread with an infinite number": _py_line('T [Infinity,"x"]'),
+    "a thread with a number out of range": _py_line('T [1e400,"x"]'),
+    "marks that turn the text around": _bidi,
+    "whykilled's pid out of range": _meta(supervisor_pid=1 << 40),
+    "whykilled's pid below zero": _meta(supervisor_pid=-1),
 }
 
 
@@ -201,9 +239,213 @@ def test_a_damaged_record_gives_a_report_or_one_line_and_never_escapes(
     if done.returncode == 1:
         assert len(done.stderr.splitlines()) == 1 and done.stderr.startswith("whykilled: ")
     for text in (done.stdout, done.stderr):
-        assert not any(c in text for c in "\x1b\x07\x9b"), text[-2000:]
+        assert not any(c in text for c in "\x1b\x07\x9b" + BIDI), text[-2000:]
     if as_json and done.returncode == 0:
         json.loads(done.stdout)
+
+
+@pytest.mark.parametrize(
+    "damage", [name for name in DAMAGE if name.startswith(("a thread", "marks"))]
+)
+def test_one_bad_line_costs_no_more_than_itself(good_record, tmp_path, base, damage):
+    run = tmp_path / good_record.name
+    shutil.copytree(good_record, run)
+    DAMAGE[damage](run)
+    report = run_cli("why", str(run), base=base).stdout
+    assert "in stuck\n" in report and "red and a bell" in report, report
+
+
+@pytest.mark.parametrize("pid", [1 << 40, 1 << 31, 0, -1], ids=str)
+def test_a_pid_out_of_range_in_an_old_record_does_not_stop_a_run(good_record, base, pid):
+    run = base / RUNS / good_record.name
+    shutil.copytree(good_record, run)
+    _meta(supervisor_pid=pid)(run)
+    (run / "events.jsonl").write_text("")  # so whykilled looks whether it still runs
+    done = run_cli("run", "--keep", "1", "--", "echo", "the job ran", base=base)
+    assert (done.returncode, done.stdout, done.stderr) == (0, "the job ran\n", "")
+    assert not run.exists()
+
+
+STACKS = """\
+H {"v":1,"pid":100,"ppid":1,"seq":0,"born":5.0,"start":7,"t":1.0,"interval":0.1,"argv":["a"]}
+C [0,"/a/b.py","work",1]
+T [1,"MainThread"]
+S 1700000001.0 1=0:3
+L 0.5
+= 1700000002.0
+N 1700000003.0 profiler
+X 1700000009.0
+"""
+WRONG = (None, -1, float("inf"), 10**400, f"x\x1b[2J{BIDI}", [None], {})
+
+
+def _places(value, at=()):
+    yield at
+    if isinstance(value, (dict, list)):
+        for key in value if isinstance(value, dict) else range(len(value)):
+            yield from _places(value[key], (*at, key))
+
+
+def _with(value, at, new):
+    if not at:
+        return new
+    value = value.copy()
+    value[at[0]] = _with(value[at[0]], at[1:], new)
+    return value
+
+
+def test_no_single_wrong_value_makes_a_record_unreadable(rb, tmp_path):
+    """One of each kind of row that whykilled writes, and each value in them wrong in turn."""
+    static = {"total": 4 * GIB, "parents": [{"path": "/a", "max": GIB, "alone": True}]}
+    roomy = host(GIB, total=4 * GIB, swap_total=GIB, swap_free=0, psi=1.5)
+    full = cg(256 * MIB, oom_kill=1, oom=1, hits=9, psi=60.0, swap=MIB, peak=256 * MIB)
+    readings = {"above": [1], "drift": 0.1, "slept": 0.0}
+    b = rb(python="3.12.1", kernel="6.8", cwd="/a", id="x", whykilled="0", pid1=False)
+    b.baseline(cg=cg(MIB), host=host(3 * GIB, total=4 * GIB), static=static, **readings)
+    b.sample(0.5, mem=200 * MIB, rss=MIB, n=2, child=MIB, cg=cg(MIB), host=roomy, **readings)
+    more = {"shm": [1, 2], "took": 0.1, "more": True, "top": [[7, MIB, "a"]], "gpu": [[0, 1, 2]]}
+    b.sample(1.0, mem=250 * MIB, n=2, cg=full, host=roomy, **more, **readings)
+    b.signal(1.1, kills=[1, 1]).kmsg(1.2, "Memory cgroup out of memory: Killed process 100 (a)")
+    b._event(1.3, "stop", sig=20, name="SIGTSTP")._event(1.4, "timer", left=1.0)
+    b._event(1.5, "lost", stream="o", bytes=5, error="No space left on device")
+    b._event(1.6, "gpu", error="x")._event(1.7, "note", text="x")
+    b.exit(2.0, signal=9, cpu=1.0, cpu_limit=9).final(cg=full, host=roomy, static=static)
+    rows = {
+        "meta.json": [b.meta],
+        "events.jsonl": b.events,
+        "samples.jsonl": b.samples,
+        "output.0.jsonl": [{"seq": 0}, {"t": rb.START, "s": "o", "d": "hello\n"}],
+    }
+    texts = {name: "".join(json.dumps(row) + "\n" for row in rows[name]) for name in rows}
+    for name, text in {**texts, "py-100.0": STACKS, "fault-100.txt": ""}.items():
+        (tmp_path / name).write_text(text)
+
+    def look(what: str) -> None:
+        try:
+            record = load_record(tmp_path)
+            diagnosis = classify(record)
+            text = render(record, diagnosis, all_stacks=True)
+            json.dumps(to_json(record, diagnosis))
+        except Exception as exc:
+            pytest.fail(f"{type(exc).__name__}: {exc}, with {what}")
+        assert not any(c in text for c in "\x1b\x07\x9b" + BIDI), what
+
+    look("nothing")
+    for name, all_of_it in rows.items():
+        for n, row in enumerate(all_of_it):
+            for at in _places(row):
+                for new in WRONG:
+                    changed = [*all_of_it[:n], _with(row, at, new), *all_of_it[n + 1 :]]
+                    (tmp_path / name).write_text("".join(json.dumps(r) + "\n" for r in changed))
+                    look(f"{name}: {row.get('k')} {at} = {new!r}"[:200])
+        (tmp_path / name).write_text(texts[name])
+    lines = STACKS.splitlines()
+    for n, line in enumerate(lines):
+        for new in WRONG:
+            values = [str(new), json.dumps(new)]
+            if line[2] in "[{":
+                value = json.loads(line[2:])
+                values += [json.dumps(_with(value, at, new)) for at in _places(value) if at]
+            for text in values:
+                changed = [*lines[:n], line[:2] + text.replace("\n", " "), *lines[n + 1 :]]
+                (tmp_path / "py-100.0").write_text("\n".join(changed) + "\n")
+                look(f"{line[:2]}{text[:100]}")
+
+
+# ------------------------------------------------------ files that are none, or have no end
+
+SPECIAL = {
+    "a pipe": os.mkfifo,
+    "a link to a device": lambda path: os.symlink("/dev/zero", path),
+    "a link to a file": lambda path: os.symlink(__file__, path),  # which can be a private one
+    "a folder": os.mkdir,
+    "a file of 4 GiB": lambda path: os.truncate(os.open(path, os.O_WRONLY | os.O_CREAT), 4 * GIB),
+}
+RECORD_FILES = (
+    *("meta.json", "events.jsonl", "samples.jsonl", "output.0.jsonl", "py-7.0", "fault-7.txt"),
+)
+
+
+def run_measured(*args: str, base: Path, tmp_path: Path) -> tuple[int, str, str, float]:
+    """The exit code, stdout and stderr of whykilled, and the most memory that it had in MiB."""
+    paths = tmp_path / "stdout", tmp_path / "stderr"
+    with open(paths[0], "wb") as out, open(paths[1], "wb") as err:
+        env = dict(os.environ, WHYKILLED_DIR=str(base))
+        proc = subprocess.Popen(cli(*args), env=env, stdin=-3, stdout=out, stderr=err)
+    timer = threading.Timer(60, proc.kill)
+    timer.start()
+    _, status, used = os.wait4(proc.pid, 0)
+    timer.cancel()
+    proc.returncode = os.waitstatus_to_exitcode(status)
+    most = used.ru_maxrss / (MIB if sys.platform == "darwin" else 1024)
+    return proc.returncode, paths[0].read_text(), paths[1].read_text(), most
+
+
+def test_the_longest_command_lines_leave_a_record_that_can_be_read(base):
+    # What is no text takes 6 times as much room in the record.
+    more = ["\udcff" * 100_000] * 8  # Linux takes no longer ones, and macOS no more of them
+    code = "import time; time.sleep(0.5); raise SystemExit(3)"
+    done = run_cli("run", "--", PY, "-c", code, *more, base=base)
+    assert done.returncode == 3 and "exited with code 3" in done.stderr, done.stderr
+    (run,) = list_runs(base)
+    record = load_record(run)
+    (process,) = record.py.values()
+    for argv in (record.meta["argv"], process.argv):
+        assert argv[1:] == ["-c", code, *more[:2], "..."]
+    assert process.samples
+    assert max(path.stat().st_size for path in run.iterdir()) < 2 << 20
+    assert why_json(base)["command"][-1] == "..."
+
+
+@pytest.mark.parametrize("kind", SPECIAL)
+def test_no_file_of_a_record_holds_whykilled_up_or_fills_the_memory(
+    good_record, base, tmp_path, kind
+):
+    runs = {name: base / RUNS / f"20200101-000000-{n:03d}-1" for n, name in enumerate(RECORD_FILES)}
+    for name, run in runs.items():
+        shutil.copytree(good_record, run)
+        _meta(id=run.name)(run)
+        (run / name).unlink(missing_ok=True)
+        SPECIAL[kind](run / name)
+    calls = {
+        "list": ("list",),
+        "why": ("why", str(runs["meta.json"])),
+        "why, with stacks": ("why", str(runs["py-7.0"])),
+        "run": ("run", "--keep", "1", "--", "echo", "the job ran"),
+    }
+    for what, call in calls.items():
+        code, out, err, most = run_measured(*call, base=base, tmp_path=tmp_path)
+        assert "Traceback" not in err and most < 400, (what, code, err, most)
+        if what == "run":
+            assert (code, out, err) == (0, "the job ran\n", "")
+        elif what == "list":
+            assert code == 0, err
+            shown = [line.split()[0] for line in out.splitlines()[1:]]
+            assert shown == [run.name for name, run in runs.items() if name != "meta.json"]
+        elif what == "why, with stacks" and kind == "a file of 4 GiB":  # the rest can be read
+            assert (code, err) == (0, "") and "whose stacks were not read" in out
+        else:
+            assert (code, len(err.splitlines())) == (1, 1) and err.startswith("whykilled: "), err
+    # What is no record of whykilled's is left alone. The others were too many. Of those, a
+    # folder is left, because whykilled makes none by that name.
+    left = runs if kind == "a folder" else ["meta.json"]
+    assert sorted((base / RUNS).iterdir()) == [*(runs[name] for name in left), *list_runs(base)]
+    assert len(list_runs(base)) == 1
+    assert all(os.listdir(runs[name]) == [name] for name in left if name != "meta.json")
+
+
+def test_a_source_file_that_is_none_does_not_hold_the_report_up(good_record, base, tmp_path):
+    run = tmp_path / good_record.name
+    shutil.copytree(good_record, run)
+    os.mkfifo(tmp_path / "pipe")
+    names = [str(tmp_path / "pipe"), "/dev/zero", "/dev/stdin", str(tmp_path), "a\0b", ""]
+    stack = [f"C {json.dumps([900 + n, name, f'f{n}', 1])}" for n, name in enumerate(names)]
+    frames = ",".join(f"{900 + n}:1" for n in range(len(names)))
+    now = json.loads((run / "events.jsonl").read_text().splitlines()[-1])["t"]
+    _lines(_stack_file(run), lambda ls: [*ls, *stack, f"S {now} 1={frames}"])
+    code, out, err, most = run_measured("why", str(run), base=base, tmp_path=tmp_path)
+    assert (code, err) == (0, "") and most < 400
+    assert [f"in f{n}\n" in out for n in range(len(names))] == [True] * len(names), out
 
 
 def test_a_record_that_cannot_be_read_is_one_line_in_why_and_a_row_in_list(good_record, base):
@@ -351,6 +593,38 @@ def test_a_command_runs_where_hardly_any_file_can_be_open(base, limit):
     assert done.returncode == 7 and done.stdout == "ran\n", done.stderr
     assert "Running the command without a record." in done.stderr
     assert "Traceback" not in done.stderr and not list_runs(base)
+
+
+@pytest.mark.parametrize("terminal", [False, True], ids=["pipes", "a terminal and a pipe"])
+def test_the_files_that_whykilled_counts_on_are_enough(base, terminal):
+    # The record is complete with as many as that, and so is the report on it.
+    command = 'sleep 0.6; "$0" -c "import time; time.sleep(0.3)"; echo ran; kill -9 $$'
+    command = [
+        "-c",
+        f'ulimit -n {3 + FILES} && exec "$@"',
+        "sh",
+        *cli("run", "--", "sh", "-c", command),
+    ]
+    env = dict(os.environ, WHYKILLED_DIR=str(base))
+    master, slave = pty.openpty()
+    try:
+        done = subprocess.run(
+            ["sh", *command, PY],
+            env=env,
+            stdin=slave if terminal else subprocess.DEVNULL,
+            stdout=slave if terminal else subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60,
+        )
+    finally:
+        os.close(slave)
+        os.close(master)
+    assert done.returncode == 137 and "  | ran\n" in done.stderr, done.stderr
+    record = load_record(list_runs(base)[-1])
+    assert record.exit["signal"] == 9 and record.samples and record.final is not None
+    assert any(python.samples for python in record.py.values())
+    assert not record.all("note")
 
 
 # --------------------------------------------------- unusual places and commands
@@ -716,35 +990,37 @@ def test_the_report_at_the_end_shows_the_last_lines_of_output(base):
 
 SHOWS_THE_HOOK = """
 import os, sys
-folder = sys.modules["_whykilled_hook"]._STATE["home"]
+folder = sys.modules["_whykilled_hook"].__spec__.origin.rpartition("/")[0]
 print("hook", folder)
 print("bytecode", *os.listdir(os.path.join(folder, "__pycache__")))
 """
 
 
-def test_bytecode_of_the_hook_goes_into_the_record_and_not_the_install(base):
+@pytest.mark.skipif(sys.platform == "darwin", reason="there the job loads the installed hook")
+def test_bytecode_of_the_hook_goes_into_the_record_and_not_the_install(base, tmp_path):
     before = {p.name: p.stat().st_mtime_ns for p in Path(HOOK_DIR).glob("__pycache__/*")}
     # The job may write bytecode, whykilled itself may not (-B): from a checkout, it would
     # write its own next to the sources.
-    env = dict(os.environ, WHYKILLED_DIR=str(base), PYTHONDONTWRITEBYTECODE="")
+    env = dict(os.environ, WHYKILLED_DIR=str(base), PYTHONDONTWRITEBYTECODE="", HOME=str(tmp_path))
     env.pop("PYTHONPATH", None)
     command = [sys.executable, "-B", "-m", "whykilled", "run", "--", PY, "-c", SHOWS_THE_HOOK]
     done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
     assert done.returncode == 0
     shown = dict(line.split(" ", 1) for line in done.stdout.splitlines())
-    copy = list_runs(base)[-1] / "whykilled-hook"
-    assert shown["hook"] == str(copy)
+    copy = hook_of(list_runs(base)[-1])
+    assert shown["hook"] == copy
     assert f"sitecustomize.{sys.implementation.cache_tag}.pyc" in shown["bytecode"].split()
-    assert not copy.exists()  # nothing loads it any more once the run is over
+    assert not os.path.exists(copy)  # nothing loads it any more once the run is over
     after = {p.name: p.stat().st_mtime_ns for p in Path(HOOK_DIR).glob("__pycache__/*")}
     assert after == before
 
 
-def test_the_job_loads_the_bytecode_compiled_at_install_time(base):
+def test_the_job_loads_the_bytecode_compiled_at_install_time(base, tmp_path):
     tag = sys.implementation.cache_tag
     if not (Path(HOOK_DIR) / "__pycache__" / f"sitecustomize.{tag}.pyc").exists():
         pytest.skip("this install has no bytecode of the hook")
-    done = run_cli("run", "--", PY, "-v", "-c", "pass", base=base)
+    env = {"HOME": str(tmp_path)}
+    done = run_cli("run", "--", PY, "-v", "-c", "pass", base=base, env=env)
     assert done.returncode == 0
-    copy = list_runs(base)[-1] / "whykilled-hook"
-    assert f"# {copy}/__pycache__/sitecustomize.{tag}.pyc matches {copy}" in done.stderr
+    place = hook_of(list_runs(base)[-1])
+    assert f"# {place}/__pycache__/sitecustomize.{tag}.pyc matches {place}" in done.stderr

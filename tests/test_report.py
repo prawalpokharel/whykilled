@@ -7,10 +7,11 @@ import os
 import pytest
 
 from conftest import GIB, MIB, RecordBuilder, cg, host
+from whykilled import report
 from whykilled.classify import classify
 from whykilled.probes import pid_space, process_start
 from whykilled.record import Frame, PyRecord, StackSample
-from whykilled.report import one_line, pick_python, render, to_json
+from whykilled.report import SOURCE_MOST, one_line, pick_python, render, to_json
 
 START = RecordBuilder.START
 ROOMY = host(8 * GIB)
@@ -100,6 +101,109 @@ def test_a_source_line_brings_no_escape_codes_to_the_terminal(tmp_path):
     text = text_of(b)
     assert "      work()  # RED" in text and "done\n" in text
     assert not any(ord(c) < 32 or 127 <= ord(c) < 160 for c in text.replace("\n", ""))
+
+
+SOURCES = {
+    "utf-8": ("# one\nprint('\u00e9')\n".encode(), "print('\u00e9')"),
+    "a byte order mark": ("\ufeff# one\nprint('\u00e9')\n".encode(), "print('\u00e9')"),
+    "latin-1": ("# coding: latin-1\nprint('\u00e9')\n".encode("latin-1"), "print('\u00e9')"),
+    "lines of Windows": (b"# one\r\nprint(2)\r\n", "print(2)"),
+    "lines of an old Mac": (b"# one\rprint(2)\r", "print(2)"),
+    "no end of the line": (b"\n\tprint(2)", "print(2)"),
+    "a long line": (
+        b"#\nx = '" + "\u00e9".encode() * 500,
+        "x = '" + "\u00e9" * 192 + "...",
+    ),
+    "no such line": (b"# one\n", None),
+    "an empty line": (b"# one\n   \n", None),
+    "not in its encoding": (b"# one\nprint('\xe9')\n", None),
+    "an unknown encoding": (b"# coding: nonsense\nprint(2)\n", None),
+    "no encoding of text": (b"# coding: zlib\nprint(2)\n", None),
+    "as long as may be": (b"#\nprint(2)\n".ljust(SOURCE_MOST, b"\n"), "print(2)"),
+    "too long": (b"#\nprint(2)\n".ljust(SOURCE_MOST + 1, b"\n"), None),
+}
+
+
+@pytest.mark.parametrize("source", SOURCES)
+def test_the_source_line_is_the_one_that_python_ran(tmp_path, source):
+    path = tmp_path / "job.py"
+    data, line = SOURCES[source]
+    path.write_bytes(data)
+    os.utime(path, (START - 100, START - 100))
+    b = killed()
+    b.py[100] = python(100, [StackSample(START + 10.1, {1: [Frame(str(path), 2, "work")]})])
+    _, _, after = text_of(b).partition(f'    File "{path}", line 2, in work\n')
+    assert after.partition("\n")[0] == ("" if line is None else f"      {line}")
+
+
+def test_a_source_that_is_no_regular_file_is_not_even_opened(tmp_path, monkeypatch):
+    # To open a device can do something, as with a tape drive or a serial port.
+    path = tmp_path / "job.py"
+    os.mkfifo(path)
+    os.utime(path, (START - 100, START - 100))
+    opened = []
+    monkeypatch.setattr(report, "open_regular", lambda path, **_more: opened.append(path))
+    b = killed()
+    b.py[100] = python(100, [StackSample(START + 10.1, {1: [Frame(str(path), 2, "work")]})])
+    assert f'File "{path}", line 2, in work' in text_of(b) and opened == []
+
+
+def test_a_record_that_others_can_have_written_shows_no_source_lines(tmp_path):
+    # They could have it name any file that only this user can read.
+    path = tmp_path / "private"
+    path.write_text("a private line\n")
+    os.utime(path, (START - 100, START - 100))
+    b = killed()
+    b.py[100] = python(100, [StackSample(START + 10.1, {1: [Frame(str(path), 1, "work")]})])
+    rec = b.build()
+    texts = []
+    for rec.mine in (True, False):
+        texts.append(render(rec, classify(rec)))
+        assert f'    File "{path}", line 1, in work\n' in texts[-1]
+    assert ["a private line" in text for text in texts] == [True, False]
+
+
+@pytest.mark.parametrize(("length", "shown"), [(20, 1000), (2000, 32)])
+def test_a_report_shows_no_more_source_lines_than_any_real_one_has(tmp_path, length, shown):
+    # A record can name each line of each file on the disk, and one after the other.
+    path = tmp_path / "job.py"
+    lines = [f"line_{n}()" for n in range(1, 1041)]
+    path.write_text("".join(line.ljust(length - 1) + "\n" for line in lines))
+    os.utime(path, (START - 100, START - 100))
+    b = killed()
+    frames = [Frame(str(path), line, "work") for line in range(1, 1041)]
+    threads = {tid: frames[tid * 10 : tid * 10 + 10] for tid in range(104)}
+    b.py[100] = python(100, [StackSample(START + 10.1, threads)])
+    text = text_of(b, all_stacks=True)
+    assert sum(f"      {line}\n" in text for line in lines) == shown
+    assert text.count(f'File "{path}"') == 1040
+
+
+def test_stacks_that_were_not_read_are_counted():
+    b = killed()
+    b.py[100] = python(100, [StackSample(START + 10.1, {1: stack("step")})])
+    rec = b.build()
+    assert "not read" not in render(rec, classify(rec))
+    rec.unread = set(range(200, 207))
+    text = render(rec, classify(rec))
+    assert "\n  + 7 more whose stacks were not read, because there are too many\n" in text
+    rec.py.clear()
+    text = render(rec, classify(rec))
+    assert "\n  none: there are more in the record than whykilled reads\n" in text
+
+
+def test_the_text_of_a_crash_is_cut_after_40_lines():
+    b = killed()
+    frames = [f'  File "/app/a.py", line {n} in f' for n in range(60)]
+    crash = ["Fatal Python error: Segmentation fault", "", "Current thread 0x1:", *frames]
+    b.faults[100] = "\n".join(crash)
+    text = text_of(b)
+    assert f"  {frames[36]}\n  ... 23 more lines in fault-100.txt\n" in text
+    # How many there are is not known when the file was not read as a whole.
+    b.faults[100] = "\n".join([crash[0], "...", *crash[2:]])
+    assert f"  {frames[36]}\n  ... more lines in fault-100.txt\n" in text_of(b)
+    b.faults[100] = "\n".join(crash[:40])
+    assert "more lines in" not in text_of(b)
 
 
 def test_other_threads_and_processes_are_counted_and_printed_with_all():
@@ -406,7 +510,10 @@ def test_a_process_whose_stacks_ended_early_says_why(reason, words):
 def test_no_python_process_in_the_record():
     text = text_of(killed())
     assert "Last Python stack\n  none: no Python process loaded the hook." in text
-    assert "interpreters started with -I, -E or -S" in flat(text)
+    assert "It loads through PYTHONPATH. Interpreters started with -I, -E or -S" in flat(text)
+    text = flat(text_of(killed(RecordBuilder(hook="/opt/whykilled/_hook"))))
+    assert "It loads through PYTHONPATH from /opt/whykilled/_hook. Interpreters" in text
+    assert "neither are those in a container that does not have this folder" in text
     off = text_of(killed(RecordBuilder(stack_interval=0)))
     assert "  none: stack sampling was off for this run" in off
 

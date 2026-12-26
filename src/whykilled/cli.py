@@ -230,7 +230,7 @@ def _read_run(path: Path) -> tuple[Record, Diagnosis]:
     a moment ago looks like one that goes on. Wait for its next entry, or until there should
     have been one.
     """
-    record = load_record(path)
+    record = load_record(path, every=False)
     diagnosis = classify(record)
     wait = diagnosis.settles_in
     if wait is None or wait > PATIENCE:
@@ -242,7 +242,7 @@ def _read_run(path: Path) -> tuple[Record, Diagnosis]:
     seen, until = record.supervisor_last(), time.monotonic() + wait + 0.1
     while diagnosis.settles_in is not None and time.monotonic() < until:
         time.sleep(0.25)
-        record = load_record(path)
+        record = load_record(path, every=False)
         diagnosis = classify(record)
         if record.supervisor_last() != seen:
             break
@@ -317,7 +317,7 @@ def _list(args: argparse.Namespace) -> int:
     rows = [("RUN", "STARTED", "LENGTH", "ENDED AS", "COMMAND")]
     for path in runs:
         try:
-            record = load_record(path)
+            record = load_record(path, every=False)
             diagnosis = classify(record)
             rows.append(
                 (

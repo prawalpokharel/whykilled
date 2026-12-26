@@ -14,7 +14,8 @@ from pathlib import Path
 
 import pytest
 
-from whykilled.record import Record
+from whykilled.record import HOOK_NAME, Record
+from whykilled.supervisor import HOOK_DIR
 
 # A shell without job control that starts the suite with `&` ignores SIGINT, and every
 # process started from here would inherit that. whykilled leaves a signal alone that was
@@ -309,6 +310,12 @@ def start_cli(*args, base: Path, only: bool = False, **kwargs) -> subprocess.Pop
     )
 
 
+def hook_of(run: Path) -> str:
+    """Where the job of this run loaded the hook from, in a folder that no other user can write to
+    and on the file system of $HOME: a copy in the record. On macOS it is the installed one."""
+    return HOOK_DIR if sys.platform == "darwin" else str(run / HOOK_NAME)
+
+
 def why_json(base: Path, *args: str) -> dict:
     done = run_cli("why", "--json", *args, base=base)
     assert done.returncode == 0, done.stderr
@@ -386,4 +393,12 @@ def own_blocked_signals():
 def base(tmp_path):
     path = tmp_path / "records"
     path.mkdir()
+    return path
+
+
+@pytest.fixture
+def run_dir(tmp_path):
+    """An empty folder, as whykilled makes one for each run."""
+    path = tmp_path / "run"
+    path.mkdir(mode=0o700)
     return path

@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
-import linecache
+import io
+import itertools
 import os
+import stat
 import textwrap
+import tokenize
 
 from .classify import Diagnosis
-from .record import Frame, PyRecord, Record, clean_text
+from .record import LEFT_OUT, Frame, PyRecord, Record, clean_text, open_regular, read_start
 from .text import fmt_command, fmt_day, fmt_secs
 
 WIDTH = 100
+SOURCE_LINES = 1000  # at most in a report,
+SOURCE_MOST = 2 << 20  # from files of so many bytes at most,
+SOURCES_MOST = 64 << 20  # and of so many in all, where a file counts again for each line of it
 KILL_CAUSES = (
     "oom-cgroup",
     "oom-host",
@@ -70,17 +76,52 @@ def pick_python(rec: Record) -> PyRecord | None:
     return min(sampled, key=lambda r: r.started or 0.0)
 
 
-def _source(frame: Frame, started: float | None) -> str | None:
-    """The source line of a frame, unless the file changed after the run began."""
-    try:
-        if started is not None and os.path.getmtime(frame.file) > started:
-            return None
-    except OSError:
-        return None
-    return clean_text(linecache.getline(frame.file, frame.line).strip()) or None
+class _Sources:
+    """The source lines for the stacks of one report, if the files did not change after the run
+    began.
+
+    The names of the files come from the record, and can be those of anything. Out of the record
+    of another user, they would have a report that others get to see show lines of files that
+    only this user can read. So there are no source lines for such a record.
+    """
+
+    def __init__(self, rec: Record) -> None:
+        self.started = rec.started
+        self.left = SOURCES_MOST if rec.mine else -1
+        self.lines: dict[tuple[str, int], str] = {}
+
+    def line(self, frame: Frame) -> str:
+        """The start of the line that a frame is at, or nothing."""
+        key = frame.file, frame.line
+        if key not in self.lines and len(self.lines) < SOURCE_LINES:
+            try:
+                self.lines[key] = clean_text(self._read(*key).strip())
+            except (OSError, ValueError, SyntaxError, LookupError):  # no text, or no name
+                self.lines[key] = ""
+        return self.lines.get(key, "")
+
+    def _read(self, path: str, number: int) -> str:
+        if self.left < 0:
+            return ""
+        st = os.stat(path)
+        if self.started is not None and st.st_mtime > self.started:
+            return ""
+        if not stat.S_ISREG(st.st_mode):  # to open a device can already set it off
+            return ""
+        if st.st_size > min(SOURCE_MOST, self.left):
+            return ""
+        self.left -= st.st_size
+        data = read_start(open_regular(path, links=True), SOURCE_MOST)
+        lines = data.splitlines()
+        if not 0 < number <= len(lines):
+            return ""
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
+        start = lines[number - 1].strip()[:800]  # which is enough for 200 characters
+        text = start.decode(encoding, "replace")
+        return text if len(text) <= 200 else text[:197] + "..."
 
 
-def _stack_lines(frames: list[Frame], cut: bool, started: float | None, limit: int) -> list[str]:
+def _stack_lines(frames: list[Frame], cut: bool, sources: _Sources, limit: int) -> list[str]:
     shown = frames[:limit]
     hidden = len(frames) - len(shown)
     lines = []
@@ -89,7 +130,7 @@ def _stack_lines(frames: list[Frame], cut: bool, started: float | None, limit: i
         lines.append(f"    ... {count}outer frames not shown")
     for frame in reversed(shown):
         lines.append(f'    File "{frame.file}", line {frame.line}, in {frame.func}')
-        source = _source(frame, started)
+        source = sources.line(frame)
         if source:
             lines.append(f"      {source}")
     return lines
@@ -204,7 +245,7 @@ def _why_no_sample(rec: Record, py: PyRecord, end: float | None) -> str:
 
 
 def _process_block(
-    rec: Record, diag: Diagnosis, py: PyRecord, all_threads: bool, limit: int
+    rec: Record, diag: Diagnosis, py: PyRecord, sources: _Sources, all_threads: bool, limit: int
 ) -> list[str]:
     end = diag.facts.get("ended")
     last_entry = diag.facts.get("last_entry") if end is None else end
@@ -223,16 +264,16 @@ def _process_block(
         name = py.names.get(tid, "?")
         age = _age(diag, sample.t)
         lines.append(f"  {title}, thread {name}{age and f', sampled {age}'}")
-        lines.extend(_stack_lines(sample.threads[tid], tid in sample.cut, rec.started, limit))
+        lines.extend(_stack_lines(sample.threads[tid], tid in sample.cut, sources, limit))
     if not all_threads and len(tids) > 1:
         names = ", ".join(py.names.get(tid, "?") for tid in tids[1:6])
         more = "" if len(tids) <= 6 else ", ..."
         lines.append(f"    + {len(tids) - 1} more threads ({names}{more}); --all prints them")
     interval = float(py.interval or 0.1)
     quiet = max(1.0, 10 * interval)  # seconds without a sample that need a word
-    later = [s for s in py.samples[-1:] if s is not sample]  # with no thread in Python code
-    if later:
-        later = [s for s in py.samples if s.t > sample.t][:1] or later
+    # The first of the samples after that one, which show no thread in Python code. Its time can
+    # be an earlier one, because a clock can be set back.
+    later = list(itertools.takewhile(lambda s: not s.threads, reversed(py.samples)))[-1:]
     if blind:
         lines.extend(_wrap("    note: ", f"no stack was taken after that: {blind}."))
     elif later:
@@ -296,6 +337,8 @@ def _python_section(rec: Record, diag: Diagnosis, all_stacks: bool, limit: int) 
     if py is None:
         if rec.child_pid is None:
             reason = NOT_STARTED
+        elif rec.unread:
+            reason = "there are more in the record than whykilled reads"
         elif rec.meta.get("no_hook") == "colon":
             reason = (
                 "the path of the record had a colon in it. The hook that takes the stacks loads "
@@ -304,23 +347,31 @@ def _python_section(rec: Record, diag: Diagnosis, all_stacks: bool, limit: int) 
         elif not rec.meta.get("stack_interval"):
             reason = "stack sampling was off for this run"
         else:
+            place = rec.meta.get("hook")
             reason = (
-                "no Python process loaded the hook. It loads through PYTHONPATH, so "
-                "interpreters started with -I, -E or -S and frozen applications are not sampled"
+                "no Python process loaded the hook. It loads through PYTHONPATH"
+                f"{place and f' from {place}' or ''}. Interpreters started with -I, -E or -S and "
+                "frozen applications are not sampled, and neither are those in a container that "
+                "does not have this folder"
             )
         return ["Last Python stack", *_wrap("  none: ", reason)]
     lines = ["Last Python stack (most recent call last)"]
-    lines.extend(_process_block(rec, diag, py, all_stacks, limit))
+    sources = _Sources(rec)
+    lines.extend(_process_block(rec, diag, py, sources, all_stacks, limit))
     others = [r for pid, r in sorted(rec.py.items()) if pid != py.pid]
     if others and all_stacks:
         for other in others:
-            lines.extend(_process_block(rec, diag, other, True, limit))
+            lines.extend(_process_block(rec, diag, other, sources, True, limit))
     elif others:
         pids = ", ".join(str(r.pid) for r in others[:8])
         more = "" if len(others) <= 8 else ", ..."
         lines.append(
             f"  + {len(others)} more Python processes left a stack record "
             f"(pids {pids}{more}); --all prints them"
+        )
+    if rec.unread:
+        lines.append(
+            f"  + {len(rec.unread)} more whose stacks were not read, because there are too many"
         )
     return lines
 
@@ -332,7 +383,8 @@ def _fault_section(rec: Record) -> list[str]:
         body = text.splitlines()
         lines.extend(f"  {line}" for line in body[:40])
         if len(body) > 40:
-            lines.append(f"  ... {len(body) - 40} more lines in fault-{pid}.txt")
+            count = "" if body[1] == LEFT_OUT.decode() else f"{len(body) - 40} "
+            lines.append(f"  ... {count}more lines in fault-{pid}.txt")
     return lines
 
 

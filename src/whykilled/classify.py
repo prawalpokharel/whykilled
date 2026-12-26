@@ -533,7 +533,7 @@ class _View:
     @cached_property
     def pids(self) -> set[int]:
         """The processes of the job that the record knows."""
-        pids = {self.rec.child_pid, *self.rec.py}
+        pids = {self.rec.child_pid, *self.rec.py, *self.rec.unread}
         for sample in self.rec.samples:
             pids.update(row[0] for row in sample.get("top") or [] if row)
         return {pid for pid in pids if isinstance(pid, int)}
@@ -780,11 +780,12 @@ class _View:
         """Do the stacks show that the process which the command waited for survived the OOM
         kill at `t`? The victim was another one then, such as a worker of that process."""
         py, child, seen = self.rec.py, self.rec.child_pid, self._seen(t)
+        python = {*py, *self.rec.unread}
         last = [
             rec.samples[-1].t
             for pid, rec in py.items()
             if pid != child
-            and (rec.ppid == child or rec.ppid not in py)
+            and (rec.ppid == child or rec.ppid not in python)
             and rec.samples
             and rec.exit_t is None
         ]
