@@ -8,33 +8,23 @@ permissions:
   contents: read
 
 jobs:
-  two-users:
+  tools:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        code: [checked, fixed]
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
-      - name: Put the code that was checked in place of the new one
-        if: matrix.code == 'checked'
-        run: |
-          git checkout 7723d37dd16dcab30400a3c5fde414b01c21d602 -- src
-          git status --short
-      - name: The tests of the shared folder, as root in Debian
-        run: |
-          docker build -q --target test -t whykilled-test .
-          docker run --rm --init whykilled-test python -m pytest -m "not docker" -rs \
-            tests/test_shared_folder.py tests/test_record.py tests/test_probes.py tests/test_robustness.py tests/test_report.py
-      - name: The attack with two real users
-        if: always()
-        run: |
-          sudo mkdir /opt/try && sudo chown "$(id -u)" /opt/try && chmod 755 /opt/try
-          python -m venv /opt/try/v && /opt/try/v/bin/pip install -q .
-          sudo env PATH="$PATH" /opt/try/v/bin/python -I try/dotdot.py /opt/try/v/bin/whykilled /opt/try/v/bin/python
+          python-version: "3.14"
+      - run: |
+          python -m pip --version; uname -m; ldd --version | head -1
+          python -m pip install -q --dry-run --ignore-installed --only-binary :all: --report report.json \
+            build==1.6.1 hatchling==1.33.0 twine==7.0.0
+          python - <<'END'
+          import json
+          items = json.load(open("report.json"))["install"]
+          for item in sorted(items, key=lambda item: item["metadata"]["name"].lower()):
+              meta, info = item["metadata"], item["download_info"]
+              digest = info["archive_info"]["hashes"]["sha256"]
+              print("PIN", f"{meta['name']}=={meta['version']} --hash=sha256:{digest}", info["url"].rsplit("/", 1)[1])
+          END
