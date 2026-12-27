@@ -22,6 +22,7 @@ from whykilled.classify import classify
 from whykilled.record import RUNS, is_record_dir, is_run_dir, list_runs, load_record
 from whykilled.report import render, to_json
 from whykilled.supervisor import FILES, HOOK_DIR
+from whykilled.text import visible
 
 PY = sys.executable
 ROOT = os.geteuid() == 0  # permission bits do not stop root
@@ -252,7 +253,23 @@ def test_one_bad_line_costs_no_more_than_itself(good_record, tmp_path, base, dam
     shutil.copytree(good_record, run)
     DAMAGE[damage](run)
     report = run_cli("why", str(run), base=base).stdout
-    assert "in stuck\n" in report and "red and a bell" in report, report
+    name = visible(_turn_around("stuck")) if damage.startswith("marks") else "stuck"
+    assert f"in {name}\n" in report and "red and a bell" in report, report
+
+
+def test_a_mark_in_the_name_of_the_script_is_written_out_and_the_lines_are_its_own(base, tmp_path):
+    # No terminal shows it, and an older file beside the script has the same name without it.
+    job, other = tmp_path / "jo\u2066b.py", tmp_path / "job.py"
+    job.write_text(JOB)
+    other.write_text("of_another_file()\n" * 20)
+    for path in (job, other):
+        os.utime(path, (1.7e9, 1.7e9))
+    done = run_cli("run", "--", PY, str(job), base=base)
+    name = f"{tmp_path}/jo\\u2066b.py"
+    assert f'    File "{name}", line 6, in stuck\n      time.sleep(0.6)\n' in done.stderr
+    assert "of_another_file" not in done.stderr and "\u2066" not in done.stderr
+    assert "thread \\x1b]0;window title\\x07\\x1b[2Jcleared, sampled" in done.stderr
+    assert why_json(base)["stack"]["frames"][-1]["file"] == str(job)
 
 
 @pytest.mark.parametrize("pid", [1 << 40, 1 << 31, 0, -1], ids=str)
@@ -517,6 +534,20 @@ def test_with_nowhere_to_write_the_command_runs_without_a_record(base, tmp_path)
     finally:
         os.chmod(temp, 0o700)
         os.chmod(base, 0o700)
+
+
+def test_a_circle_of_links_in_place_of_the_record_folder_is_like_one_that_cannot_be_written(
+    tmp_path,
+):
+    # The fallback folder is there after the run. Then whykilled looks whether both are the same.
+    circle = tmp_path / "circle"
+    circle.symlink_to("circle")
+    done = run_cli("run", "--", "echo", "the job ran", base=circle)
+    assert (done.returncode, done.stdout) == (0, "the job ran\n")
+    assert done.stderr.startswith(f"whykilled: cannot write a record under {circle} (")
+    listing = run_cli("list", base=circle)
+    assert listing.returncode == 0 and "echo 'the job ran'" in listing.stdout, listing.stderr
+    assert why_json(circle)["facts"]["exit_code"] == 0
 
 
 @pytest.mark.skipif(ROOT, reason="root owns every folder it makes")

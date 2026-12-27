@@ -8,9 +8,13 @@ permissions:
   contents: read
 
 jobs:
-  dotdot:
+  two-users:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [checked, fixed]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -18,17 +22,19 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Install 0.1.0, the commit that was checked, and this branch
+      - name: Put the code that was checked in place of the new one
+        if: matrix.code == 'checked'
+        run: |
+          git checkout 7723d37dd16dcab30400a3c5fde414b01c21d602 -- src
+          git status --short
+      - name: The tests of the shared folder, as root in Debian
+        run: |
+          docker build -q --target test -t whykilled-test .
+          docker run --rm --init whykilled-test python -m pytest -m "not docker" -rs \
+            tests/test_shared_folder.py tests/test_record.py tests/test_probes.py tests/test_robustness.py tests/test_report.py
+      - name: The attack with two real users
+        if: always()
         run: |
           sudo mkdir /opt/try && sudo chown "$(id -u)" /opt/try && chmod 755 /opt/try
-          git worktree add -q /opt/try/src 7723d37dd16dcab30400a3c5fde414b01c21d602
-          for name in a b c; do python -m venv /opt/try/$name; done
-          /opt/try/a/bin/pip install -q whykilled==0.1.0
-          /opt/try/b/bin/pip install -q /opt/try/src
-          /opt/try/c/bin/pip install -q .
-      - name: The attack with two real users
-        run: |
-          for name in a b c; do
-            sudo env PATH="$PATH" /opt/try/$name/bin/python -I try/dotdot.py \
-              /opt/try/$name/bin/whykilled /opt/try/$name/bin/python
-          done
+          python -m venv /opt/try/v && /opt/try/v/bin/pip install -q .
+          sudo env PATH="$PATH" /opt/try/v/bin/python -I try/dotdot.py /opt/try/v/bin/whykilled /opt/try/v/bin/python

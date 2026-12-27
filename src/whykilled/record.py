@@ -18,7 +18,8 @@ Everything is written with plain write() calls on append-mode descriptors, so wh
 was written before a SIGKILL of the writer is still in the file afterwards.
 
 Everything read back is checked: a value of the wrong type is dropped, and text is
-cleaned of escape sequences and control characters before it can reach a terminal.
+cleaned of escape sequences and control characters before it can reach a terminal. The
+command and the names in a stack are kept as they are, and written out where they are shown.
 
 Other users may be able to write to the folder that holds the runs, as when it is a volume
 of a container. Such a user can move a run away and put another folder in its place, also one
@@ -47,7 +48,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar
 
-from .probes import pid_space
+from .probes import absolute_path, pid_space
 
 FORMAT_VERSION = 1
 RUNS = "whykilled-runs"  # not `runs`, which TensorBoard and others use for their own folders
@@ -74,6 +75,7 @@ OUTPUT_MOST = 320 << 10  # OutputRing goes on in the other file after 64 KiB and
 END_MOST = 256 << 10  # bytes at the end of the events, where the entry of the run's end is
 FAULT_MOST = 64 << 10  # and of what faulthandler wrote, where the main thread is
 LEFT_OUT = b"..."  # the line for what there is before that, which is not read
+NAME_MOST = 4096  # characters of a name in a stack. The hook writes no longer ones
 FAULTS_MOST = 4 << 20  # bytes of all that faulthandler wrote in the processes of a run
 STACKS_MOST = 64 << 20  # and of all their stacks, where short items count for more (_weight)
 FIRST_MOST = 16 << 20  # and of those of the first processes, one of which a report leads with
@@ -82,7 +84,8 @@ FIRST_MOST = 16 << 20  # and of those of the first processes, one of which a rep
 def base_dir(override: str | os.PathLike[str] | None = None) -> Path:
     """Directory that holds all runs: --dir, then WHYKILLED_DIR, then the XDG state dir.
 
-    Always an absolute path, because the job is told about it and may change directory.
+    Always an absolute path, because the job is told about it and may change directory, and one
+    that means the same folder to whykilled and to the Python of the job.
     """
     chosen = override or os.environ.get("WHYKILLED_DIR")
     state = os.environ.get("XDG_STATE_HOME")
@@ -95,7 +98,7 @@ def base_dir(override: str | os.PathLike[str] | None = None) -> Path:
             path = Path.home() / ".local" / "state" / "whykilled"
     except RuntimeError:  # no home directory: a user id without an account, and no $HOME
         return fallback_dir()
-    return path.absolute()
+    return absolute_path(path)
 
 
 def fallback_dir() -> Path:
@@ -104,7 +107,7 @@ def fallback_dir() -> Path:
     $TMPDIR, or /tmp. Not tempfile.gettempdir(): that tries other folders when one cannot
     be written, the current directory last, and a record must not land in a project.
     """
-    return Path(os.environ.get("TMPDIR") or "/tmp").absolute() / f"whykilled-{os.getuid()}"
+    return absolute_path(os.environ.get("TMPDIR") or "/tmp") / f"whykilled-{os.getuid()}"
 
 
 def private_dir(path: Path) -> Path:
@@ -286,7 +289,7 @@ def record_bases(base: Path) -> list[Path]:
     except OSError:
         return bases
     mine = stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077
-    if mine and fallback.resolve() not in [path.resolve() for path in bases]:
+    if mine and os.path.realpath(fallback) not in map(os.path.realpath, bases):
         bases.append(fallback)
     return bases
 
@@ -1025,6 +1028,8 @@ class RunWriter:
 
 @dataclass(slots=True)
 class Frame:
+    """Its names are as the program has them, to find the file. To print one, use visible()."""
+
     file: str
     line: int
     func: str
@@ -1050,7 +1055,7 @@ class PyRecord:
     interval: float | None = None
     forked_from: int | None = None
     samples: list[StackSample] = field(default_factory=list)
-    names: dict[int, str] = field(default_factory=dict)
+    names: dict[int, str] = field(default_factory=dict)  # of its threads. Print with visible()
     exit_t: float | None = None
     blind: tuple[float, str] | None = None  # since when the hook took no stacks, and why
     cut: bool = False  # the disk had no room for what came after the end of its files
@@ -1516,11 +1521,11 @@ def _parse_py_segment(data: bytes) -> tuple[dict, PyRecord, float | None] | None
             elif tag == "C ":
                 cid, file, func, _first = json.loads(rest)
                 if isinstance(file, str) and isinstance(func, str):
-                    codes[str(cid)] = (clean_text(file), clean_text(func))
+                    codes[str(cid)] = (file[:NAME_MOST], func[:NAME_MOST])
             elif tag == "T ":
                 number, name = json.loads(rest)
                 if _int(number) is not None and isinstance(name, str):
-                    part.names[number] = clean_text(name)
+                    part.names[number] = name[:NAME_MOST]
             elif tag == "H ":
                 parsed = json.loads(rest)
                 if isinstance(parsed, dict):

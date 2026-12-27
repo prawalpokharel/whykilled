@@ -228,7 +228,9 @@ def install_hook(run_dir: Path, folder: int) -> str | None:
         return None
     os.mkdir(HOOK_NAME, 0o700, dir_fd=folder)
     target = run_dir / HOOK_NAME
-    safe = sys.platform != "darwin" and closed_to_others(target)
+    # With a .. in it, a path can mean another folder to Python than the one that is checked here.
+    exact = ".." not in target.parts
+    safe = sys.platform != "darwin" and exact and closed_to_others(target)
     if not safe or not os.path.samestat(os.stat(target.parent), os.fstat(folder)):
         return None if os.pathsep in HOOK_DIR else HOOK_DIR
     shutil.copy2(source, target / "sitecustomize.py")

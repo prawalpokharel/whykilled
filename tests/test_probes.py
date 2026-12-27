@@ -669,6 +669,11 @@ def test_cgroup_from_dir(tmp_path):
     assert cgroup_from_dir(str(tmp_path / "two")).version == 2
     assert cgroup_from_dir(str(tmp_path / "one")).version == 1
     assert cgroup_from_dir(str(tmp_path / "two")).source == "override"
+    # link/.. is the folder above the one that the link leads to.
+    (tmp_path / "one" / "deep").mkdir()
+    (tmp_path / "two" / "link").symlink_to(tmp_path / "one" / "deep")
+    found = cgroup_from_dir(str(tmp_path / "two/link/.."))
+    assert (found.version, found.dir) == (1, str(tmp_path.resolve() / "one"))
 
 
 # ----------------------------------------------------------------------- reading a cgroup

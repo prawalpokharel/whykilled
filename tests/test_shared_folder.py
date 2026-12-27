@@ -253,6 +253,28 @@ def test_the_job_loads_the_hook_by_the_path_that_was_given(tmp_path, monkeypatch
     assert not list((tmp_path / "other").rglob("sitecustomize*"))
 
 
+def test_dots_after_a_link_lead_the_job_to_the_folder_that_was_checked(tmp_path, monkeypatch):
+    # The system goes up from where the link leads to. Python drops link/.. from what it finds in
+    # PYTHONPATH, and there another folder can be, which others can write to.
+    there = tmp_path / "there"
+    (there / "deep").mkdir(parents=True)
+    (tmp_path / "link").symlink_to("there/deep")
+    given = tmp_path / "link/../records"
+    done = run_cli("run", "--", PY, "-c", SHOWS_ITS_ENVIRONMENT, base=given)
+    path, run_dir = done.stdout.split()
+    assert Path(run_dir) == list_runs(there / "records")[-1] and path == hook_of(Path(run_dir))
+    assert "in at_work" in done.stderr
+    assert not (tmp_path / "records").exists()
+    # If such a path came that far all the same, the job would get the hook from elsewhere.
+    monkeypatch.setattr(sys, "platform", "linux")
+    run = new_run_dir(given)
+    writer = RunWriter(run)
+    try:
+        assert closed_to_others(run) and install_hook(run, writer.folder) == HOOK_DIR
+    finally:
+        writer.close()
+
+
 on_macos = pytest.mark.skipif(
     sys.platform != "darwin", reason="elsewhere the mode limits an access control list"
 )
@@ -859,16 +881,18 @@ def test_a_record_that_another_user_has_planted_shows_no_line_of_a_private_file(
     meta = {"format": 1, "whykilled": "0", "id": run.name, "started": 1_700_000_000.0}
     (run / "meta.json").write_text(json.dumps(meta))
     (run / "py-7.0").write_text(LEADS_TO.format(json.dumps(str(private))))
-    for owner, of_file, shown in (
-        (OTHER, OTHER, False),
-        (ONE, OTHER, False),
-        (ONE, ONE, True),
-        (ONE, 0, True),  # as of a job with sudo
+    for reader, owner, of_file, shown in (
+        (ONE, OTHER, OTHER, False),
+        (ONE, ONE, OTHER, False),
+        (ONE, ONE, ONE, True),
+        (ONE, ONE, 0, True),  # as of a job with sudo
+        (0, ONE, ONE, False),  # root can read any file
+        (0, 0, 0, True),
     ):
         for path in run.iterdir():
             os.chown(path, of_file, of_file)
         os.chown(run, owner, owner)
-        done = run_cli("why", base=for_all, **as_user(ONE))
+        done = run_cli("why", base=for_all, **as_user(reader))
         assert f'File "{private}", line 1, in work' in done.stdout, done.stderr
         assert ("a private line" in done.stdout) == shown
 
@@ -891,6 +915,30 @@ def test_the_runs_that_a_link_of_another_user_leads_to_are_kept(for_all):
     assert kept < left and len(left) == 4
 
 
+def folder_of(uid: int, path: Path, mode: int = 0o755) -> Path:
+    path.mkdir()
+    os.chown(path, uid, uid)
+    os.chmod(path, mode)
+    return path
+
+
+def attacked(base: Path, marks: Path, attack: str, *args) -> str:
+    """Run a job of ONE that starts Python after OTHER has done this, and return the report."""
+    job = ["sh", "-c", "echo begun\n" + WAITS_FOR_THE_OTHER_ONE, str(marks / "go"), PY]
+    proc = start_cli("run", "--", *job, base=base, **as_user(ONE))
+    try:
+        read_line(proc, "begun")
+        done = [PY, "-c", attack, *map(str, args)]
+        subprocess.run(done, check=True, timeout=60, **as_user(OTHER))
+        (marks / "go").touch()
+        out, err = proc.communicate(timeout=60)
+    finally:
+        proc.kill()
+    assert (proc.returncode, out) == (137, "the job ran\n"), err
+    assert "was killed by SIGKILL" in err
+    return err
+
+
 TAKES_OVER = """
 import os, sys
 runs, planted = sys.argv[1:]
@@ -902,22 +950,128 @@ with open(f"{runs}/{name}/whykilled-hook/sitecustomize.py", "w") as file:
 """
 
 
-def test_another_user_who_can_write_to_the_folder_cannot_run_code_in_a_job(for_all):
+@pytest.mark.parametrize("by", ["its path", "a link"])
+def test_another_user_who_can_write_to_the_folder_cannot_run_code_in_a_job(for_all, by):
     os.chmod(for_all / RUNS, 0o777)
-    marks = for_all / "marks"
-    marks.mkdir()
-    os.chmod(marks, 0o777)
-    job = ["sh", "-c", "echo begun\n" + WAITS_FOR_THE_OTHER_ONE, str(marks / "go"), PY]
-    proc = start_cli("run", "--", *job, base=for_all, **as_user(ONE))
-    try:
-        read_line(proc, "begun")
-        planted = PLANTED.format(pwned=str(marks / "pwned"))
-        takes_over = [PY, "-c", TAKES_OVER, str(for_all / RUNS), planted]
-        subprocess.run(takes_over, check=True, timeout=60, **as_user(OTHER))
-        (marks / "go").touch()
-        out, err = proc.communicate(timeout=60)
-    finally:
-        proc.kill()
-    assert (proc.returncode, out) == (137, "the job ran\n"), err
-    assert "was killed by SIGKILL" in err and err.endswith(IN_THE_WAY)
-    assert sorted(os.listdir(marks)) == ["go"]
+    marks, base = folder_of(OTHER, for_all / "marks", 0o777), for_all
+    if by == "a link":
+        base = for_all / "link"
+        base.symlink_to(for_all)
+    planted = PLANTED.format(pwned=str(marks / "pwned"))
+    assert attacked(base, marks, TAKES_OVER, for_all / RUNS, planted).endswith(IN_THE_WAY)
+    # Nor in the next one, with all that is there now.
+    done = run_cli("run", "--", PY, "-c", SHOWS_ITS_ENVIRONMENT, base=base, **as_user(ONE))
+    assert done.stdout.split()[0] == HOOK_DIR and "in at_work" in done.stderr, done.stderr
+    assert os.listdir(marks) == ["go"]
+
+
+PUTS_THE_SAME_NAMES = """
+import os, sys
+runs, there, planted = sys.argv[1:]
+[name] = os.listdir(runs)
+os.makedirs(f"{there}/{name}/whykilled-hook")
+with open(f"{there}/{name}/whykilled-hook/sitecustomize.py", "w") as file:
+    file.write(planted)
+"""
+
+
+def test_dots_after_a_link_let_no_other_user_run_code_in_a_job(for_all):
+    # The records are in a folder of ONE. To Python the path would be that of the open one, because
+    # it drops link/.. from what it finds in PYTHONPATH.
+    marks = folder_of(OTHER, for_all / "marks", 0o777)
+    opened = folder_of(ONE, for_all / "records", 0o777)
+    own = folder_of(ONE, folder_of(ONE, for_all / "there") / "records")
+    folder_of(ONE, for_all / "there" / "deep")
+    (for_all / "link").symlink_to("there/deep")
+    planted = PLANTED.format(pwned=str(marks / "pwned"))
+    args = own / RUNS, opened / RUNS, planted
+    err = attacked(for_all / "link/../records", marks, PUTS_THE_SAME_NAMES, *args)
+    assert os.listdir(marks) == ["go"]
+    assert 'File "<string>", line 1, in <module>' in err  # the job has the hook of whykilled
+
+
+TRIES = """
+import os, sys
+for path in sys.argv[1:]:
+    beside = os.path.dirname(path) + "/new"
+    for change, args in ((os.mkdir, [path + "/new"]), (os.rename, [path, beside])):
+        try:
+            change(*args)
+            print(change.__name__, *args)
+        except PermissionError:
+            pass
+"""
+
+
+@pytest.mark.parametrize("umask", [0o022, 0o002, 0], ids=oct)
+def test_what_whykilled_makes_is_closed_to_the_group_whatever_the_umask(for_all, umask):
+    # Behind a link too, a job then loads the hook from the record.
+    own = folder_of(ONE, for_all / "own")
+    (for_all / "link").symlink_to(own)
+    job = [PY, "-c", SHOWS_ITS_ENVIRONMENT]
+    base = for_all / "link" / "state" / "records"
+    done = run_cli("run", "--", *job, base=base, umask=umask, **as_user(ONE))
+    path, run_dir = done.stdout.split()
+    assert "in at_work" in done.stderr and Path(run_dir).parent == base / RUNS
+    assert path == os.path.join(run_dir, HOOK_NAME)
+    of_the_group = {**as_user(OTHER), "extra_groups": [ONE]}
+    made = [base.parent, base, base / RUNS, run_dir]
+    tries = [PY, "-c", TRIES, *map(str, made)]
+    done = subprocess.run(tries, capture_output=True, text=True, timeout=60, **of_the_group)
+    assert (done.returncode, done.stdout, done.stderr) == (0, "", "")
+
+
+PUTS_A_LINK = """
+import os, sys
+path, leads_to = sys.argv[1:]
+if os.path.isdir(path):
+    [name] = os.listdir(path)
+    path = f"{path}/{name}"
+    os.rename(path, path + "-moved")
+os.symlink(leads_to, path)
+"""
+
+
+def test_links_of_another_user_lead_to_no_change_in_the_files_of_this_one(for_all):
+    private = folder_of(ONE, for_all / "private", 0o700)
+    for _ in range(3):
+        assert run_cli("run", "--", "true", base=private, **as_user(ONE)).returncode == 0
+    mine = folder_of(ONE, private / "mine", 0o700)
+    for name in OURS:
+        (mine / name).write_text("mine")
+        os.chown(mine / name, ONE, ONE)
+
+    def files() -> dict:
+        found = [path for path in private.rglob("*") if path.is_file()]
+        return {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in found}
+
+    before = files()
+    marks = folder_of(OTHER, for_all / "marks", 0o777)
+    # In the place of the run that goes on, to a folder with files of the same names.
+    first = folder_of(ONE, folder_of(ONE, for_all / "first") / RUNS, 0o777)
+    err = attacked(first.parent, marks, PUTS_A_LINK, first, mine)
+    assert err.endswith(IN_THE_WAY) and files() == before
+    # In the place of a finished run and in that of all runs, when --keep has some to delete.
+    second = folder_of(ONE, folder_of(ONE, for_all / "second") / RUNS, 0o777)
+    third = folder_of(ONE, for_all / "third", 0o777)
+    names = os.listdir(private / RUNS)
+    links = [(second / name, private / RUNS / name) for name in names]
+    for link, leads_to in [*links, (third / RUNS, private / RUNS)]:
+        puts = [PY, "-c", PUTS_A_LINK, str(link), str(leads_to)]
+        subprocess.run(puts, check=True, timeout=60, **as_user(OTHER))
+    for base in (second.parent, third):
+        for _ in range(2):
+            done = run_cli("run", "--keep", "1", "--", "true", base=base, **as_user(ONE))
+            assert (done.returncode, done.stderr) == (0, "")
+    after = files()
+    assert {path: after.get(path) for path in before} == before
+
+
+def test_root_can_read_the_record_of_a_user(for_all):
+    own = folder_of(ONE, for_all / "own")
+    done = run_cli("run", "--", PY, "-c", SHOWS_ITS_ENVIRONMENT, base=own, **as_user(ONE))
+    assert done.returncode == 137, done.stderr
+    [run] = list_runs(own)
+    done = run_cli("why", base=own)
+    assert (done.returncode, done.stderr) == (0, "") and "in at_work" in done.stdout
+    assert f"Record: {run}\n" in done.stdout and run.name in run_cli("list", base=own).stdout
