@@ -48,7 +48,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar
 
-from .probes import absolute_path, pid_space
+from .probes import pid_space
 
 FORMAT_VERSION = 1
 RUNS = "whykilled-runs"  # not `runs`, which TensorBoard and others use for their own folders
@@ -84,8 +84,7 @@ FIRST_MOST = 16 << 20  # and of those of the first processes, one of which a rep
 def base_dir(override: str | os.PathLike[str] | None = None) -> Path:
     """Directory that holds all runs: --dir, then WHYKILLED_DIR, then the XDG state dir.
 
-    Always an absolute path, because the job is told about it and may change directory, and one
-    that means the same folder to whykilled and to the Python of the job.
+    Always an absolute path, because the job is told about it and may change directory.
     """
     chosen = override or os.environ.get("WHYKILLED_DIR")
     state = os.environ.get("XDG_STATE_HOME")
@@ -98,7 +97,7 @@ def base_dir(override: str | os.PathLike[str] | None = None) -> Path:
             path = Path.home() / ".local" / "state" / "whykilled"
     except RuntimeError:  # no home directory: a user id without an account, and no $HOME
         return fallback_dir()
-    return absolute_path(path)
+    return path.absolute()
 
 
 def fallback_dir() -> Path:
@@ -107,7 +106,7 @@ def fallback_dir() -> Path:
     $TMPDIR, or /tmp. Not tempfile.gettempdir(): that tries other folders when one cannot
     be written, the current directory last, and a record must not land in a project.
     """
-    return absolute_path(os.environ.get("TMPDIR") or "/tmp") / f"whykilled-{os.getuid()}"
+    return Path(os.environ.get("TMPDIR") or "/tmp").absolute() / f"whykilled-{os.getuid()}"
 
 
 def private_dir(path: Path) -> Path:
@@ -162,7 +161,7 @@ def closed_to_others(path: Path) -> bool:
 
     Owner and mode show this on the file systems that the way to the home folder goes through, or
     nothing that this user runs is safe. Those of another one can be made up, as for a network
-    share that others can write to.
+    share that others can write to. The access control lists of macOS are not looked at.
     """
     try:
         way = _way_to(path)

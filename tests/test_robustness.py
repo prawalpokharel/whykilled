@@ -741,6 +741,12 @@ def test_a_record_folder_with_a_colon_in_its_path_gives_no_stacks_and_says_so(tm
     off = ("--stack-interval", "0", "--no-faulthandler")
     done = run_cli("run", *off, "--", "true", base=base)
     assert (done.returncode, done.stderr) == (0, "")  # there is nothing to miss
+    # What counts is the folder that a path with .. leads to.
+    (tmp_path / "link").symlink_to(base / RUNS)
+    done = run_cli("run", "--", sys.executable, "-c", source, base=tmp_path / "link" / "..")
+    assert done.stdout == "None None\n" and f"{base}/{RUNS}/" in done.stderr.splitlines()[0]
+    done = run_cli("run", "--", sys.executable, "-c", source, base=base / ".." / "records")
+    assert done.stderr.startswith("\n") and "in <module>" in done.stderr
 
 
 def test_a_pythonpath_that_is_meant_for_another_python(base, tmp_path):

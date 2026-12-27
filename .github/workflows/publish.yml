@@ -6,7 +6,7 @@ name: publish
 #
 # The actions are named by commit, because a tag or a branch can be moved to other code. The
 # last one runs an image that has the name of its commit too. The tools that build and check the
-# package are named by version.
+# package, and all that they need, are named by the hashes of their files, in build-tools.txt.
 
 on:
   release:
@@ -29,7 +29,7 @@ jobs:
           version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' src/whykilled/__init__.py)
           echo "package version: $version, release tag: $GITHUB_REF_NAME"
           test -n "$version" && test "v$version" = "$GITHUB_REF_NAME"
-      - run: python -m pip install build==1.6.1 hatchling==1.33.0 twine==7.0.0
+      - run: python -m pip install --require-hashes -r .github/build-tools.txt
       - run: python -m build --no-isolation  # an isolated build gets the latest hatchling
       - run: python -m twine check --strict dist/*
       - name: Install the wheel and run it

@@ -262,15 +262,18 @@ def test_dots_after_a_link_lead_the_job_to_the_folder_that_was_checked(tmp_path,
     given = tmp_path / "link/../records"
     done = run_cli("run", "--", PY, "-c", SHOWS_ITS_ENVIRONMENT, base=given)
     path, run_dir = done.stdout.split()
-    assert Path(run_dir) == list_runs(there / "records")[-1] and path == hook_of(Path(run_dir))
+    [run] = list_runs(there / "records")
+    assert os.path.samefile(run_dir, run) and path == hook_of(run)
     assert "in at_work" in done.stderr
     assert not (tmp_path / "records").exists()
-    # If such a path came that far all the same, the job would get the hook from elsewhere.
+    # On macOS too, install_hook() gives this path where it makes a copy.
     monkeypatch.setattr(sys, "platform", "linux")
     run = new_run_dir(given)
     writer = RunWriter(run)
     try:
-        assert closed_to_others(run) and install_hook(run, writer.folder) == HOOK_DIR
+        assert install_hook(run, writer.folder) == str(
+            there / "records" / RUNS / run.name / HOOK_NAME
+        )
     finally:
         writer.close()
 
@@ -697,11 +700,15 @@ def test_of_a_folder_that_was_made_to_look_like_a_run_nothing_else_is_deleted(sh
     assert (run / "reserve").is_dir() and not (run / "samples.jsonl").is_symlink()
 
 
-LINKS = {  # to the private folder with the runs
-    "for --dir": ("shared/results", "../private"),
-    "from the root on": ("shared/results", "{}/private"),
-    "for the folder of the runs": ("shared/results/whykilled-runs", "../../private/whykilled-runs"),
-    "on the way": ("shared/way", ".."),
+LINKS = {  # to the private folder with the runs: the link, where it leads to, and --dir
+    "for --dir": ("shared/results", "../private", "shared/results"),
+    "from the root on": ("shared/results", "{}/private", "shared/results"),
+    "for the folder of the runs": (
+        *("shared/results/whykilled-runs", "../../private/whykilled-runs", "shared/results"),
+    ),
+    "on the way": ("shared/way", "..", "shared/way/private"),
+    "after dots": ("shared/results", "../private", "private/../shared/results"),
+    "before dots": ("shared/deep", "../private/deep", "shared/deep/.."),
 }
 
 
@@ -709,11 +716,10 @@ LINKS = {  # to the private folder with the runs
 def test_behind_a_link_only_runs_recorded_under_the_same_path_are_pruned(tmp_path, which):
     # Another user can have made it, or can have moved one of this user to there. It can lead to
     # any folder of this user, where more runs are to be kept.
-    name, target = LINKS[which]
-    link = tmp_path / name
+    link, target, base = LINKS[which]
+    link, base, private = tmp_path / link, tmp_path / base, tmp_path / "private"
     link.parent.mkdir(parents=True)
-    private = tmp_path / "private"
-    base = link / "private" if which == "on the way" else tmp_path / "shared" / "results"
+    (private / "deep").mkdir(parents=True)
 
     def recorded(under: Path, first: int, **more) -> list[str]:
         names = []

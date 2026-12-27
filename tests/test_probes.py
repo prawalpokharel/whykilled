@@ -19,6 +19,7 @@ from whykilled.probes import (
     Cgroup,
     KernelLog,
     Probe,
+    absolute_path,
     cgroup_from_dir,
     exit_readings,
     libc_version,
@@ -660,6 +661,22 @@ def test_the_clocks_to_compare_the_kernel_log_with(monkeypatch):
     assert read_clocks() == {"mono": 5000.123, "drift": -0.25, "slept": 3600.0}
     monkeypatch.delattr(probes.time, "CLOCK_BOOTTIME")  # as on macOS, or with an old Python
     assert read_clocks() == {}
+
+
+def test_an_absolute_path_without_dots_leads_to_the_same_folder(tmp_path, monkeypatch):
+    # os.path.abspath() drops link/.. as text, and so does Python with what is in PYTHONPATH.
+    top = tmp_path.resolve()
+    (top / "there" / "deep").mkdir(parents=True)
+    (top / "link").symlink_to("there/deep")
+    for given in ("link/..", "link/../deep", "link/../../there/deep/../deep", "there/.."):
+        path = absolute_path(top / given)
+        assert os.path.samefile(path, top / given) and str(path) == os.path.abspath(path)
+    monkeypatch.chdir(top / "link")
+    assert absolute_path("../new/folder") == top / "there" / "new" / "folder"
+    # Without them it stays as it is. In a container that can be the only path there is.
+    assert (
+        absolute_path(top / "link") == top / "link" and absolute_path("a") == top / "there/deep/a"
+    )
 
 
 def test_cgroup_from_dir(tmp_path):

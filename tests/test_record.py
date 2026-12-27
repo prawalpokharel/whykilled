@@ -63,31 +63,11 @@ def test_the_record_folder_is_absolute_because_the_job_may_change_directory(tmp_
     assert base_dir() == tmp_path / "state" / "whykilled"
     monkeypatch.setenv("TMPDIR", "tmp")
     assert fallback_dir() == tmp_path / "tmp" / f"whykilled-{os.getuid()}"
-
-
-def test_dots_after_a_link_lead_to_the_folder_above_the_one_that_it_leads_to(tmp_path, monkeypatch):
-    # As for the system. For Python, when it reads PYTHONPATH, link/.. is the folder of the link.
-    top = tmp_path.resolve()
-    (top / "there" / "deep").mkdir(parents=True)
-    (top / "link").symlink_to("there/deep")
-    records = top / "there" / "records"
-    given = str(top / "link/../records")
-    assert base_dir(given) == records
-    monkeypatch.setenv("WHYKILLED_DIR", given)
-    assert base_dir() == records
-    monkeypatch.delenv("WHYKILLED_DIR")
-    monkeypatch.setenv("XDG_STATE_HOME", given)
-    assert base_dir() == records / "whykilled"
-    monkeypatch.delenv("XDG_STATE_HOME")
-    monkeypatch.setenv("HOME", given)
-    assert base_dir() == records / ".local" / "state" / "whykilled"
-    assert base_dir("~/../other") == top / "there" / "other"
-    monkeypatch.setenv("TMPDIR", given)
-    assert fallback_dir() == records / f"whykilled-{os.getuid()}"
-    monkeypatch.chdir(top / "link")
-    assert base_dir("../records") == records
-    # Without them the path stays as it is given. In a container it can be the only one there is.
-    assert base_dir(str(top / "link/records")) == top / "link/records"
+    # The rest stays as it is given, so that prune_runs() sees each link on the way.
+    (tmp_path / "link").symlink_to("tmp")
+    monkeypatch.setenv("TMPDIR", "link/../link")
+    assert base_dir("link/../link") == tmp_path / "link/../link"
+    assert fallback_dir() == tmp_path / "link/../link" / f"whykilled-{os.getuid()}"
 
 
 def test_without_a_home_directory_records_go_to_the_temporary_folder(monkeypatch):

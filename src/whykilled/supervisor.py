@@ -53,6 +53,7 @@ from . import __version__
 from .probes import (
     KEPT,
     Probe,
+    absolute_path,
     exit_readings,
     libc_version,
     nvidia_smi_command,
@@ -224,13 +225,12 @@ def install_hook(run_dir: Path, folder: int) -> str | None:
     do not show it.
     """
     source = os.path.join(HOOK_DIR, "sitecustomize.py")
-    if not os.path.isfile(source) or os.pathsep in str(run_dir):
+    # Python drops link/.. from a path in PYTHONPATH, which then can lead to another folder.
+    target = absolute_path(run_dir) / HOOK_NAME
+    if not os.path.isfile(source) or os.pathsep in str(target):
         return None
     os.mkdir(HOOK_NAME, 0o700, dir_fd=folder)
-    target = run_dir / HOOK_NAME
-    # With a .. in it, a path can mean another folder to Python than the one that is checked here.
-    exact = ".." not in target.parts
-    safe = sys.platform != "darwin" and exact and closed_to_others(target)
+    safe = sys.platform != "darwin" and closed_to_others(target)
     if not safe or not os.path.samestat(os.stat(target.parent), os.fstat(folder)):
         return None if os.pathsep in HOOK_DIR else HOOK_DIR
     shutil.copy2(source, target / "sitecustomize.py")
@@ -1460,10 +1460,11 @@ class Supervisor:
         if files < 0 or not self._open_record():
             return self._exec_without_record()
         assert self.run_dir is not None and self.writer is not None
-        colon = os.pathsep in str(self.run_dir)
+        for_python = absolute_path(self.run_dir)
+        colon = os.pathsep in str(for_python)
         if colon and (opts.stack_interval > 0 or opts.faulthandler):
             _warn(
-                f"no Python stacks for this run: the path of its record, {self.run_dir}, has a "
+                f"no Python stacks for this run: the path of its record, {for_python}, has a "
                 "colon in it, and PYTHONPATH cannot hold such a path. --dir chooses another one."
             )
         started = self.started = time.time()

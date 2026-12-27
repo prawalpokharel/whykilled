@@ -324,11 +324,11 @@ def locate_cgroup(pid: int | str = "self", root: str = "/") -> Cgroup | None:
 
 
 def absolute_path(path: str | os.PathLike[str]) -> Path:
-    """This path as an absolute one that has no ".." in it.
+    """This path as an absolute one without "..", which leads to the same folder.
 
     To the system, link/.. is the folder above the one that the link leads to. os.path.abspath()
     drops both parts, and so does Python with each folder in PYTHONPATH. That can be another
-    folder. Other links stay in the path: a container may have a folder by that name only.
+    folder. Without a .. the path stays as it is: a container may have the folder there only.
     """
     path = Path(path).absolute()
     return Path(os.path.realpath(path)) if ".." in path.parts else path

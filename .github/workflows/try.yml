@@ -8,7 +8,40 @@ permissions:
   contents: read
 
 jobs:
-  tools:
+  two-users:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [checked, fixed]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Put the code that was checked in place of the new one
+        if: matrix.code == 'checked'
+        run: |
+          git checkout 7723d37dd16dcab30400a3c5fde414b01c21d602 -- src
+          git status --short
+      - name: Six tests, as root in Debian
+        run: |
+          docker build -q --target test -t whykilled-test .
+          docker run --rm --init whykilled-test python -m pytest -m "not docker" -rsf --tb=line \
+            tests/test_shared_folder.py tests/test_record.py tests/test_probes.py tests/test_robustness.py tests/test_report.py
+      - name: The attack with two real users, and what --keep deletes
+        if: always()
+        run: |
+          sudo mkdir /opt/try && sudo chown "$(id -u)" /opt/try && chmod 755 /opt/try
+          python -m venv /opt/try/v && /opt/try/v/bin/pip install -q .
+          sudo env PATH="$PATH" /opt/try/v/bin/python -I try/dotdot.py /opt/try/v/bin/whykilled /opt/try/v/bin/python
+          sh try/keeps.sh /opt/try/v/bin/whykilled
+
+  # What publish.yml does, but for the upload.
+  release:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -16,15 +49,14 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
-      - run: |
-          python -m pip --version; uname -m; ldd --version | head -1
-          python -m pip install -q --dry-run --ignore-installed --only-binary :all: --report report.json \
-            build==1.6.1 hatchling==1.33.0 twine==7.0.0
-          python - <<'END'
-          import json
-          items = json.load(open("report.json"))["install"]
-          for item in sorted(items, key=lambda item: item["metadata"]["name"].lower()):
-              meta, info = item["metadata"], item["download_info"]
-              digest = info["archive_info"]["hashes"]["sha256"]
-              print("PIN", f"{meta['name']}=={meta['version']} --hash=sha256:{digest}", info["url"].rsplit("/", 1)[1])
-          END
+      - run: python -m pip install --require-hashes -r .github/build-tools.txt
+      - run: python -m pip list
+      - run: python -m build --no-isolation  # an isolated build gets the latest hatchling
+      - run: python -m twine check --strict dist/*
+      - run: sha256sum dist/*
+      - name: A wrong hash is refused
+        run: |
+          sed 's/^pluggy==\(.*\)sha256:7dd7/pluggy==\1sha256:7dd8/' .github/build-tools.txt > wrong.txt
+          cmp .github/build-tools.txt wrong.txt && exit 1
+          python -m venv other
+          if other/bin/python -m pip install --no-cache-dir --require-hashes -r wrong.txt; then exit 1; fi
