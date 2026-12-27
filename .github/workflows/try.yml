@@ -30,8 +30,9 @@ jobs:
       - name: Six tests, as root in Debian
         run: |
           docker build -q --target test -t whykilled-test .
+          test "${{ matrix.code }}" = fixed && more=tests/test_probes.py  # it names what the old code lacks
           docker run --rm --init whykilled-test python -m pytest -m "not docker" -rsf --tb=line \
-            tests/test_shared_folder.py tests/test_record.py tests/test_probes.py tests/test_robustness.py tests/test_report.py
+            tests/test_shared_folder.py tests/test_record.py tests/test_robustness.py tests/test_report.py $more
       - name: The attack with two real users, and what --keep deletes
         if: always()
         run: |

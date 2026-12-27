@@ -109,6 +109,19 @@ def test_new_run_dirs_are_unique_private_and_sorted_by_time(tmp_path):
     assert find_run(tmp_path / "empty", None) is None
 
 
+def test_the_runs_in_the_fallback_folder_are_listed_once_by_whatever_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    fallback = fallback_dir()
+    fallback.mkdir(0o700)
+    (fallback / "deep").mkdir()
+    (tmp_path / "link").symlink_to(fallback)
+    (tmp_path / "into").symlink_to(fallback / "deep")
+    run = mark(new_run_dir(fallback))
+    for base in (fallback, tmp_path / "link", tmp_path / "into" / ".."):
+        assert [path.name for path in list_runs(base)] == [run.name]
+    assert list_runs(tmp_path / "elsewhere") == [run]
+
+
 def test_events_and_meta_round_trip(run_dir):
     writer = RunWriter(run_dir)
     writer.write_meta({"argv": ["python", "x.py"], "started": 10.0})
