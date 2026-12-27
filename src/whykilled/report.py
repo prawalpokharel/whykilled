@@ -11,7 +11,7 @@ import tokenize
 
 from .classify import Diagnosis
 from .record import LEFT_OUT, Frame, PyRecord, Record, clean_text, open_regular, read_start
-from .text import fmt_command, fmt_day, fmt_secs
+from .text import fmt_command, fmt_day, fmt_secs, visible
 
 WIDTH = 100
 SOURCE_LINES = 1000  # at most in a report,
@@ -129,7 +129,8 @@ def _stack_lines(frames: list[Frame], cut: bool, sources: _Sources, limit: int) 
         count = f"{hidden} " if hidden and not cut else ""
         lines.append(f"    ... {count}outer frames not shown")
     for frame in reversed(shown):
-        lines.append(f'    File "{frame.file}", line {frame.line}, in {frame.func}')
+        file, func = visible(frame.file), visible(frame.func)
+        lines.append(f'    File "{file}", line {frame.line}, in {func}')
         source = sources.line(frame)
         if source:
             lines.append(f"      {source}")
@@ -261,12 +262,12 @@ def _process_block(
     main = tids[0]
     lines = []
     for tid in tids if all_threads else [main]:
-        name = py.names.get(tid, "?")
+        name = visible(py.names.get(tid, "?"))
         age = _age(diag, sample.t)
         lines.append(f"  {title}, thread {name}{age and f', sampled {age}'}")
         lines.extend(_stack_lines(sample.threads[tid], tid in sample.cut, sources, limit))
     if not all_threads and len(tids) > 1:
-        names = ", ".join(py.names.get(tid, "?") for tid in tids[1:6])
+        names = ", ".join(visible(py.names.get(tid, "?")) for tid in tids[1:6])
         more = "" if len(tids) <= 6 else ", ..."
         lines.append(f"    + {len(tids) - 1} more threads ({names}{more}); --all prints them")
     interval = float(py.interval or 0.1)

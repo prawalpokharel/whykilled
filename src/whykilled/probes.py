@@ -18,6 +18,7 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 V1_UNLIMITED = 1 << 62  # cgroup v1 reports "no limit" as a huge page-rounded number
 KEPT = 16  # files of cgroups that a Probe keeps open at most
@@ -322,9 +323,20 @@ def locate_cgroup(pid: int | str = "self", root: str = "/") -> Cgroup | None:
     return None
 
 
+def absolute_path(path: str | os.PathLike[str]) -> Path:
+    """This path as an absolute one without "..", which leads to the same folder.
+
+    To the system, link/.. is the folder above the one that the link leads to. os.path.abspath()
+    drops both parts, and so does Python with each folder in PYTHONPATH. That can be another
+    folder. Without a .. the path stays as it is: a container may have the folder there only.
+    """
+    path = Path(path).absolute()
+    return Path(os.path.realpath(path)) if ".." in path.parts else path
+
+
 def cgroup_from_dir(path: str) -> Cgroup | None:
     """Build a Cgroup for a directory the user named with --cgroup-dir."""
-    path = os.path.abspath(path)
+    path = str(absolute_path(path))
     if os.path.exists(os.path.join(path, "memory.events")) or os.path.exists(
         os.path.join(path, "memory.current")
     ):

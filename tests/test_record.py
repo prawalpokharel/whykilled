@@ -63,6 +63,11 @@ def test_the_record_folder_is_absolute_because_the_job_may_change_directory(tmp_
     assert base_dir() == tmp_path / "state" / "whykilled"
     monkeypatch.setenv("TMPDIR", "tmp")
     assert fallback_dir() == tmp_path / "tmp" / f"whykilled-{os.getuid()}"
+    # The rest stays as it is given, so that prune_runs() sees each link on the way.
+    (tmp_path / "link").symlink_to("tmp")
+    monkeypatch.setenv("TMPDIR", "link/../link")
+    assert base_dir("link/../link") == tmp_path / "link/../link"
+    assert fallback_dir() == tmp_path / "link/../link" / f"whykilled-{os.getuid()}"
 
 
 def test_without_a_home_directory_records_go_to_the_temporary_folder(monkeypatch):
@@ -102,6 +107,19 @@ def test_new_run_dirs_are_unique_private_and_sorted_by_time(tmp_path):
     assert find_run(tmp_path, str(first)) == first  # a path works too
     assert find_run(tmp_path, "nope") is None
     assert find_run(tmp_path / "empty", None) is None
+
+
+def test_the_runs_in_the_fallback_folder_are_listed_once_by_whatever_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    fallback = fallback_dir()
+    fallback.mkdir(0o700)
+    (fallback / "deep").mkdir()
+    (tmp_path / "link").symlink_to(fallback)
+    (tmp_path / "into").symlink_to(fallback / "deep")
+    run = mark(new_run_dir(fallback))
+    for base in (fallback, tmp_path / "link", tmp_path / "into" / ".."):
+        assert [path.name for path in list_runs(base)] == [run.name]
+    assert list_runs(tmp_path / "elsewhere") == [run]
 
 
 def test_events_and_meta_round_trip(run_dir):
@@ -650,6 +668,19 @@ def test_first_partial_line_after_rotation_is_dropped(tmp_path):
         assert len(parts) == 4
         first = int(parts[0][5:])
         assert first % 4 == 0 and parts == [f"chunk{first + k:02d}" for k in range(4)]
+
+
+def test_the_names_in_a_stack_are_read_as_they_are_up_to_what_the_hook_writes(tmp_path):
+    names = "/app/jo\u2066b\x1b[0m.py", "wo\nrk", "\x07thread"
+    long = "\u2066" * 5000  # it takes 6 times as much room when it is written out
+    codes = [[0, *names[:2], 1], [1, long, long, 1]]
+    lines = [f"C {json.dumps(code)}" for code in codes]
+    lines += [f"T {json.dumps([tid, name])}" for tid, name in ((7, names[2]), (8, long))]
+    _segment(tmp_path / "py-4242.0", 0, [*lines, "S 61.000 7=0:3 8=1:4"])
+    process = load_record(tmp_path).py[4242]
+    ((first,), (second,)) = process.samples[-1].threads.values()
+    assert (first.file, first.func, process.names[7]) == names
+    assert {second.file, second.func, process.names[8]} == {long[:4096]}
 
 
 def test_clean_line_strips_escape_codes_and_keeps_the_last_overwrite():

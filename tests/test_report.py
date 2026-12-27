@@ -103,6 +103,26 @@ def test_a_source_line_brings_no_escape_codes_to_the_terminal(tmp_path):
     assert not any(ord(c) < 32 or 127 <= ord(c) < 160 for c in text.replace("\n", ""))
 
 
+def test_the_names_in_a_stack_are_shown_as_they_are_with_what_a_terminal_would_act_on(tmp_path):
+    # Without the mark, the name is that of another file. Its lines are not those of the job.
+    path = tmp_path / "jo\u2066b.py"
+    for file, line in ((path, "work()"), (tmp_path / "job.py", "of_another_file()")):
+        file.write_text(line + "\n")
+        os.utime(file, (START - 100, START - 100))
+    b = killed()
+    frames = [Frame(str(path), 1, "wo\x1b[2Jrk")]
+    b.py[100] = python(100, [StackSample(START + 10.1, {1: frames, 2: frames})])
+    b.py[100].names = {1: "ma\u202ein", 2: "two\nlines"}
+    text = text_of(b)
+    assert f'    File "{tmp_path}/jo\\u2066b.py", line 1, in wo\\x1b[2Jrk\n      work()\n' in text
+    assert "  pid 100, thread ma\\u202ein, sampled" in text
+    assert "    + 1 more threads (two\\nlines); --all prints them\n" in text
+    rec = b.build()
+    found = to_json(rec, classify(rec))["stack"]  # exact, because JSON writes such characters out
+    assert found["frames"] == [{"file": str(path), "line": 1, "func": "wo\x1b[2Jrk"}]
+    assert found["thread"] == "ma\u202ein"
+
+
 SOURCES = {
     "utf-8": ("# one\nprint('\u00e9')\n".encode(), "print('\u00e9')"),
     "a byte order mark": ("\ufeff# one\nprint('\u00e9')\n".encode(), "print('\u00e9')"),
